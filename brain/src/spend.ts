@@ -35,10 +35,16 @@ export const VOICE_PRICES: Record<string, number> = { "gpt-live-1.1": 0.05, "gpt
  * a little text and reasoning: $0.025 a minute in spike S0 (reading-engine.md), measured from its PCM.
  */
 export const SPEECH_PRICES: Record<string, number> = { "gpt-4o-mini-tts": 0.015, "gpt-realtime-2.1-mini": 0.025 };
+/**
+ * Speech priced by characters, as ElevenLabs bills it: dollars per 1,000. Turbo's list price is $0.04; within the plan's
+ * credits it's what the plan costs a character, $0.015 on Pro bought on the Black Friday offer ($37.13 a month for
+ * 2,475,000 Turbo characters; reading-engine.md, S1). The plan is paid either way, so this spreads it over what's read.
+ */
+export const SPEECH_PRICES_PER_1K_CHARS: Record<string, number> = { eleven_v4_turbo: 0.015 };
 export const SPEECH_CHARS_PER_MINUTE = 900;
 
 /** Every operation that pays the provider (cloud/src/costs.ts names the same, with how each is metered). */
-export const OPS = ["call", "backend", "speech", "voice_sample", "rewriter", "briefing_writer", "classifier", "opener", "titler", "purposer", "demo_writer", "rules_reader", "rules_judge"] as const;
+export const OPS = ["call", "backend", "speech", "voice_sample", "rewriter", "briefing_writer", "classifier", "opener", "titler", "purposer", "demo_writer", "rules_reader", "rules_judge", "dictate_route", "dictate_split"] as const;
 export type Op = (typeof OPS)[number];
 
 /**
@@ -47,7 +53,7 @@ export type Op = (typeof OPS)[number];
  * rewritten for listening, a new thread's title and a purpose asked for in a call are waited on, and go without the
  * model past the budget.
  */
-export const BACKGROUND: readonly Op[] = ["classifier", "opener", "briefing_writer", "rewriter", "titler", "purposer", "rules_reader", "rules_judge"];
+export const BACKGROUND: readonly Op[] = ["classifier", "opener", "briefing_writer", "rewriter", "titler", "purposer", "rules_reader", "rules_judge", "dictate_route", "dictate_split"];
 
 /** A model call's usage, as the provider reports it. */
 export type Spent = {
@@ -97,6 +103,8 @@ export function dollars(s: Spent): number | null {
     return perMinute === undefined ? null : ((s.seconds ?? 0) / 60) * perMinute;
   }
   if (s.op === "speech" || s.op === "voice_sample") {
+    const per1k = SPEECH_PRICES_PER_1K_CHARS[s.model];
+    if (per1k !== undefined) return ((s.chars ?? 0) / 1000) * per1k;
     const perMinute = SPEECH_PRICES[s.model];
     if (perMinute === undefined) return null;
     const minutes = s.seconds ? s.seconds / 60 : (s.chars ?? 0) / SPEECH_CHARS_PER_MINUTE;

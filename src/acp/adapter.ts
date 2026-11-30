@@ -54,6 +54,8 @@ export interface Source {
   find(id: string): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
   open(found: Found[], own: Set<number>): Set<string>;
+  /** `open` is a guess from when sessions were last written (Gemini's), so what Driver's own last run wrote can look open. */
+  readonly openGuessed?: boolean;
   /** What a launch with this mode sets: the agent's mode and options (approvals). Plan: its plan mode. */
   launch(runtime: RuntimeMode, plan: boolean): Settings;
   /** What a loaded session may keep at this ceiling; anything else is lowered to `launch(ceiling, false)`. */
@@ -222,9 +224,9 @@ export class AcpAdapter implements Adapter {
       if (!policy[agent]) continue;
       const overlay = this.store.overlay(f.id);
       if (overlay.archived) continue;
-      // Open where the agent says so, but not for what Driver's own last run wrote (a source that can only guess from
-      // when a session was written would take that for a terminal's).
-      const ranAt = this.remembered(f.id).ranAt;
+      // Open where the agent says so, but not for what Driver's own last run wrote, where the source can only guess from
+      // when a session was written and would take that for a terminal's. A lock (Copilot's) is exact.
+      const ranAt = this.source.openGuessed ? this.remembered(f.id).ranAt : null;
       const live = running.has(f.id) ? null : lives.get(f.id) ?? null;
       const p = f.projection, isOpen = !!live || (open.has(f.id) && !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000));
       const question = live?.questions[0] ? questionText(live.questions[0]) : f.question;

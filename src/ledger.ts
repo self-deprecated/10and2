@@ -47,7 +47,9 @@ export class Ledger {
   private readonly pending = new Map<string, { hash: string; result: Promise<Receipt> }>();
 
   constructor(directory = stateDirectory()) {
+    // The mode is only a new folder's: one already there keeps its own until it's set.
     mkdirSync(directory, { recursive: true, mode: 0o700 });
+    chmodSync(directory, 0o700);
     const path = join(directory, "connector.db");
     this.db = new DatabaseSync(databasePath(path));
     chmodSync(path, 0o600);

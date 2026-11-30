@@ -20,7 +20,7 @@ const base = { brain: "wss://brain.example/connector", projects: "*" };
 
 test("every agent found starts on, with everything allowed", () => {
   const c = defaultChoice(found({ claude: true, pi: true }));
-  assert.deepEqual(c.on, { t3: false, claude: true, codex: false, opencode: false, pi: true, gemini: false, copilot: false, cursor: false });
+  assert.deepEqual(c.on, { t3: false, claude: true, codex: false, opencode: false, pi: true, gemini: false, copilot: false, cursor: false, lovable: false, v0: false });
   assert.ok(Object.values(c.caps).every(Boolean));
   assert.equal(c.ceiling, "full-access");
 });
@@ -54,16 +54,27 @@ test("switching follow-ups off takes steering and answering with it", () => {
 
 test("a file from before agents reads as the same choice", () => {
   const c = choiceOf({ ...base, claude: true, actions: ["follow_up", "settle", "snooze", "archive"], maxRuntimeMode: "auto" });
-  assert.deepEqual(c.on, { t3: true, claude: true, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false });
+  assert.deepEqual(c.on, { t3: true, claude: true, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false });
   assert.deepEqual(c.caps, { follow_up: true, steer: true, answer: true, start_work: false, tidy: true });
   assert.equal(c.ceiling, "auto");
+  const raw = { ...base, t3: false, gemini: true, copilot: true };
+  assert.deepEqual(choiceOf(raw).on, { t3: false, claude: false, codex: false, opencode: false, pi: false, gemini: true, copilot: true, cursor: false, lovable: false, v0: false }, "Gemini CLI and Copilot CLI too");
+});
+
+test("agents that doesn't mention T3 Code reads it on, as the policy does, and saving keeps it on", () => {
+  const raw = { ...base, agents: { claude: true } };
+  const c = choiceOf(raw);
+  assert.equal(c.on.t3, parsePolicy(JSON.stringify(raw)).t3);
+  assert.deepEqual(c.on, { t3: true, claude: true, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false });
+  assert.equal((policyFields(c).agents as Record<string, unknown>).t3, true);
+  assert.equal(choiceOf({ ...base, agents: { t3: false, claude: true } }).on.t3, false);
 });
 
 test("flags choose without a terminal, and narrow one agent when given names", () => {
   const here = found({ claude: true, codex: true, pi: true });
   const start = defaultChoice(here);
   const only = applyFlags(start, flags({ agents: "claude,pi", "no-steer": "true", "no-start": "true" }), here);
-  assert.deepEqual(only.on, { t3: false, claude: true, codex: false, opencode: false, pi: true, gemini: false, copilot: false, cursor: false });
+  assert.deepEqual(only.on, { t3: false, claude: true, codex: false, opencode: false, pi: true, gemini: false, copilot: false, cursor: false, lovable: false, v0: false });
   assert.equal(only.caps.steer, false);
   assert.equal(only.caps.start_work, false);
   assert.equal(start.caps.steer, true, "the choice given isn't changed");
@@ -81,9 +92,9 @@ test("flags choose without a terminal, and narrow one agent when given names", (
 test("agent lists take spaces as well as commas: PowerShell hands npm's script --agents=claude,pi as \"claude pi\"", () => {
   const here = found({ claude: true, codex: true, pi: true });
   const c = applyFlags(defaultChoice(here), flags({ agents: "claude pi", "no-steer": "claude  pi" }), here);
-  assert.deepEqual(c.on, { t3: false, claude: true, codex: false, opencode: false, pi: true, gemini: false, copilot: false, cursor: false });
+  assert.deepEqual(c.on, { t3: false, claude: true, codex: false, opencode: false, pi: true, gemini: false, copilot: false, cursor: false, lovable: false, v0: false });
   assert.deepEqual(c.off, { claude: ["steer"], pi: ["steer"] });
-  assert.deepEqual(applyFlags(defaultChoice(here), flags({ off: "codex pi" }), here).on, { t3: false, claude: true, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false });
+  assert.deepEqual(applyFlags(defaultChoice(here), flags({ off: "codex pi" }), here).on, { t3: false, claude: true, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false });
 });
 
 test("--agents can't switch on an agent that wasn't found, and says which", () => {
@@ -160,8 +171,8 @@ test("in colour, an agent not found lines up with the others", (t) => {
 test("choosing again starts from the file; agents a file from before agents doesn't mention start as found", () => {
   const all = found({ claude: true, codex: true, pi: true });
   const old = startingChoice({ ...base, claude: true, t3: false, actions: ["follow_up"] }, all);
-  assert.deepEqual(old.on, { t3: false, claude: true, codex: true, opencode: false, pi: true, gemini: false, copilot: false, cursor: false });
-  const chosen = startingChoice(applyChoice(base, { ...defaultChoice(all), on: { t3: false, claude: true, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false } }), all);
+  assert.deepEqual(old.on, { t3: false, claude: true, codex: true, opencode: false, pi: true, gemini: false, copilot: false, cursor: false, lovable: false, v0: false });
+  const chosen = startingChoice(applyChoice(base, { ...defaultChoice(all), on: { t3: false, claude: true, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false } }), all);
   assert.equal(chosen.on.codex, false, "a choice made with agents stays as made");
   assert.equal(startingChoice({ ...base, claude: true, codex: false }, all).on.codex, false, "an agent the file names stays as named");
   assert.deepEqual(startingChoice(null, all).on, defaultChoice(all).on);

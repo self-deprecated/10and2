@@ -2,7 +2,7 @@
 
 The connector for [10 & 2](https://10and2.app), the iPhone app that lets you talk to your coding agents on the drive.
 
-Install it on the Mac, Windows or Linux computer where your coding agents work: Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi or T3 Code. Then the voice in the app can tell you what they did and what's waiting on you, and follow up when you say yes.
+Install it on the Mac, Windows, or Linux computer where your coding agents work: Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi or T3 Code. Then the voice in the app can tell you what they did and what's waiting on you, and follow up when you say yes.
 
 ```sh
 npm install -g 10and2
@@ -15,6 +15,7 @@ Keep this computer awake while you drive: closing a laptop's lid sleeps it, and 
 
 ```sh
 10and2 status    # whether it's connected, and what 10 & 2 can see and do
+10and2 whoami    # which 10 & 2 account it's signed in to
 10and2 agents    # choose again which agents to connect, and what 10 & 2 may do
 10and2 revoke    # disconnect this computer
 10and2 uninstall # remove everything 10and2 added: its service, hooks, extensions, settings and key
@@ -70,6 +71,10 @@ What you tell it reaches a Copilot session open in a terminal as if you'd typed 
 ## Cursor
 
 10 & 2 works with Cursor's CLI agent (`cursor-agent`): it reads your chats, continues one that's closed within what this computer allows, and starts new work in the project or a worktree inside it. A chat open in a terminal can't be sent to yet: say it there. Nothing to install. The editor's agent isn't reachable yet. Needs cursor-agent 2026.11.19 or newer.
+
+## Lovable and v0
+
+10 & 2 can follow your Lovable projects and v0 chats too, through their own servers: `10and2 lovable login` or `10and2 v0 login` signs this computer in through your browser. It reads what each one did and what it's waiting on. When you say yes, it sends a follow-up or starts something new, and it answers a plan or one of v0's questions. Each message it sends uses your credits there, as if you'd typed it. Approvals for a tool, a secret or a payment are answered in Lovable or v0 themselves. `10and2 lovable logout` signs out again.
 
 ## Your own brain
 

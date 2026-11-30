@@ -180,8 +180,8 @@ const HOUR_TOKEN = `(\\d{1,2}|${Object.keys(HOURS).join("|")}|noon|midday|midnig
  * a half"), so none is guessed.
  */
 const LEFT_OVER = new RegExp(`\\b(\\d+|${[...Object.keys(HOURS), ...Object.keys(TEENS), ...Object.keys(TENS)].join("|")}|half|quarters?)\\b|[½¼¾]`);
-/** A length's unit. */
-const UNIT = /\b(hours?|hrs?|minutes?|mins?)\b/i;
+/** A length's unit, said apart or run on to its number ("20min", "2hrs"). */
+const UNIT = /(?<![a-z])(hours?|hrs?|minutes?|mins?)\b/i;
 
 /** Minutes as said in words or digits ("twenty five", "oh five", "10"). */
 function minutesOf(said: string): number {
@@ -190,6 +190,38 @@ function minutesOf(said: string): number {
   return (TENS[a] ?? TEENS[a] ?? HOURS[a] ?? 0) + (b ? HOURS[b] : 0);
 }
 
+/** The words that may follow a time of day as said ("7 pm", "6 tonight", "3 in the night", "8 tomorrow", "5 or 6"). */
+const AFTER_CLOCK = /^(?:am|pm|tonight|today|tomorrow|morning|evening|afternoon|night|noon|midday|midnight|in|on|at|this|last|then|sharp|please|and|or|to|by|not|no|uhr)$/;
+
+/** Before a count, not a time: "in 20", "within 5", "give me 10", "in about 15". */
+const COUNT_BEFORE = /\b(?:in|within|give (?:me|it|us)|another)\s+(?:about\s+|around\s+|like\s+)?$/;
+/** Before a number that names something: "version 2", "thread 7", "exit 12", "iOS 18". */
+const NAMED_BEFORE = /\b(?:version|v|pr|pull request|thread|number|issue|ticket|build|exit|junction|route|gate|mile|ios|python|node|android|chapter|page|step|item|option|line|room|platform|terminal|highway|interstate|level|season|episode|part|phase|stage|section|bug|card|channel|floor|bay|lane|seat|row|flight|bus|train)\s*#?\s*$/;
+/** After a count, not a time: "2 hours", "10 seconds", "two threads", "3 questions", "one of them". */
+const COUNTED_AFTER = /^\s*(?:seconds?|secs?|hours?|hrs?|minutes?|mins?|days?|nights?|weeks?|fortnights?|months?|years?|threads?|tests?|questions?|ones?|of (?:them|those|these|us|the)|things?|items?|people|percent|failing|more|times?|builds?|prs?|issues?|tickets?|messages?|replies|agents?|projects?|calls?)\b/;
+
+const HOURS_24: Record<string, number> = { thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20, "twenty one": 21, "twenty two": 22, "twenty three": 23 };
+/**
+ * A 24-hour clock said in hundreds ("nineteen hundred", "1900 hours", "oh seven hundred", "13 hundred hours") as "19:00".
+ * Only from 13, or after "oh", so "a hundred minutes" and "two hundred" stay counts (the hill climb).
+ */
+function militaryTime(s: string): string {
+  return s.replace(new RegExp(`\\b(?:(oh|zero) )?(\\d{1,2}|${[...Object.keys(HOURS_24), ...Object.keys(HOURS)].join("|")}) hundred(?: hours)?\\b`, "g"), (all, oh: string | undefined, h: string) => {
+    const n = /^\d/.test(h) ? Number(h) : (HOURS_24[h] ?? HOURS[h]);
+    return (n >= 13 && n <= 23 && !oh) || (oh && n <= 9) ? `${pad(n)}:00` : all;
+  }).replace(/\b([01]\d|2[0-3])([0-5]\d) hours\b/g, "$1:$2");
+}
+/**
+ * A clock time's digits as speech recognition runs them together ("730", "1530", "0700", "1020 am"), as "7:30": only
+ * after a word for a time ("at", "by", "until", "around"…) or alone, or before am, pm or tonight, so "the 405", "PR 1234"
+ * and "in 2026" are never a time (the hill climb). Two numbers apart ("at 8 30") stay unread: engine.md, stage 4's fix5,
+ * left that to the voice eval.
+ */
+function clockDigits(s: string): string {
+  const time = (all: string, pre: string, h: string, m: string) => (Number(h) <= 23 ? `${pre}${h}:${m}` : all);
+  return s.replace(/(^ |\b(?:at|by|until|till|til|before|after|around|about|from|since) )(\d{1,2})([0-5]\d)(?= )/g, time)
+    .replace(/( )(\d{1,2})([0-5]\d)(?= (?:am|pm|tonight)\b)/g, time);
+}
 /** A clock time as heard: its hour (0-23 when its half is known, else 1-12), minute, and whether it was said for tomorrow. */
 export type Heard = { hour: number; minute: number; half: "am" | "pm" | null; tomorrow: boolean };
 
@@ -202,8 +234,14 @@ export type Heard = { hour: number; minute: number; half: "am" | "pm" | null; to
  * small hours.
  */
 export function parseClock(said: string): Heard | null {
-  const s = ` ${said.toLowerCase()} `.replace(/(\d)(am|pm|a\.m\.|p\.m\.)/g, "$1 $2").replace(/a\.m\.|\ba ?m\b/g, " am ").replace(/p\.m\.|\bp ?m\b/g, " pm ")
-    .replace(/o'?clock/g, " ").replace(/(\p{L})-(\p{L})/gu, "$1 $2").replace(/[,!?]/g, " ").replace(/\s+/g, " ");
+  const raw = said.toLowerCase().replace(/[‘’]/g, "'");
+  // Two numbers parted by a comma or the like ("at 8, 10"): a correction or a choice, asked again.
+  if (TWO_NUMBERS.test(raw)) return null;
+  // "in" and a number with no unit ("in 20", "in 15", "in five"): a length whose unit wasn't heard, never that hour (26
+  // November: "in 20" was 8 in the evening, by every caller). "In" before a time's half or o'clock ("in 5 pm") is a time.
+  if (IN_BARE.test(raw.replace(/[,!?]/g, " ").replace(/\s+/g, " "))) return null;
+  const s = clockDigits(militaryTime(` ${raw} `.replace(/(\d)(am|pm|a\.m\.|p\.m\.)/g, "$1 $2").replace(/a\.m\.|\ba ?m\b/g, " am ").replace(/p\.m\.|\bp ?m\b/g, " pm ")
+    .replace(/o'?clock/g, " ").replace(/(\p{L})-(\p{L})/gu, "$1 $2").replace(/[,!?]/g, " ").replace(/(\d)ish\b/g, "$1 ish").replace(/\s+/g, " ")));
   const tomorrow = /\btomorrow\b/.test(s);
   /** The hour said, as a 24-hour clock when it's noon, midnight or written as one, else 1-12. */
   const hourOf = (t: string): { hour: number; clock24: boolean } | null => {
@@ -217,8 +255,8 @@ export function parseClock(said: string): Heard | null {
   const rel = new RegExp(`\\b(quarter|half|${MINUTE_WORDS}|${UNITS}|\\d{1,2})(?: minutes?)? (past|after|to) ${HOUR_TOKEN}\\b`).exec(s);
   // "half seven" (half past it).
   const halfOf = !rel ? new RegExp(`\\bhalf ${HOUR_TOKEN}\\b`).exec(s) : null;
-  // "7:30", "19.30", "7h30", "7"; then "seven", "seven fifty", "seven oh five"; then noon or midnight alone.
-  const digits = !rel && !halfOf ? /\b(\d{1,2})(?:[:.h](\d{2}))?\b/.exec(s) : null;
+  // "7:30", "19.30", "7h30", "7 30", "7"; then "seven", "seven fifty", "seven oh five"; then noon or midnight alone.
+  const digits = !rel && !halfOf ? /\b(\d{1,2})(?:[:.h](\d{2})| ([0-5]\d)(?![:.]?\d))?\b/.exec(s) : null;
   const words = !rel && !halfOf && !digits ? new RegExp(`\\b(${Object.keys(HOURS).join("|")})(?: (${MINUTE_WORDS}))?\\b`).exec(s) : null;
   const named = !rel && !halfOf && !digits && !words ? /\b(noon|midday|midnight)\b/.exec(s) : null;
   if (rel) {
@@ -226,6 +264,12 @@ export function parseClock(said: string): Heard | null {
     if (!h) return null;
     const m = rel[1] === "quarter" ? 15 : rel[1] === "half" ? 30 : minutesOf(rel[1]);
     if (m < 1 || m > 59) return null;
+    // Without "minutes" or a compound ("twenty one past three"), only 5, 10, 20, 25, a quarter or a half are said before
+    // past or to: "3 to 4", "8 to 9", "from 3
+    // to 5", "between 5 to 6" are two hours, a range, never 3:57 (the hill climb). Nor is a count in digits one before
+    // its hour ("5 to 6", "10 to 11"), written as a range; in words, "ten to eleven" is the time.
+    const plain = !/\bminutes?\b/.test(rel[0]) && !/^(?:twenty|thirty|forty|fifty)\b/.test(rel[1]);
+    if (plain && (![5, 10, 15, 20, 25, 30].includes(m) || (rel[2] === "to" && m === h.hour - 1 && /^\d+$/.test(rel[1]) && /^\d+$/.test(rel[3])) || /\b(?:from|between)\s+$/.test(s.slice(0, rel.index)))) return null;
     if (rel[2] === "to") {
       const back = h.clock24 ? (h.hour + 23) % 24 : h.hour === 1 ? 12 : h.hour - 1;
       found = { hour: back, minute: 60 - m, clock24: h.clock24, span: rel[0] };
@@ -236,7 +280,8 @@ export function parseClock(said: string): Heard | null {
     found = { hour: h.hour, minute: 30, clock24: h.clock24, span: halfOf[0] };
   } else if (digits) {
     const h = hourOf(digits[1])!;
-    found = { hour: h.hour, minute: digits[2] ? Number(digits[2]) : 0, clock24: h.clock24 || (digits[1].length === 2 && digits[1].startsWith("0")), span: digits[0] };
+    const minute = digits[2] ?? digits[3];
+    found = { hour: h.hour, minute: minute ? Number(minute) : 0, clock24: h.clock24 || (digits[1].length === 2 && digits[1].startsWith("0")), span: digits[0] };
   } else if (words) {
     found = { hour: HOURS[words[1]], minute: words[2] ? minutesOf(words[2]) : 0, clock24: false, span: words[0] };
   } else if (named) {
@@ -244,6 +289,18 @@ export function parseClock(said: string): Heard | null {
     found = { hour: h.hour, minute: 0, clock24: true, span: named[0] };
   }
   if (!found) return null;
+  // A number that counts something or names one is never a clock time (the phrase-parsing hill climb,
+  // docs/hillclimb/phrase-parsing.md): "in 20", "give me 5", "in 10 seconds", "2 hours", "two threads", "version 2",
+  // "thread 7", "the first one".
+  const before = s.slice(0, s.indexOf(found.span));
+  const after = s.slice(s.indexOf(found.span) + found.span.length);
+  if (COUNT_BEFORE.test(before) || NAMED_BEFORE.test(before) || COUNTED_AFTER.test(after)) return null;
+  if (found.span.trim() === "one" && (/\b(?:first|second|third|last|next|other|this|that|which|each|any|every|another)\s*$/.test(before) || /^\s*(?:of|more|sec|second|moment)\b/.test(after))) return null;
+  // A word straight after the time that isn't a clock's ("in 20 secs", "20 m", "20 Minuten", "20 timer"): another unit
+  // or another language's, never an hour guessed (26 November: "in 20 Minuten" was 8 in the evening).
+  const match = (rel ?? halfOf ?? digits ?? words ?? named)!;
+  const nextWord = /^ (\p{L}+)/u.exec(s.slice(match.index + match[0].length));
+  if (nextWord && !AFTER_CLOCK.test(nextWord[1])) return null;
   // Noon and midnight both said ("midnight or noon") can't be told apart, nor noon and a word for the night or the
   // morning ("tonight at 12 noon", "12 am noon", "12 noon in the evening": both reviews' nits on fix6).
   if (/\b(noon|midday)\b/.test(s) && /\b(midnight|am|morning|evening|night|tonight)\b/.test(s)) return null;
@@ -259,10 +316,16 @@ export function parseClock(said: string): Heard | null {
     if (found.hour !== 12) return null;
     found = { ...found, clock24: true };
   }
-  if (LEFT_OVER.test(s.replace(found.span, " "))) return null;
+  // A number left over, or a road or a code beside it ("at 7 on the M25", "by 6 near the A14"): unclear.
+  if (LEFT_OVER.test(s.replace(found.span, " ")) || /\b[a-z]+\d+\b/.test(s)) return null;
   let { hour } = found;
   const { minute } = found;
   if (hour > 23 || minute > 59) return null;
+  // A time that says two halves of the day ("7 am in the evening", "this morning at 8 pm", "15 am", "11 in the
+  // afternoon", "tonight at 9 am") can't be told apart, so none is guessed (the hill climb).
+  const am = /\b(am|morning)\b/.test(s);
+  if ((am && /\b(pm|afternoon|evening)\b/.test(s)) || (found.clock24 && hour > 12 && am)) return null;
+  if (!found.clock24 && ((/\bafternoon\b/.test(s) && hour >= 7 && hour <= 11) || (am && /\btonight\b/.test(s) && hour >= 6 && hour <= 11))) return null;
   let half: Heard["half"];
   if (found.clock24) half = hour >= 12 ? "pm" : "am";
   else if (/\b(am|morning)\b/.test(s)) half = "am";
@@ -317,14 +380,30 @@ const COUNT_WORDS = `(?:(?:${[...Object.keys(TENS), "sixty", "seventy", "eighty"
 const NUMBER_WORDS = `(?:${COUNT_WORDS}|an?)`;
 
 /**
- * Words as heard, for reading a time or a length: lower case, no commas, "forty-five" as "forty five", and a fraction
+ * Words as heard, for reading a time or a length: lower case, no commas, "forty-five" as "forty five", a 24-hour clock in
+ * hundreds as one ("1900 hours" is 19:00, never a length: `militaryTime`), and a fraction
  * written after a number in digits ("2½", "2 1/2" as "2 and a half"; "1/2 hour" as "half hour"), so "1/2" isn't read as
- * a date.
+ * a date. "A hundred minutes" and "one hundred and twenty minutes" are 100 and 120.
  */
+/** "in" and a number with no unit after it (see parseClock). */
+const IN_BARE = new RegExp(`\\bin (?:\\d{1,2}|${COUNT_WORDS})\\b(?![:.h]\\d)(?! ?(?:a ?m|p ?m|a\\.m|p\\.m|o'?clock)\\b)`);
+/** Two numbers parted by a comma or the like, in digits or words: a correction or a choice ("at 8, 10", "at eight, ten",
+ *  "in 2, 3 hours"), never one time. */
+const TWO_NUMBERS = new RegExp(`(?:\\d|\\b(?:${COUNT_WORDS}))(?: ?o['‘’]?clock)?\\s*[,!?;]\\s*(?:\\d|(?:${COUNT_WORDS})\\b)`, "i");
+
 function heardWords(said: string): string {
-  return ` ${said.toLowerCase()} `.replace(/(\p{L})-(\p{L})/gu, "$1 $2").replace(/[,!?]/g, " ")
+  return militaryTime(` ${said.toLowerCase()} `.replace(/[‘’]/g, "'")).replace(/(\p{L})-(\p{L})/gu, "$1 $2").replace(/[,!?]/g, " ")
     .replace(/(\d)\s*½|(\d)\s+1\/2\b(?!\/)/g, "$1$2 and a half").replace(/(\d)\s*¼|(\d)\s+1\/4\b(?!\/)/g, "$1$2 and a quarter").replace(/(\d)\s*¾|(\d)\s+3\/4\b(?!\/)/g, "$1$2 and three quarters")
-    .replace(/(^|\s)(?:½|1\/2)\s*(?=hours?\b)/g, "$1half ").replace(/\s+/g, " ");
+    .replace(/(^|\s)(?:½|1\/2)\s*(?=(?:an? )?hours?\b)/g, "$1half ").replace(/(^|\s)(?:¾|3\/4)\s*(?=of an hour\b)/g, "$1three quarters ")
+    .replace(/\b(?:a|one) hundred(?: and ((?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?: (?:one|two|three|four|five|six|seven|eight|nine))?|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|one|two|three|four|five|six|seven|eight|nine))? (?=minutes?\b|mins?\b)/g, (_, n: string | undefined) => `${100 + (n ? numberOf(n)! : 0)} `)
+    .replace(/\s+/g, " ")
+    // Speech recognition's homophones before a unit (the hill climb): "in to hours", "for too minutes", "for for hours",
+    // "in and hour"; and "hour and a half" with its article dropped, "an hour and half", "an hour an a half".
+    .replace(/\b(in|for|after|within|about) (?:to|too)(?= (?:hours?|hrs?|minutes?|mins?)\b)/g, "$1 two")
+    .replace(/\b(in|for|after|within|about) for(?= (?:hours?|hrs?|minutes?|mins?)\b)/g, "$1 four")
+    .replace(/\b(in|for|after|within|about) and(?= hour\b)/g, "$1 an")
+    .replace(/(^ |\b(?:in|for|after|within|about) )hour and (?:a )?half\b/g, "$1an hour and a half")
+    .replace(/\b(an?|one) hour an(?:d)? (?:a )?half\b/g, "$1 hour and a half");
 }
 
 /** A half or a quarter said with a number ("two and a half hours", "an hour and three quarters"), as a fraction of it. */
@@ -347,6 +426,8 @@ const fractionOf = (said: string | undefined) => (!said ? 0 : said === "a half" 
  * else.
  */
 export function parseLength(said: string, only = false): number | null {
+  // A sentence's full stop ("45 minutes."), as written: not a mark among lengths.
+  said = said.trim().replace(/\.$/, "");
   if (only && /[,!?;:]/.test(said)) return null;
   if (only) {
     const h = heardWords(said).trim();
@@ -468,15 +549,22 @@ function onDay(date: string, h: Heard, zone: string, now: number): { at: number;
  * ("today at 5", "tonight at 8", "this morning at 9") that has passed, in either mode.
  */
 export function parseWhen(said: string, zone: string | null, now: number, o: { days?: boolean } = {}): { at: number; clock: boolean; ms?: number; guessed?: true } | "repeats" | "zone" | "passed" | null {
+  // Before heardWords takes the commas out ("at 8, 10" isn't 8:10).
+  if (TWO_NUMBERS.test(said)) return null;
   const s = heardWords(said);
+  // Taken back ("in an hour, cancel that", "never mind"): no time.
+  if (/\b(?:cancel that|never ?mind|scratch that|forget it)\b/.test(s)) return null;
   if (REPEATS.test(s)) return "repeats";
+  // A time past ("an hour ago", "20 minutes ago") is never one from now (the hill climb: it was "in 60").
+  if (/\bago\b/.test(s)) return null;
   const count = DAY_COUNT.exec(s);
   if (count) {
     // A watch's time (no `days`): days only, as a length; any other unit is no time, as a date is.
     if (!o.days && !count[2].startsWith("d")) return null;
     const n = /^\d/.test(count[1]) ? Number(count[1]) : numberOf(count[1]);
     const days = n === null ? null : n * UNIT_DAYS[count[2][0]];
-    const rest = s.replace(count[0], " ");
+    // The count goes with the "in" or "after" said before it, so the hour left isn't read as a count ("in 2 days 3 pm").
+    const rest = s.replace(new RegExp(`(?:\\b(?:in|after) )?${count[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), " ");
     if (days === null || DATE_WORDS.test(rest) || DAY_COUNT.test(rest) || /\b(today|tonight|tomorrow|days?|nights?)\b/.test(rest)) return null;
     // A choice or a range ("a day or two", "2 or 3 days", "2 to 3 days", "in 2 days or 3 hours"): no time, never one of
     // them guessed (the skeptic's on fix4: "in a day or two" was 2 tomorrow afternoon).
@@ -525,7 +613,12 @@ export function parseWhen(said: string, zone: string | null, now: number, o: { d
   // past seven", "5 minutes to 6"; the Skeptic's and Fable's findings on 3.6 to 3.8, and Fable's on the second review:
   // "after two and a half hours" was 2 o'clock).
   const minutesPast = new RegExp(`\\b(?:${MINUTE_WORDS}|${UNITS}|\\d{1,2}) minutes? (?:past|after|to) ${HOUR_TOKEN}\\b`).exec(s);
-  if (UNIT.test(minutesPast ? s.replace(minutesPast[0], " ") : s)) {
+  const unitsSaid = minutesPast ? s.replace(minutesPast[0], " ") : s;
+  if (UNIT.test(unitsSaid)) {
+    // Two lengths of one unit side by side ("in 10 minutes, 20 minutes", "in 1 hour and 1 hour"): a correction, never
+    // their sum (the hill climb); half or a quarter of an hour after hours still adds ("in 2 hours and half an hour").
+    const units = unitsSaid.replace(/\b(?:half an? hour|a half hour|half hour|(?:three )?quarters? of an hour|a quarter hour)\b/g, " ");
+    if ((units.match(/(?<![a-z])(?:minutes?|mins?)\b/g)?.length ?? 0) > 1 || (units.match(/(?<![a-z])(?:hours?|hrs?)\b/g)?.length ?? 0) > 1) return null;
     const ms = parseLength(s);
     return ms === null ? null : { at: now + ms, clock: false, ms };
   }
@@ -550,7 +643,7 @@ export function parseWhen(said: string, zone: string | null, now: number, o: { d
  * Why a time for later that `parseWhen` couldn't read wasn't, so it's asked again in the words that help (later-lines.ts;
  * Fable's should on fix4): "day", a day or a date it can't place ("next Friday at 8", "on the 22nd at 3", "in a couple of
  * days", "in a day or two"); "midnight", midnight with a day it can place ("Friday at midnight", "tomorrow at 12 am");
- * "time", a day it can place with no time read ("tomorrow morning", "Friday night", "Saturday at 8 30", "in 2 days at 3 or
+ * "time", a day it can place with no time read ("tomorrow morning", "Friday night", "Saturday at 8 or 9", "in 2 days at 3 or
  * 4"); null, no day heard ("end of day"), or days with a length not read as one ("in 2 days or 3 hours").
  */
 export function whyUnread(said: string): "day" | "midnight" | "time" | null {
@@ -675,9 +768,12 @@ const clockOnly = (s: string) => !s.replace(/(\d)(am|pm)\b/g, "$1 $2").replace(C
  * or `last` is asked for and there's none: "Since when?".
  */
 export function parseSince(said: string | null | undefined, zone: string, now: number, last: number | null): number | "repeats" | null {
-  const s = heardWords(said ?? "").replace(/[.]/g, " ").replace(/\s+/g, " ").trim().replace(/^(?:since|from|after) /, "").replace(/^(?:the start of|the beginning of) /, "");
+  // Before heardWords takes the commas out ("since 8, 10 am" isn't 8:10).
+  if (said && TWO_NUMBERS.test(said)) return null;
+  // "p.m." and "a.m." as one word before the full stops go ("3 p.m." was "3 p m", no time: the hill climb).
+  const s = heardWords(said ?? "").replace(/\b([ap])\.m\.?/g, "$1m").replace(/[.]/g, " ").replace(/\s+/g, " ").trim().replace(/^(?:since|from|after) /, "").replace(/^(?:the start of|the beginning of) /, "");
   if (REPEATS.test(s)) return "repeats";
-  if (!s || /^(?:my |the )?(?:last|previous) (?:call|drive|briefing|time)$|^(?:i|we) (?:last )?(?:talked|spoke)$/.test(s)) return last;
+  if (!s || /^(?:my |the |our )?(?:last|previous) (?:call|drive|briefing|time)$|^(?:i|we) (?:last )?(?:talked|spoke|called)$/.test(s)) return last;
   const today = clockOf(now, zone).date;
   const yesterday = prevDate(today);
   const before = (time: string) => {
@@ -744,7 +840,7 @@ export function parseSince(said: string | null | undefined, zone: string, now: n
     return dates.length === 1 ? dates[0] : null;
   }
   // "2 hours ago", "the last 2 hours", "the past hour", "30 minutes ago", "the last 10 minutes": now less that long.
-  const ago = /^(?:(?:the )?(?:last|past) (.+)|(.+) ago)$/.exec(s);
+  const ago = /^(?:(?:in |over |within |during )?(?:the )?(?:last|past) (.+)|(.+) ago)$/.exec(s);
   if (ago && /\b(?:hours?|hrs?|minutes?|mins?)\b/.test(ago[1] ?? ago[2])) {
     const span = (ago[1] ?? ago[2]).replace(/^hour\b/, "an hour").replace(/^minute\b/, "a minute");
     const ms = /\b(?:days?|weeks?|months?|years?)\b/.test(span) ? null : parseLength(span);

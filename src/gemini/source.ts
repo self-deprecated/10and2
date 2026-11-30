@@ -17,8 +17,12 @@ import { GeminiSession } from "./session.ts";
 /** Gemini's own folder: `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini`. */
 export const geminiDir = (env: NodeJS.ProcessEnv = process.env) => join(env.GEMINI_CLI_HOME || homedir(), ".gemini");
 
-/** A process that's Gemini CLI: `gemini …`, or Node running its bundle (`…/gemini-cli/bundle/gemini.js`, `.gemini-wrapped`). */
-export const isGemini = (args: string[]) => args.slice(0, 3).some((a) => /(?:^|[/\\])(?:\.?gemini(?:-wrapped)?|gemini\.js)$/.test(a) || /gemini-cli[/\\].*gemini\.js$/.test(a));
+/**
+ * A process that's Gemini CLI: `gemini …`, or Node running its bundle (`…/gemini-cli/bundle/gemini.js`, `.gemini-wrapped`),
+ * its script the first argument after Node's own options (the worker Gemini starts with `--max-old-space-size`).
+ */
+export const isGemini = (args: string[]) => [...args.slice(0, 3), args.slice(1).find((a) => !a.startsWith("-"))]
+  .some((a) => a !== undefined && (/(?:^|[/\\])(?:\.?gemini(?:-wrapped)?|gemini\.js)$/.test(a) || /gemini-cli[/\\].*gemini\.js$/.test(a)));
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const readJson = (p: string): any => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
@@ -29,6 +33,7 @@ export class GeminiSource implements Source {
   readonly name = "Gemini CLI";
   readonly command: string[];
   readonly worktrees = join(".gemini", "worktrees");
+  readonly openGuessed = true;
   readonly dir: string;
   private readonly readers = new Map<string, GeminiSession>();
   private readonly roots = new Map<string, string>();

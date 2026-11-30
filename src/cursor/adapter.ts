@@ -16,7 +16,7 @@ import { pidState, procStart, sessionId } from "../claude/registry.ts";
 import { spawnCommand } from "../command.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
-import { CursorChat } from "./chat.ts";
+import { CursorChat, PROMPT_CHARS } from "./chat.ts";
 import { bucketOf, cursorConfigDir, cursorDataDir } from "./paths.ts";
 import { openChats } from "./open.ts";
 import { chatSettings, createChat, listModels, runArgs } from "./cli.ts";
@@ -376,7 +376,8 @@ export class CursorAdapter implements Adapter {
     child.stdin!.end(action.message);
     child.unref();
     const deadline = Date.now() + (this.opts.acceptanceTimeoutMs ?? 30_000);
-    const words = action.message.trim();
+    // As the chat keeps them: a long prompt is cut there.
+    const words = action.message.trim().slice(0, PROMPT_CHARS).trim();
     while (Date.now() < deadline) {
       let chat = this.chats.get(id);
       if (!chat) { const dir = join(this.chatsDir, bucketOf(cwd), id); chat = new CursorChat(id, dir); this.chats.set(id, chat); }

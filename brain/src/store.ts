@@ -15,6 +15,20 @@ import type { Delivery, ReachOut } from "./reach.ts";
 import { isNotify, type ThreadNotify } from "./follow.ts";
 import { reasonText, type EndReason } from "./voice/endReason.ts";
 import type { CostRow } from "./spend.ts";
+import { parseBatch, type DictateBatch } from "./dictate-items.ts";
+import { fromLegacyRundown, markChunkTold, markTold, parseReplyWalk, parseWalk, WALK_KEPT_MS, type ReplyWalk, type Walk } from "./walk.ts";
+export type { Walk, WalkScope } from "./walk.ts";
+
+/** A `dictate_batches` row as a batch: only one that reads as one (`parseBatch`) under its own id and conversation, never another's. */
+function batchRow(r: { id: string; conversation_id?: string | null; batch: string }): DictateBatch | null {
+  const b = parseBatch(r.batch);
+  if (!b || b.id !== r.id) return null;
+  if ("conversation_id" in r && (b.conversationId ?? null) !== (r.conversation_id ?? null)) return null;
+  return b;
+}
+
+/** How long a batch of dictated threads (dictate-split.ts) is kept untouched. */
+export const DICTATE_BATCH_KEPT_MS = 14 * 86_400_000;
 
 /** How long a reading (a reply's prepared text, a dictated readback) is kept: on Lattice and in the cloud alike. */
 export const READINGS_KEPT_MS = 30 * 86_400_000;
@@ -66,7 +80,7 @@ export type Proposal = {
    * `confirm`: how the user must agree to it (proposals.ts `Level`); none (a proposal made before levels): the readback
    * heard, then a yes.
    */
-  fields: { message?: string; until?: string; /** The zone `until` was read in (stage 3.8): its lines say it there. */ tz?: string; draftId?: string; placeId?: string; place?: string; title?: string; profile?: LaunchProfile; model?: { id: string; name: string; said: boolean; provider?: string; /** The user named its provider. */ named?: boolean }; itemId?: string; target?: string; keptId?: string; /** A tap on a question's own option (a notification's button): sent only while the thread asks it. */ questionId?: string; confirm?: "none" | "yes" | "readback" | "tap"; /** Carried out by the brain on the user's spoken yes (`VoiceSession.yesHeard`). */ heardYes?: boolean; /** The user's first answer to its readback was a yes or a keep (`VoiceSession.answered`). */ answered?: boolean; /** Stage 4b: set up for later, due then (ms), its readback's time read in `tz`. */ at?: number; /** Its card in Call mode (later-lines.ts `LaterCard`). */ card?: LaterCard; /** Commands that wait: a message for a thread holding a command, which stops it (its readback said so). */ held?: { matched: string; questionId: string }; /** Fable's 4-K: a write from a reply's notification (a quick reply, Reply…), the reach-out of the reply it answers: sent only while that reply is still the thread's latest. */ afterReply?: string; /** How the user agreed to a send (the Timeline's "how each send was approved"): a spoken yes, Send tapped, Face ID, or from a notification on the lock screen. */ approved?: Approved; /** Sent from a notification (`via: lock_screen`): an answer's button, a quick reply, Reply…, Send now. */ noted?: true; /** Not sent because its computer was offline (carryOut's refusal). */ offline?: true;
+  fields: { message?: string; until?: string; /** The zone `until` was read in (stage 3.8): its lines say it there. */ tz?: string; draftId?: string; /** A Point by Point walkthrough whose bundled answers this sends (deleted once sent). */ walkId?: string; placeId?: string; place?: string; title?: string; profile?: LaunchProfile; model?: { id: string; name: string; said: boolean; provider?: string; /** The user named its provider. */ named?: boolean }; itemId?: string; target?: string; keptId?: string; /** Drafts' Send of several kept replies as one message (`/api/reply` with `parts`): each, claimed in its dictated batch before it goes (`claimBatchItem`). */ keptIds?: string[]; /** A tap on a question's own option (a notification's button): sent only while the thread asks it. */ questionId?: string; confirm?: "none" | "yes" | "readback" | "tap"; /** Carried out by the brain on the user's spoken yes (`VoiceSession.yesHeard`). */ heardYes?: boolean; /** The user's first answer to its readback was a yes or a keep (`VoiceSession.answered`). */ answered?: boolean; /** Stage 4b: set up for later, due then (ms), its readback's time read in `tz`. */ at?: number; /** Its card in Call mode (later-lines.ts `LaterCard`). */ card?: LaterCard; /** Commands that wait: a message for a thread holding a command, which stops it (its readback said so). */ held?: { matched: string; questionId: string }; /** Fable's 4-K: a write from a reply's notification (a quick reply, Reply…), the reach-out of the reply it answers: sent only while that reply is still the thread's latest. */ afterReply?: string; /** How the user agreed to a send (the Timeline's "how each send was approved"): a spoken yes, Send tapped, Face ID, or from a notification on the lock screen. */ approved?: Approved; /** Sent from a notification (`via: lock_screen`): an answer's button, a quick reply, Reply…, Send now. */ noted?: true; /** Not sent because its computer was offline (carryOut's refusal). */ offline?: true;
     /**
      * 4-J, a chain: the thread its first step waits for (its run at the readback, past which a clean finish is the
      * trigger), the time it mustn't go before, the steps after the first, its tail ("and call me when that's done") and
@@ -102,17 +116,29 @@ export type ConversationSummary = { id: string; startedAt: number; lastActive: n
 
 export type OperationState = "running" | "done" | "failed" | "unknown";
 
+export type LoopHandoff = {
+  itemId?: string;
+  handle?: string;
+  playback: "read" | "point_by_point" | "talk";
+  skillPlayback?: "read" | "point_by_point" | "talk";
+  longFallback?: "read" | "point_by_point" | "talk";
+  longParagraphs?: number;
+  timeoutMinutes?: number;
+  skillId?: string;
+};
+
 /**
  * What a conversation hung up to hand the phone (`/api/wait`): a thread's name, and which reply to read out
- * (`read_aloud`) or which thread to dictate a reply to (`dictate`).
+ * (`read_aloud`), which thread to dictate a reply to (`dictate`), or Hold (`hold`), optionally in a Ping-Pong `loop`.
  */
 export type Handoff =
-  | { handle: string; reply: { itemId: string; messageId: string } }
-  | { handle: string; dictate: { itemId: string } }
+  | { handle: string; reply: { itemId: string; messageId: string }; loop?: LoopHandoff }
+  /** `gishgallop`: several threads dictated at once, split by the brain once they're back (dictate-split.ts). */
+  | { handle: string; dictate: { itemId: string; gishgallop?: true }; loop?: LoopHandoff }
   /** The session reached its cap: the phone carries the call on in a new one, at once. */
   | { handle: string; rollover: true }
   /** Hold: the phone listens for the wake word to come back, calling back if a wait started after it is ready. */
-  | { handle: string; hold: true };
+  | { handle: string; hold: true; loop?: LoopHandoff };
 
 /**
  * A reply kept for later in a call (`keep`), unsent: what the phone's Drafts lists, until it's sent or discarded.
@@ -148,6 +174,7 @@ CREATE TABLE IF NOT EXISTS heard (
   conversation_id TEXT NOT NULL, item_id TEXT NOT NULL, run_at INTEGER NOT NULL, question TEXT, at INTEGER NOT NULL, PRIMARY KEY (conversation_id, item_id));
 CREATE TABLE IF NOT EXISTS briefed (item_id TEXT PRIMARY KEY, reply_at INTEGER NOT NULL, content_key TEXT, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS aliases (conversation_id TEXT NOT NULL, name TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (conversation_id, name));
+CREATE TABLE IF NOT EXISTS walks (id TEXT PRIMARY KEY, walk TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER,
   billed_seconds REAL, end_reason TEXT, closed_at INTEGER, hangup_failed_at INTEGER,
@@ -181,6 +208,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS purposes (
   item_id TEXT PRIMARY KEY, first_ask TEXT, first_ask_at INTEGER, complete INTEGER NOT NULL DEFAULT 0, started_at INTEGER,
   purpose TEXT, about TEXT, made_by TEXT, made_at INTEGER, tried_at INTEGER, tried_run TEXT, missing_at INTEGER);
+CREATE TABLE IF NOT EXISTS dictate_batches (
+  id TEXT PRIMARY KEY, conversation_id TEXT, batch TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 `;
 
 /** How long what's kept for a thread's purpose outlasts the thread on the list (`Store.forgetPurposes`). */
@@ -247,6 +276,15 @@ export class Store {
     if (!(this.db.prepare("PRAGMA table_info(sessions)").all() as any[]).some((c) => c.name === "view")) this.db.exec("ALTER TABLE sessions ADD COLUMN view TEXT");
     // What Driver said that didn't happen, with its correction (`correctLastTurn`).
     if (!(this.db.prepare("PRAGMA table_info(turns)").all() as any[]).some((c) => c.name === "corrected")) this.db.exec("ALTER TABLE turns ADD COLUMN corrected TEXT");
+    // 24 November: conversation-scoped `rundowns` moved to per-user `walks` with an explicit cursor (docs/launch/walk.md).
+    if (this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rundowns'").get()) {
+      const old = this.db.prepare("SELECT conversation_id, rundown, at FROM rundowns").all() as { conversation_id: string; rundown: string; at: number }[];
+      for (const row of old) {
+        const w = fromLegacyRundown(row.rundown, row.conversation_id);
+        if (w) this.db.prepare("INSERT INTO walks (id, walk, at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING").run(`w-${row.conversation_id}`, JSON.stringify(w), row.at);
+      }
+      this.db.exec("DROP TABLE rundowns");
+    }
   }
 
   // --- cards and briefing ---
@@ -447,6 +485,26 @@ export class Store {
   draftProposals(draftId: string): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals WHERE json_extract(fields, '$.draftId') = ? ORDER BY created_at").all(draftId) as any[]).map(rowToProposal);
   }
+  /**
+   * Every proposal that sends or starts kept reply `keptId`, oldest first: on its own (`keptId`), or with others as one
+   * message (Drafts' several sent as one, `keptIds`), so whatever looks for what became of it finds either.
+   */
+  keptProposals(keptId: string): Proposal[] {
+    return (this.db.prepare("SELECT * FROM proposals WHERE json_extract(fields, '$.keptId') = ? OR EXISTS (SELECT 1 FROM json_each(fields, '$.keptIds') WHERE value = ?) ORDER BY created_at").all(keptId, keptId) as any[]).map(rowToProposal);
+  }
+  /**
+   * Of kept replies `ids`, those a proposal carried out has sent already (on its own, `keptId`, or with others as one
+   * message, `keptIds`): gone through, though the brain may have stopped before it was no longer kept.
+   */
+  sentKept(ids: readonly string[]): Set<string> {
+    if (!ids.length) return new Set();
+    const rows = this.db.prepare(
+      `SELECT json_extract(fields, '$.keptId') AS k FROM proposals WHERE state IN ('executed', 'partial') AND json_extract(fields, '$.keptId') IS NOT NULL
+       UNION SELECT j.value AS k FROM proposals, json_each(proposals.fields, '$.keptIds') AS j WHERE proposals.state IN ('executed', 'partial')`,
+    ).all() as { k: unknown }[];
+    const want = new Set(ids);
+    return new Set(rows.flatMap((r) => (typeof r.k === "string" && want.has(r.k) ? [r.k] : [])));
+  }
   recentProposals(limit: number): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals ORDER BY created_at DESC LIMIT ?").all(limit) as any[]).map(rowToProposal);
   }
@@ -535,6 +593,66 @@ export class Store {
   }
   aliasFor(conversationId: string, name: string): string | null {
     return (this.db.prepare("SELECT item_id FROM aliases WHERE conversation_id = ? AND name = ?").get(conversationId, name) as any)?.item_id ?? null;
+  }
+
+  // --- walks: per-user numbered cursors (rundowns, etc.) that survive across calls and conversations ---
+  walk(id: string): Walk | null {
+    const r = this.db.prepare("SELECT walk FROM walks WHERE id = ?").get(id) as any;
+    return r ? parseWalk(r.walk) : null;
+  }
+  /** The newest active walk untouched for less than `WALK_KEPT_MS`, pruning older ones. */
+  activeWalk(now = Date.now()): { id: string; walk: Walk; at: number } | null {
+    this.db.prepare("DELETE FROM walks WHERE at < ?").run(now - WALK_KEPT_MS);
+    const rows = this.db.prepare("SELECT id, walk, at FROM walks ORDER BY at DESC").all() as { id: string; walk: string; at: number }[];
+    for (const r of rows) {
+      const w = parseWalk(r.walk);
+      if (w) return { id: r.id, walk: w, at: r.at };
+    }
+    return null;
+  }
+  saveWalk(id: string, walk: Walk, now = Date.now()) {
+    this.db.prepare("DELETE FROM walks WHERE at < ?").run(now - WALK_KEPT_MS);
+    // Keep only one active thread walk per user so stale callbacks from a superseded walk can never hijack activeWalk().
+    const existing = this.db.prepare("SELECT id, walk FROM walks WHERE id != ?").all(id) as { id: string; walk: string }[];
+    for (const r of existing) {
+      if (parseWalk(r.walk)) this.db.prepare("DELETE FROM walks WHERE id = ?").run(r.id);
+    }
+    this.db.prepare("INSERT INTO walks (id, walk, at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET walk = excluded.walk, at = excluded.at").run(id, JSON.stringify(walk), now);
+  }
+  deleteWalk(id: string) {
+    this.db.prepare("DELETE FROM walks WHERE id = ?").run(id);
+  }
+  /** The user has heard Driver name `itemId` in walk `id` (delivery-gated via `whenSaid`). */
+  toldInWalk(id: string, itemId: string, _now = Date.now()) {
+    const w = this.walk(id);
+    if (!w) return;
+    const next = markTold(w, itemId);
+    if (next !== w) this.db.prepare("UPDATE walks SET walk = ? WHERE id = ?").run(JSON.stringify(next), id);
+  }
+  /** A Point by Point reply-chunk walk by id, or null when missing or not a reply walk. */
+  replyWalk(id: string): ReplyWalk | null {
+    const r = this.db.prepare("SELECT walk FROM walks WHERE id = ?").get(id) as { walk: string } | undefined;
+    return r ? parseReplyWalk(r.walk) : null;
+  }
+  /** The newest active reply-chunk walk (optionally scoped to one thread), sharing the `walks` table. */
+  activeReplyWalk(itemId?: string, now = Date.now()): { id: string; walk: ReplyWalk; at: number } | null {
+    this.db.prepare("DELETE FROM walks WHERE at < ?").run(now - WALK_KEPT_MS);
+    const rows = this.db.prepare("SELECT id, walk, at FROM walks ORDER BY at DESC").all() as { id: string; walk: string; at: number }[];
+    for (const r of rows) {
+      const w = parseReplyWalk(r.walk);
+      if (w && (!itemId || w.itemId === itemId)) return { id: r.id, walk: w, at: r.at };
+    }
+    return null;
+  }
+  saveReplyWalk(id: string, walk: ReplyWalk, now = Date.now()) {
+    this.db.prepare("DELETE FROM walks WHERE at < ?").run(now - WALK_KEPT_MS);
+    this.db.prepare("INSERT INTO walks (id, walk, at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET walk = excluded.walk, at = excluded.at").run(id, JSON.stringify(walk), now);
+  }
+  toldInReplyWalk(id: string, chunkId: string, now = Date.now()) {
+    const w = this.replyWalk(id);
+    if (!w) return;
+    const next = markChunkTold(w, chunkId);
+    if (next !== w) this.saveReplyWalk(id, next, now);
   }
 
   // --- stars: the threads the user picked to follow in the car ---
@@ -971,9 +1089,93 @@ export class Store {
   unclaimDelivery(key: string, channel: Delivery["channel"]) {
     this.db.prepare("DELETE FROM deliveries WHERE key = ? AND channel = ? AND state = 'sending'").run(key, channel);
   }
+  /** A delivery taken back (a call handed its news back untold, engine.ts `givenBack`): the channel may be tried again. */
+  forgetDelivery(key: string, channel: Delivery["channel"]) {
+    this.db.prepare("DELETE FROM deliveries WHERE key = ? AND channel = ?").run(key, channel);
+  }
   updateDelivery(d: Delivery) {
     this.db.prepare("UPDATE deliveries SET state = ?, accepted_at = ?, missed_at = ?, callback = ? WHERE key = ? AND channel = ?")
       .run(d.state, d.acceptedAt ?? null, d.missedAt ?? null, d.callback ?? null, d.key, d.channel);
+  }
+
+  // --- dictation outside a call, split into threads (dictate-split.ts), kept 14 days untouched ---
+  /** Keeps `b` (as new, or over the batch of its id), forgetting batches untouched for `DICTATE_BATCH_KEPT_MS`. */
+  saveDictateBatch(b: DictateBatch, now = Date.now()) {
+    this.pruneDictateBatches(now - DICTATE_BATCH_KEPT_MS);
+    this.db.prepare(
+      `INSERT INTO dictate_batches (id, conversation_id, batch, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+       conversation_id = excluded.conversation_id, batch = excluded.batch, updated_at = excluded.updated_at`,
+    ).run(b.id, b.conversationId ?? null, JSON.stringify(b), b.createdAt, b.updatedAt);
+  }
+  /** `b` changed: kept with its `updatedAt` (the caller's). */
+  updateDictateBatch(b: DictateBatch) {
+    this.db.prepare("UPDATE dictate_batches SET conversation_id = ?, batch = ?, updated_at = ? WHERE id = ?").run(b.conversationId ?? null, JSON.stringify(b), b.updatedAt, b.id);
+  }
+  /**
+   * Batch `id` changed by `change` in one transaction, read and written together, so two changes at once (two phones'
+   * Start, Drafts' Send) each see the other's: what `change` returns is kept when it's a new object. The batch as it is
+   * then, or null when there's none (or it's past its 14 days).
+   */
+  changeDictateBatch(id: string, change: (b: DictateBatch) => DictateBatch, now = Date.now()): DictateBatch | null {
+    return this.db.transaction(() => {
+      const b = this.dictateBatch(id, now);
+      if (!b) return null;
+      const next = change(b);
+      if (next !== b) this.updateDictateBatch(next);
+      return next;
+    });
+  }
+  /** Batch `id`, unless it's past its 14 days untouched (or doesn't read as one). */
+  dictateBatch(id: string, now = Date.now()): DictateBatch | null {
+    const r = this.db.prepare("SELECT id, conversation_id, batch FROM dictate_batches WHERE id = ? AND updated_at >= ?").get(id, now - DICTATE_BATCH_KEPT_MS) as any;
+    return r ? batchRow(r) : null;
+  }
+  /**
+   * Up to `limit` batches within their 14 days (and of conversation `conversationId`, if given), newest first, each one
+   * that reads as a batch under its own id and conversation (`batchRow`): rows that don't are passed over however many
+   * there are, read a page at a time, never counted against `limit`. Those that aren't JSON or name another id or
+   * conversation are left out in SQL already (`CASE`, so `json_extract` never sees a row that isn't JSON); the rest are
+   * checked whole here.
+   */
+  private validBatches(limit: number, now: number, conversationId?: string): DictateBatch[] {
+    const own = "CASE WHEN json_valid(batch) THEN json_extract(batch, '$.id') END = id AND (CASE WHEN json_valid(batch) THEN json_extract(batch, '$.conversationId') END IS conversation_id)";
+    const sql = `SELECT id, conversation_id, batch FROM dictate_batches WHERE updated_at >= ?${conversationId === undefined ? "" : " AND conversation_id = ?"} AND ${own} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`;
+    const since = now - DICTATE_BATCH_KEPT_MS;
+    const page = 50;
+    const out: DictateBatch[] = [];
+    for (let offset = 0; out.length < limit; offset += page) {
+      const params = conversationId === undefined ? [since, page, offset] : [since, conversationId, page, offset];
+      const rows = this.db.prepare(sql).all(...params) as any[];
+      for (const r of rows) {
+        const b = batchRow(r);
+        if (b && (conversationId === undefined || (b.conversationId ?? null) === conversationId) && out.length < limit) out.push(b);
+      }
+      if (rows.length < page) break;
+    }
+    return out;
+  }
+  /** The newest batch within its 14 days, or the newest of one conversation's. */
+  latestDictateBatch(conversationId?: string, now = Date.now()): DictateBatch | null {
+    return this.validBatches(1, now, conversationId)[0] ?? null;
+  }
+  /** The newest batches within their 14 days first. */
+  listDictateBatches(limit = 20, now = Date.now()): DictateBatch[] {
+    return this.validBatches(limit, now);
+  }
+  /** The id of the batch within its 14 days one of whose items is kept reply `keptId`, or null. */
+  dictateBatchWithKept(keptId: string, now = Date.now()): string | null {
+    // Each row read as the other readers do (`batchRow`): one that doesn't read as a batch, or names another batch's id,
+    // is passed over, never an error for every other kept reply's lookup (SQLite's json_each throws on a malformed row).
+    const rows = this.db.prepare("SELECT id, conversation_id, batch FROM dictate_batches WHERE updated_at >= ? AND instr(batch, ?) > 0 ORDER BY updated_at DESC, rowid DESC").all(now - DICTATE_BATCH_KEPT_MS, keptId) as any[];
+    for (const r of rows) {
+      const b = batchRow(r);
+      if (b?.items.some((i) => i.keptId === keptId)) return b.id;
+    }
+    return null;
+  }
+  /** Batches untouched since `before` go (hourly, with the rest of the housekeeping, and as each new one is kept). */
+  pruneDictateBatches(before: number) {
+    this.db.prepare("DELETE FROM dictate_batches WHERE updated_at < ?").run(before);
   }
 
   // --- purposes: why each thread was started (purposes.ts) ---

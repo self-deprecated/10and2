@@ -1,7 +1,8 @@
 // Two-key (docs/launch/spikes/two-key-hold.md): which commands a Bash call runs, as the guard reads them, and whether
 // one of them is on the user's list (policy.ts `guard`). A small reading of shell syntax, enough for the forms agents
 // write: quotes, `;` `&&` `||` `|` `&` `( )` and new lines, redirections (`2>&1`, `>/dev/null`, `&>log`), comments,
-// `$( )` and backticks, `sh -c '…'`, `eval`, a heredoc fed to a shell, wrappers (`sudo`, `env`, `timeout 60`, `nice`,
+// `$( )` and backticks, `sh -c '…'`, `eval`, a heredoc fed to a shell or piped into one (`cat <<EOF | bash`), what
+// `echo` or `printf` pipes into one (`echo 'terraform apply' | sh`), wrappers (`sudo`, `env`, `timeout 60`, `nice`,
 // `xargs`, …), `cd` before a command, git's and Terraform's own options before the subcommand (`git -C repo`,
 // `terraform -chdir=infra`). A `git push` is also read for where it pushes: `git push`, `git push origin HEAD` and
 // `git push -u origin HEAD` on main are pushes to main, `+main` is a force push, `refs/heads/main` is main.
@@ -22,7 +23,8 @@ export const branchAt: BranchOf = (cwd) => {
   } catch { return null; }
 };
 
-type Simple = { words: string[]; heredocs: string[] };
+/** A simple command: its words, the heredocs fed to it, and the command whose output is piped into it (`|`), if any. */
+type Simple = { words: string[]; heredocs: string[]; pipedFrom?: Simple };
 
 /**
  * Where the `)` that closes the `(` at `open` is, past quotes, heredocs (a commit message's "don't" in
@@ -66,14 +68,15 @@ function closing(src: string, open: number): number {
 function parse(src: string): { commands: Simple[]; subs: string[] } {
   const commands: Simple[] = [], subs: string[] = [];
   let current: Simple = { words: [], heredocs: [] };
-  let word = "", inWord = false, drop = false;
+  let word = "", inWord = false, drop = false, hereString = false;
   let heredoc: { strip: boolean } | null = null;
   const pending: { delim: string; strip: boolean; to: Simple }[] = [];
   const endWord = () => {
     if (!inWord) return;
     if (heredoc) pending.push({ delim: word, strip: heredoc.strip, to: current });
+    else if (hereString) current.heredocs.push(word);
     else if (!drop) current.words.push(word);
-    heredoc = null; drop = false; word = ""; inWord = false;
+    heredoc = null; drop = false; hereString = false; word = ""; inWord = false;
   };
   const endCommand = () => { endWord(); if (current.words.length || current.heredocs.length) commands.push(current); current = { words: [], heredocs: [] }; };
   const n = src.length;
@@ -103,7 +106,11 @@ function parse(src: string): { commands: Simple[]; subs: string[] } {
     if (c === "#" && !inWord) { while (i < n && src[i] !== "\n") i++; continue; }
     if (c === " " || c === "\t" || c === "\r") { endWord(); i++; continue; }
     if (c === "\n") {
+      // Right after a `|` (a comment between, or blank lines) the pipe goes on: what follows is still fed what it was.
+      endWord();
+      const piped = current.words.length || current.heredocs.length ? undefined : current.pipedFrom;
       endCommand(); i++;
+      if (piped) current.pipedFrom = piped;
       // The heredocs started on that line: their bodies, up to each one's own line.
       for (const h of pending.splice(0)) {
         const lines: string[] = [];
@@ -125,10 +132,18 @@ function parse(src: string): { commands: Simple[]; subs: string[] } {
       const op = ["<<<", "<<-", "<<", ">>", ">&", "<&", ">|", "<>", ">", "<"].find((o) => src.startsWith(o, i))!;
       i += op.length;
       if (op === "<<" || op === "<<-") { heredoc = { strip: op === "<<-" }; continue; }
+      // A here-string (`bash <<< 'terraform apply'`): its word is fed in, as a heredoc's body is.
+      if (op === "<<<") { hereString = true; continue; }
       if ((op === ">&" || op === "<&") && /[\d-]/.test(src[i] ?? "")) { while (/[\d-]/.test(src[i] ?? "")) i++; continue; }
       drop = true; continue;
     }
-    if ((c === "&" && next === "&") || (c === "|" && (next === "|" || next === "&"))) { endCommand(); i += 2; continue; }
+    if ((c === "&" && next === "&") || (c === "|" && next === "|")) { endCommand(); i += 2; continue; }
+    if (c === "|") {
+      const from = current;
+      endCommand(); i += next === "&" ? 2 : 1;
+      if (from.words.length || from.heredocs.length) current.pipedFrom = from;
+      continue;
+    }
     if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")") { endCommand(); i++; continue; }
     word += c; inWord = true; i++;
   }
@@ -137,13 +152,13 @@ function parse(src: string): { commands: Simple[]; subs: string[] } {
 }
 
 /** Words that open or close a compound command, left off the front of the command they start. */
-const KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "time"]);
+const KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac"]);
 /** Commands that run the rest of their words as a command, each with its options that take a value. */
 const WRAPPERS: Record<string, { value: string[]; skip?: number }> = {
   sudo: { value: ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group", "--chdir", "--prompt", "--host", "--role", "--type", "--other-user", "--command-timeout"] },
   doas: { value: ["-u", "-C"] },
   env: { value: ["-u", "-C", "--unset", "--chdir"] },
-  command: { value: [] }, builtin: { value: [] }, exec: { value: ["-a"] }, nohup: { value: [] }, time: { value: ["-f", "-o"] },
+  command: { value: [] }, builtin: { value: [] }, exec: { value: ["-a"] }, nohup: { value: [] }, time: { value: ["-f", "-o", "--format", "--output"] },
   nice: { value: ["-n", "--adjustment"] }, ionice: { value: ["-c", "-n", "-p", "--class", "--classdata"] }, stdbuf: { value: ["-i", "-o", "-e"] },
   timeout: { value: ["-s", "-k", "--signal", "--kill-after"], skip: 1 },
   xargs: { value: ["-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a", "--max-args", "--max-lines", "--max-procs", "--delimiter", "--arg-file", "--replace"] },
@@ -183,6 +198,32 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 /** git's own options that come before its subcommand, with a value as the next word. */
 const GIT_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"]);
 const MAX_DEPTH = 4;
+
+/** What `echo` or `printf` prints, as near as the guard reads it: escapes (`\n`) taken as the shell's `echo` may, a format's `%s` filled. */
+function printed(name: string, args: string[]): string {
+  const escapes = (s: string) => s.replace(/\\(.)/g, (_, x: string) => (x === "n" ? "\n" : x === "t" ? "\t" : x));
+  if (name === "echo") { let k = 0; while (/^-[neE]+$/.test(args[k] ?? "")) k++; return escapes(args.slice(k).join(" ")); }
+  const [format = "", ...rest] = args[0] === "--" ? args.slice(1) : args;
+  let out = "";
+  do {
+    let used = 0;
+    out += format.replace(/%(%|[-+ #0-9.]*[a-zA-Z])/g, (_, f: string) => (f === "%" ? "%" : (used++, rest.shift() ?? "")));
+    if (!used) break;
+  } while (rest.length);
+  return escapes(out);
+}
+
+/**
+ * What a command piped into a shell feeds it, when the guard can read it: its heredocs (`cat <<EOF | bash`), or what
+ * `echo` or `printf` prints, or what's piped into a `cat` with no file or a `tee`, which pass it on (`echo … | cat |
+ * bash`). Anything else (`cat apply.sh | bash`, `curl … | sh`) is a script, not seen.
+ */
+function fedBy(from: Simple): string[] {
+  if (from.heredocs.length) return from.heredocs;
+  const [name, ...args] = unwrap(from.words);
+  if (from.pipedFrom && (name === "tee" || (name === "cat" && args.every((a) => a.startsWith("-"))))) return fedBy(from.pipedFrom);
+  return name === "echo" || name === "printf" ? [printed(name, args)] : [];
+}
 
 const home = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? homedir() + p.slice(1) : p);
 
@@ -262,7 +303,9 @@ function readings(command: string, cwd: string | undefined, branchOf: BranchOf, 
     // A shell running a script given to it (`sh -c '…'`, `bash -lc "…"`, `bash -euo pipefail -c '…'`, `bash <<EOF`), and
     // `eval`: what they run. Its options read past: `-o`, `+o`, `-O` and `+O` take the next word, alone or ending a
     // cluster (`-euo pipefail`); a cluster with `c` in it makes the first word after the options the script; one with
-    // `s` reads it from what's fed in, whatever words follow (`bash -s -- arg <<'EOF'`).
+    // `s` reads it from what's fed in, whatever words follow (`bash -s -- arg <<'EOF'`), as a script of `/dev/stdin` or
+    // `-` does (`echo … | bash /dev/stdin`). With no heredoc of its own, what's
+    // piped into it is what's fed in (`fedBy`).
     if (SHELLS.has(name)) {
       let j = 1, c = false, fed = false;
       for (; j < words.length; j++) {
@@ -277,7 +320,10 @@ function readings(command: string, cwd: string | undefined, branchOf: BranchOf, 
       }
       const script = c ? words[j] : undefined;
       if (script !== undefined) out.push(...readings(script, here, branchOf, depth + 1));
-      else if (!c && (fed || j >= words.length)) for (const body of simple.heredocs) out.push(...readings(body, here, branchOf, depth + 1));
+      else if (!c && (fed || j >= words.length || words[j] === "/dev/stdin" || words[j] === "-")) {
+        const bodies = simple.heredocs.length ? simple.heredocs : simple.pipedFrom ? fedBy(simple.pipedFrom) : [];
+        for (const body of bodies) out.push(...readings(body, here, branchOf, depth + 1));
+      }
       continue;
     }
     if (name === "eval") { out.push(...readings(words.slice(1).join(" "), here, branchOf, depth + 1)); continue; }
@@ -304,7 +350,8 @@ function readings(command: string, cwd: string | undefined, branchOf: BranchOf, 
     const text = words.join(" ").replace(/\s+/g, " ").trim();
     const read = [text];
     // A package runner (`npx prisma …`, `pnpm exec prisma …`, `pnpm prisma …`, `bun run prisma …`): also what it runs,
-    // its package named without a version or tag (`npx prisma@latest migrate reset` runs `prisma migrate reset`).
+    // its package named without a version or tag (`npx prisma@latest migrate reset` runs `prisma migrate reset`), and a
+    // `--` after it read past (`npm exec prisma -- migrate reset`).
     const own = MANAGER_OWN[name];
     const runner = RUNNERS.has(name) ? 1 : (name === "pnpm" || name === "yarn" || name === "npm") && ["exec", "dlx", "x"].includes(words[1] ?? "") ? 2
       : name === "bun" && words[1] === "x" ? 2
@@ -312,8 +359,17 @@ function readings(command: string, cwd: string | undefined, branchOf: BranchOf, 
       : own && words[1] !== undefined && !words[1].startsWith("-") && !own.has(words[1]) ? 1 : 0;
     if (runner) {
       let j = runner;
-      while (j < words.length && words[j]!.startsWith("-")) j += ["-p", "--package", "-c", "--call"].includes(words[j]!) ? 2 : 1;
-      const ran = [unversioned(words[j] ?? ""), ...words.slice(j + 1)];
+      while (j < words.length && words[j]!.startsWith("-")) {
+        const w = words[j]!;
+        // A command line given to it (`npx -c 'prisma migrate reset'`, `npm exec --call …`): what it runs.
+        const call = w === "-c" || w === "--call" ? words[j + 1] : w.startsWith("--call=") ? w.slice("--call=".length) : undefined;
+        if (call !== undefined) read.push(...readings(call, at, branchOf, depth + 1).flat());
+        j += ["-p", "--package", "-c", "--call"].includes(w) ? 2 : 1;
+      }
+      // Its own flags between the package and a `--` (`npm exec prisma --yes -- migrate reset`) go too.
+      let k = j + 1;
+      while (k < words.length && words[k]!.startsWith("-") && words[k] !== "--") k++;
+      const ran = [unversioned(words[j] ?? ""), ...words.slice(words[k] === "--" ? k + 1 : j + 1)];
       if (j < words.length) read.push(...readings(ran.map((x) => (/[^\w@%+=:,./-]/.test(x) ? `'${x.replace(/'/g, `'\\''`)}'` : x)).join(" "), at, branchOf, depth + 1).flat());
     }
     if (words[0] === "git" && words[1] === "push") {

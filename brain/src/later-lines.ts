@@ -375,7 +375,7 @@ export const WHEN_AGAIN = "When? Say a time, like at 3 or in 2 hours.";
  * here is asked by why it wasn't read (zone.ts `whyUnread`).
  */
 export const DAY_AGAIN = "Which day? Say it like tomorrow at 8 or Friday at 8.";
-/** A day it can place, with no time read ("tomorrow morning", "Friday", "Saturday at 8 30"): what time (Fable's should on fix4). */
+/** A day it can place, with no time read ("tomorrow morning", "Friday", "Saturday at 8 or 9"): what time (Fable's should on fix4). */
 export const TIME_AGAIN = "What time? Say it like tomorrow at 8 or Friday at half past 8.";
 /**
  * Midnight with a day ("Friday at midnight", "tomorrow at 12 am"): the start of that day or its end can't be told, so

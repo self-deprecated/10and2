@@ -13,7 +13,7 @@ export interface SqlDb {
   /** One or more statements without parameters. */
   exec(sql: string): void;
   prepare(sql: string): SqlStatement;
-  /** Runs `fn` in one transaction: all of it commits, or none of it does. */
+  /** Runs `fn` in one transaction: all of it commits, or none of it does. Inside another, it's part of that one. */
   transaction<T>(fn: () => T): T;
   close(): void;
 }
@@ -26,11 +26,15 @@ type NodeDatabase = {
 };
 
 export function nodeSql(db: NodeDatabase): SqlDb {
+  let depth = 0;
   return {
     exec: (sql) => db.exec(sql),
     prepare: (sql) => db.prepare(sql),
     transaction<T>(fn: () => T): T {
+      // Within one already (a batch's change keeping its drafts, server.ts): it commits, or not, with that one.
+      if (depth) return fn();
       db.exec("BEGIN IMMEDIATE");
+      depth++;
       try {
         const out = fn();
         db.exec("COMMIT");
@@ -38,6 +42,8 @@ export function nodeSql(db: NodeDatabase): SqlDb {
       } catch (e) {
         db.exec("ROLLBACK");
         throw e;
+      } finally {
+        depth--;
       }
     },
     close: () => db.close(),
@@ -55,6 +61,7 @@ export type DurableStorage = {
  * reach it: transactions go through `transactionSync`, and the store asks for WAL only on Node.
  */
 export function durableSql(storage: DurableStorage): SqlDb {
+  let depth = 0;
   const all = (sql: string, params: SqlValue[]) => storage.sql.exec(sql, ...params).toArray();
   return {
     exec: (sql) => void storage.sql.exec(sql).toArray(),
@@ -66,7 +73,15 @@ export function durableSql(storage: DurableStorage): SqlDb {
       get: (...params) => all(sql, params)[0],
       all: (...params) => all(sql, params),
     }),
-    transaction: (fn) => storage.transactionSync(fn),
+    transaction<T>(fn: () => T): T {
+      if (depth) return fn();
+      depth++;
+      try {
+        return storage.transactionSync(fn);
+      } finally {
+        depth--;
+      }
+    },
     close: () => {},
   };
 }

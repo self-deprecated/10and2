@@ -2,8 +2,8 @@
 // terminal or an editor (Gemini CLI and Copilot CLI keep no lock or registry of their own sessions). Linux reads /proc;
 // macOS asks `ps` and `lsof`; elsewhere (Windows) the folder can't be read, so a process counts for every folder.
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
-import { parsePsStart } from "../claude/registry.ts";
+import { readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { linuxStartMs, parsePsStart, procStart } from "../claude/registry.ts";
 
 /** A running process: its arguments, its working folder (null when it can't be read), and when it started (ms). */
 export type Proc = { pid: number; args: string[]; cwd: string | null; startMs: number };
@@ -34,14 +34,15 @@ export function recentProcesses(list: (match: (args: string[]) => boolean) => Pr
 }
 
 function linux(match: (args: string[]) => boolean): Proc[] {
-  const out: Proc[] = [];
+  const out: Proc[] = [], stat = readFileSync("/proc/stat", "utf8");
   for (const name of readdirSync("/proc")) {
     if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
     try {
       const args = readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0").filter(Boolean);
       if (!args.length || !match(args)) continue;
       // Another user's process can't be read; it isn't this user's session either.
-      out.push({ pid: Number(name), args, cwd: readlinkSync(`/proc/${name}/cwd`), startMs: statSync(`/proc/${name}`).ctimeMs });
+      const cwd = readlinkSync(`/proc/${name}/cwd`), startMs = linuxStartMs(procStart(Number(name), "linux"), stat);
+      if (startMs !== null) out.push({ pid: Number(name), args, cwd, startMs });
     } catch { /* gone, or not ours */ }
   }
   return out;
@@ -88,6 +89,32 @@ function windows(match: (args: string[]) => boolean): Proc[] {
   { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 });
   const rows: any[] = [JSON.parse(json || "[]")].flat();
   return rows.filter((r) => typeof r?.CommandLine === "string" && r.ProcessId !== process.pid)
-    .map((r) => ({ pid: Number(r.ProcessId), args: String(r.CommandLine).split(/\s+/), cwd: null, startMs: Date.parse(r.Start) }))
+    .map((r) => ({ pid: Number(r.ProcessId), args: windowsArgs(String(r.CommandLine)), cwd: null, startMs: Date.parse(r.Start) }))
     .filter((p) => Number.isFinite(p.startMs) && match(p.args));
+}
+
+/**
+ * A Windows command line as the program reads it (the C runtime's rules): spaces and tabs separate arguments outside
+ * double quotes, which are removed; backslashes are literal except before a quote, where each pair is one backslash and
+ * an odd one left over makes the quote itself literal. `"C:\Program Files\nodejs\node.exe"` is one argument.
+ */
+export function windowsArgs(line: string): string[] {
+  const out: string[] = [];
+  let arg = "", quoted = false, any = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]!;
+    if (c === "\\") {
+      let n = 0;
+      while (line[i + n] === "\\") n++;
+      if (line[i + n] !== '"') arg += "\\".repeat(n);
+      else arg += "\\".repeat(n >> 1) + (n % 2 ? '"' : "");
+      // An even run leaves its quote to open or close a quoted part; an odd one used it.
+      i += line[i + n] === '"' && n % 2 ? n : n - 1;
+      any = true;
+    } else if (c === '"') { quoted = !quoted; any = true; }
+    else if ((c === " " || c === "\t") && !quoted) { if (any) out.push(arg); arg = ""; any = false; }
+    else { arg += c; any = true; }
+  }
+  if (any) out.push(arg);
+  return out;
 }

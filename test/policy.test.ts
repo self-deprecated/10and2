@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { allows, answers, ceilingFor, loadPolicy, parsePolicy, steers, visible, withinCeiling } from "../src/policy.ts";
 
 const base = { brain: "wss://brain.example/connector" };
@@ -47,6 +47,20 @@ test("a symlink inside a visible folder that points outside it isn't visible", (
   symlinkSync(join(root, "secret"), join(root, "work", "link"));
   const p = parsePolicy(JSON.stringify({ ...base, projects: [join(root, "work")] }));
   assert.equal(visible(p, join(root, "work", "link")), false);
+});
+
+test("a `..` after a symlink is followed as the system follows it, from the link's target", { skip: process.platform === "win32" && "Windows resolves .. by the text, before links" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "policy-"));
+  mkdirSync(join(root, "work", "x"), { recursive: true });
+  mkdirSync(join(root, "outside", "deep"), { recursive: true });
+  mkdirSync(join(root, "outside", "x"));
+  symlinkSync(join(root, "outside", "deep"), join(root, "work", "link"));
+  const p = parsePolicy(JSON.stringify({ ...base, projects: [join(root, "work")] }));
+  // Built by hand: join() would collapse the `..` as the old check did, to work/x.
+  assert.equal(visible(p, `${join(root, "work", "link")}${sep}..${sep}x`), false, "outside/x, not work/x");
+  assert.equal(visible(p, `${join(root, "work", "link")}${sep}..${sep}new`), false, "a missing one there too");
+  assert.equal(visible(p, `${join(root, "work", "x")}${sep}..${sep}x`), true);
+  assert.equal(visible(p, `${join(root, "work", "gone")}${sep}..${sep}x`), false, "a `..` in a missing tail isn't followed");
 });
 
 test('"*" sees everything; actions and the ceiling are what it says', () => {
@@ -137,6 +151,10 @@ test("agents: each on or off, or narrowed; the older top-level booleans still re
 
   const old = parsePolicy(JSON.stringify({ brain, claude: true, t3: false }));
   assert.deepEqual([old.t3, old.claude, old.codex, old.steer, old.answer], [false, true, false, true, true]);
+  // Every agent reads in the older format, Gemini CLI and Copilot CLI too.
+  const gemini = parsePolicy(JSON.stringify({ brain, t3: false, gemini: true }));
+  assert.deepEqual([gemini.t3, gemini.gemini, gemini.copilot, gemini.claude], [false, true, false, false]);
+  assert.equal(parsePolicy(JSON.stringify({ brain, t3: false, copilot: true })).copilot, true);
 
   assert.throws(() => parsePolicy(JSON.stringify({ brain, agents: { aider: true } })), /no agent called "aider"/);
   assert.throws(() => parsePolicy(JSON.stringify({ brain, agents: { claude: { steer: "no" } } })), /agents.claude.steer must be true or false/);

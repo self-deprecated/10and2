@@ -36,6 +36,14 @@ export const asksToFlag = (said: string) => {
 };
 
 /**
+ * A question about a flag rather than one: "No. Did you debug it or not", "is that flagged?", "have you logged it?"
+ * (28 November: the backend flagged the first, and the user's next turn, a new request, went in as what went wrong).
+ * "Can you debug this?" and "could you flag that" ask for one, so they aren't among them.
+ */
+const ASKED_ABOUT = /^(?:did|have|has|had|was|were|is|are|do|does)\s+(?:you|it|that|this|we|they)\b.*\b(?:debug(?:ged)?|flag(?:ged)?|log(?:ged)?|report(?:ed)?|review(?:ed)?|mark(?:ed)?|noted?)\b/i;
+export const asksAboutFlag = (said: string) => said.trim().split(/(?<=[.!?;])\s*/).some((sentence) => ASKED_ABOUT.test(sentence.trim().replace(LEAD, "")));
+
+/**
  * What the user said was wrong in the turn that flagged it, if anything: the words after the command, in its sentence
  * and the ones after ("Debug this, it said sent": "it said sent"), at least three of them. "Debug this again. Yeah,
  * debug this" and "Well, I'm waiting. Debug." say nothing, so Driver asks.

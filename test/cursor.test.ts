@@ -145,6 +145,16 @@ test("a closed chat is continued: its words on stdin, its own permissions within
   assert.match((await h.adapter.execute({ ...action, message: "Other" }, "k1") as { error: string }).error, /already used/);
 });
 
+test("a prompt longer than a chat keeps of the user's words is still confirmed once it's there", async (t) => {
+  const h = harness(t);
+  const c = h.chat([user("Start"), assistant("Started"), ended()]);
+  await h.adapter.start();
+  // A dictated prompt can be up to 22,000 characters; the chat keeps 20,000 of each.
+  const long = `${"word ".repeat(4200)}end`;
+  assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: long }, "l1"), { ok: true });
+  assert.equal(h.runs().at(-1).words, long, "sent whole");
+});
+
 test("a run that fails says so, and one with no evidence is unknown and never resent", async (t) => {
   const h = harness(t);
   const c = h.chat([user("Start"), assistant("Started"), ended()]);

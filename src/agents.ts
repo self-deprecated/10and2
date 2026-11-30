@@ -7,7 +7,9 @@ import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnCommand, which } from "./command.ts";
-import type { Agent } from "./policy.ts";
+import { BUILDERS, isBuilder, type Agent } from "./policy.ts";
+import { TokenStore } from "./builders/oauth.ts";
+import { Credentials } from "./credential.ts";
 import { openCodeCounts } from "./opencode/index.ts";
 import { countSessions } from "./codex/adapter.ts";
 import { piAgentDir } from "./pi/extension.ts";
@@ -20,9 +22,9 @@ import { openChats } from "./cursor/open.ts";
 
 export type Found = { agent: Agent; name: string; installed: boolean; version: string | null; sessions: number | null; open: number | null };
 
-export const NAMES: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", t3: "T3 Code" };
+export const NAMES: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
 /** The order they're shown in. */
-export const ORDER: readonly Agent[] = ["claude", "codex", "pi", "opencode", "gemini", "copilot", "cursor", "t3"];
+export const ORDER: readonly Agent[] = ["claude", "codex", "pi", "opencode", "gemini", "copilot", "cursor", "t3", "lovable", "v0"];
 const RECENT_MS = 14 * 86_400_000;
 
 /** How long a command that hasn't answered may go on before it's stopped: a first run may be installing itself. */
@@ -128,12 +130,16 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
     // A `t3` that failed without a version still counts where T3 has run. Never without one: the connector reaches T3
     // through it, and stops when it can't.
     { agent: "t3", name: NAMES.t3, installed: t3 !== null || (existsSync(join(t3Home(env), "userdata")) && which(t3Cli, env) !== null), version: t3 || null, sessions: null, open: null },
+    // The app builders are hosted: one is "installed" here once this computer is signed in to it (`10and2 lovable login`).
+    ...await Promise.all(BUILDERS.map(async (agent): Promise<Found> => ({ agent, name: NAMES[agent], version: null, sessions: null, open: null,
+      installed: only && !only(agent) ? false : await new TokenStore(agent, new Credentials({ env })).load().then((t) => t !== null, () => false) }))),
   ];
   return ORDER.map((a) => found.find((f) => f.agent === a)!);
 }
 
 /** "2.1.321 · 14 sessions · 2 open now", or "not found". */
 export function describeFound(f: Found): string {
+  if (isBuilder(f.agent)) return f.installed ? "signed in" : `not signed in · 10and2 ${f.agent} login`;
   if (!f.installed) return "not found";
   const parts = [f.version, f.sessions === null ? null : `${f.sessions} session${f.sessions === 1 ? "" : "s"}`, f.open ? `${f.open} open now` : null];
   return parts.filter(Boolean).join(" · ") || "found";

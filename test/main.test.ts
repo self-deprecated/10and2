@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
-import { proof, randomHex } from "../src/util.ts";
+import { maskedEmail, proof, randomHex } from "../src/util.ts";
 import { NODE, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 
 import { installHooks } from "../src/claude/hooks.ts";
@@ -297,4 +297,16 @@ test("uninstall removes 10and2's Copilot extension too, and turns off the experi
   assert.equal(existsSync(extension), false);
   assert.equal(JSON.parse(readFileSync(join(dir, "copilot", "settings.json"), "utf8")).experimental, false);
   assert.doesNotMatch(run("uninstall", "--yes").stdout, /Removed/, "nothing left to remove");
+});
+
+test("status shows an email mostly hidden: two characters (one of a two-character name), three stars, the whole domain", () => {
+  assert.equal(maskedEmail("jordan.ohare@gmail.com"), "jo***@gmail.com");
+  assert.equal(maskedEmail("abc@x.io"), "ab***@x.io");
+  assert.equal(maskedEmail("jo@example.test"), "j***@example.test");
+  assert.equal(maskedEmail("j@example.test"), "j***@example.test");
+  assert.equal(maskedEmail("odd\"@\"name@host.dk"), "od***@host.dk", "the domain is after the last @");
+  assert.equal(maskedEmail("no-at-sign"), "no***");
+  // Counted in characters, never half of one.
+  assert.equal(maskedEmail("a😀@x.io"), "a***@x.io");
+  assert.equal(maskedEmail("😀😀😀@x.io"), "😀😀***@x.io");
 });

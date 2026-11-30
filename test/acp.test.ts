@@ -8,15 +8,16 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AcpAdapter } from "../src/acp/adapter.ts";
 import { changes } from "../src/acp/turn.ts";
-import { parseLsofCwd, parsePs, recentProcesses, type Proc } from "../src/acp/processes.ts";
+import { parseLsofCwd, parsePs, processes, recentProcesses, windowsArgs, type Proc } from "../src/acp/processes.ts";
 import { GeminiSession } from "../src/gemini/session.ts";
+import { linuxStartMs } from "../src/claude/registry.ts";
 import { GeminiSource, isGemini } from "../src/gemini/source.ts";
 import { askText, CopilotSession, parseWorkspace } from "../src/copilot/session.ts";
 import { AGENT, CopilotSource, PLAN } from "../src/copilot/source.ts";
 import { copilotExtensionStatus, installCopilotExtension, MARKER, uninstallCopilotExtension, updateCopilotExtension } from "../src/copilot/extension.ts";
 import { readLive } from "../src/copilot/bridge.ts";
 import { createServer } from "node:net";
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import type { Policy } from "../src/policy.ts";
 import { NODE, nodeBin, nodeCommand, removeDir, SLOW } from "./fixtures/platform.ts";
@@ -127,6 +128,27 @@ test("the Copilot source lists sessions with something said, and one is open whi
   removeDir(home);
 });
 
+test("a Copilot session a terminal holds is open, even just after 10 & 2's own run of it", async (t) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "copilot-held-"))), cwd = join(home, "project"), id = randomUUID();
+  mkdirSync(join(cwd, ".git"), { recursive: true });
+  const dir = join(home, "session-state", id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "workspace.yaml"), `id: ${id}\ncwd: ${JSON.stringify(cwd)}\n`);
+  writeFileSync(join(dir, "events.jsonl"), lines({ type: "user.message", data: { content: "Hi" }, id: "1", timestamp: new Date().toISOString() },
+    { type: "assistant.message", data: { content: "Hello.", toolRequests: [] }, id: "2", timestamp: new Date().toISOString() }));
+  const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up"], maxRuntimeMode: "approval-required",
+    claude: false, t3: false, codex: false, opencode: false, pi: false, copilot: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
+  const adapter = new AcpAdapter({ policy, source: new CopilotSource({ dir: home, command: nodeCommand(agentScript) }), db: join(home, "c.db"), stateDir: join(home, "state"), log: () => {}, readCacheMs: 0 });
+  t.after(async () => { await adapter.close(); removeDir(home); });
+  await adapter.start();
+  // 10 & 2's own run of it has just ended, having written it...
+  (adapter as any).ran(id, Date.now());
+  assert.equal(await adapter.check(follow(id, "x")), null);
+  // ...and the user resumes it in a terminal, whose Copilot holds its lock before writing anything.
+  writeFileSync(join(dir, `inuse.${process.pid}.lock`), String(process.pid));
+  assert.match(await adapter.check(follow(id, "x")) ?? "", /open in Copilot CLI/);
+});
+
 test("a launch's mode and approvals: exact for new work, kept where the ceiling allows and lowered where it doesn't", () => {
   const gemini = new GeminiSource({ dir: "/nonexistent" }), copilot = new CopilotSource({ dir: "/nonexistent" });
   assert.deepEqual(gemini.launch("full-access", false), { mode: "yolo" });
@@ -151,9 +173,32 @@ test("processes: a Gemini CLI is told by its command, and macOS's ps and lsof ar
   assert.ok(isGemini(["/nix/store/x-gemini-cli-0.70.0/bin/.gemini-wrapped", "--resume", "abc"]));
   assert.ok(isGemini(["gemini"]));
   assert.ok(!isGemini(["node", "/home/me/gemini-notes/server.js"]) && !isGemini(["vim", "gemini.md"]));
+  // Windows gives each process's command line as one string, quoted as Windows quotes it: npm's launcher, and the
+  // worker Gemini starts with more memory.
+  const win = String.raw`C:\Users\a b\AppData\Roaming\npm\node_modules\@google\gemini-cli\bundle\gemini.js`;
+  assert.ok(isGemini(windowsArgs(String.raw`"node"  "${win}" --resume 5feaeb47`)));
+  assert.ok(isGemini(windowsArgs(String.raw`"C:\Program Files\nodejs\node.exe" --max-old-space-size=8192 --no-warnings=DEP0040 ${win.replace("a b", "ab")}`)));
+  assert.ok(!isGemini(windowsArgs(String.raw`"C:\Program Files\nodejs\node.exe" --max-old-space-size=8192 C:\Users\ab\gemini-notes\server.js`)));
+  assert.deepEqual(windowsArgs(String.raw`a "b c" d\"e "f\\" g\h`), ["a", "b c", 'd"e', "f\\", "g\\h"]);
   const ps = parsePs("  412 Sat Nov 21 10:00:05 2026     node /opt/homebrew/bin/gemini --resume 5feaeb47\n 9 junk\n");
   assert.equal(ps.length, 1); assert.equal(ps[0]!.pid, 412); assert.deepEqual(ps[0]!.args.slice(1), ["/opt/homebrew/bin/gemini", "--resume", "5feaeb47"]);
   assert.deepEqual([...parseLsofCwd("p412\nfcwd\nn/Users/me/app\np413\nn/tmp\n")], [[412, "/Users/me/app"], [413, "/tmp"]]);
+});
+
+test("processes on Linux: a process's start from its start ticks and the computer's, not from when its /proc entry was made", async (t) => {
+  // /proc/<pid>'s own times are when the kernel made the entry, which can be days after the process started.
+  assert.equal(linuxStartMs("12345", "cpu  1 2 3\nbtime 1763719200\nprocesses 9\n"), 1763719200_000 + 123_450);
+  assert.equal(linuxStartMs(null, "btime 1763719200\n"), null);
+  assert.equal(linuxStartMs("12345", "cpu  1 2 3\n"), null);
+  if (process.platform !== "linux") return;
+  const marker = `acp-start-${randomUUID()}`, spawnedAt = Date.now();
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore" });
+  t.after(() => child.kill());
+  await until(() => processes((args) => args.includes(marker), "linux").length > 0);
+  const [p] = processes((args) => args.includes(marker), "linux");
+  assert.equal(p?.pid, child.pid);
+  // btime is in whole seconds.
+  assert.ok(Math.abs(p!.startMs - spawnedAt) < 1500, `started ${p!.startMs - spawnedAt} ms from when it was spawned`);
 });
 
 test("processes are listed at most once in a while, and not at all when there's no Gemini session to tell open", () => {
@@ -370,6 +415,26 @@ test("closing also stops a worker the agent's launcher started, as Gemini's does
   const gone = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
   for (let i = 0; i < 40 && !gone(); i++) await new Promise((r) => setTimeout(r, 50));
   assert.ok(gone(), "the worker has exited");
+  removeDir(home);
+});
+
+test("on Windows closing ends the agent before its input, so the pid taskkill is given is still the agent's", { skip: process.platform !== "win32" && "taskkill is Windows'" }, async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "acp-close-")));
+  const ready = join(home, "ready"), sawEnd = join(home, "saw-end");
+  // An agent that ends on its input, as an ACP agent does: had its input closed first, it would end by itself while
+  // taskkill starts, and Windows could give its pid to the next process started, which taskkill would end instead.
+  const fs = `require("node:fs")`;
+  const command = [NODE, "-e", `process.stdin.resume(); process.stdin.on("end", () => { ${fs}.writeFileSync(${JSON.stringify(sawEnd)}, ""); process.exit(0); }); ${fs}.writeFileSync(${JSON.stringify(ready)}, ""); setInterval(() => {}, 1000);`];
+  const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [home], actions: [], maxRuntimeMode: "approval-required",
+    claude: false, t3: false, codex: false, opencode: false, pi: false, copilot: true, steer: false, answer: false, limits: {}, worktreeBase: "HEAD" };
+  const adapter = new AcpAdapter({ policy, source: new CopilotSource({ dir: home, command }), db: join(home, "c.db"), stateDir: join(home, "state"), log: () => {}, readCacheMs: 0 });
+  await adapter.start();
+  const agent: ChildProcess = (adapter as any).modelsClient.child;
+  for (let i = 0; i < 100 && !existsSync(ready); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(existsSync(ready), "the agent started");
+  await adapter.close();
+  assert.ok(agent.exitCode !== null || agent.signalCode !== null, "the agent has exited");
+  assert.equal(existsSync(sawEnd), false, "ended by taskkill, not by its input closing");
   removeDir(home);
 });
 

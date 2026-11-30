@@ -24,10 +24,12 @@ import { RUN_ENDS_MS } from "./reads.ts";
 import { mapLimit } from "./util.ts";
 import { phoneInCarIn, phoneZoneIn } from "./ring.ts";
 import { clockOf, localInstant, parseWhen, shownClock, spokenClock, validZone, whyUnread } from "./zone.ts";
-import { APPS, NO_DEFAULTS, otherNames, placeParts, preferred, spokenPlaces, type NewThreadDefaults } from "./places.ts";
+import { APPS, knownMachines, machineSaid, NO_DEFAULTS, NO_PROJECT, otherNames, placeParts, preferred, saysNoProject, spokenPlaces, type NewThreadDefaults } from "./places.ts";
 import { defaultModel, isUsual, keptName, matchModel, saidProvider, sameName, sayNames, USUAL, withProvider } from "./thread-models.ts";
 import type { Track } from "./analytics.ts";
 import { CAR_KEPT, faceIdAsk, faceIdRefusal, type At } from "./faceid.ts";
+import { claimKept, KEPT_CLAIM_REFUSED, settleItem, stalled, type KeptClaim, type StartOutcome } from "./dictate-items.ts";
+import { backNote, leaveReplyWalk, noteActed } from "./modes.ts";
 
 export type ProposeAction = "follow_up" | "settle" | "snooze" | "archive" | "settle_subagents" | "start_work";
 /**
@@ -169,7 +171,7 @@ const CAR_KEPT_KEY = "car_kept";
 /** How long Apple keeps an "Approve to send" for a send kept in the car, for a phone that's off: a day, as news is kept. */
 const KEPT_APPROVE_MS = 24 * 3600_000;
 /** An outcome lost to a dropped connection may be retried (same keys) for a while longer. */
-const RETRY_MS = 10 * 60_000;
+export const RETRY_MS = 10 * 60_000;
 const MAX_TARGETS = 10;
 /** How long a carried-out change stays in `/api/updates` for the phone's tone (it polls every 3 s). */
 const DONE_MS = 30_000;
@@ -557,11 +559,8 @@ function lookUp(spoken: string, places: Place[]): { place: Place } | { options: 
 function settle(options: Place[], hint: { said?: string; placeId?: string | null }): Place | null {
   const project = (p: Place) => sayKey(p.name.replace(/, on [\w-]+$/, ""));
   if (options.length < 2 || options.some((o) => project(o) !== project(options[0]))) return null;
-  const said = ` ${(hint.said ?? "").toLowerCase().replace(/[^\p{L}\p{N}-]+/gu, " ")} `;
-  const byWords = options.filter((o) => {
-    const machine = /, on ([\w-]+)$/.exec(o.name)?.[1]?.toLowerCase();
-    return machine && said.includes(` on ${machine} `);
-  });
+  const machine = machineSaid(hint.said ?? "", options.map((o) => placeParts(o).machine ?? ""))?.toLowerCase();
+  const byWords = machine ? options.filter((o) => placeParts(o).machine?.toLowerCase() === machine) : [];
   if (byWords.length === 1) return byWords[0];
   return options.find((o) => o.id === hint.placeId) ?? null;
 }
@@ -824,7 +823,7 @@ export class Proposals {
       const r = await this.execute(p, false);
       // Unless Face ID every time was chosen while it was being prepared: then nothing went, and it waits for Send.
       if (this.d.store.proposal(p.id)?.state !== "proposed") {
-        return "error" in r ? r : { ...r, proposal_id: p.id, instruction: "It's been carried out already, with no readback and no question: tell the user this result in a few words, adding nothing that isn't in it. Never call confirm for it." };
+        return "error" in r ? r : { ...r, proposal_id: p.id, instruction: ["It's been carried out already, with no readback and no question: tell the user this result in a few words, adding nothing that isn't in it. Never call confirm for it.", r.back].filter(Boolean).join(" ") };
       }
       level = "tap";
     }
@@ -1263,8 +1262,9 @@ export class Proposals {
    * for word. The thread is titled as it starts (`start`), after the yes. `defaults` (Settings → New threads) fill in
    * what the user didn't say: the project when they named none, and the machine and coding app of a project in several
    * (`preferred`). The model (`modelOf`): the one they named (`ask.said`), else Settings' (`ask.fallback`), else none.
+   * `said`: the user's words it was asked in, when not only their latest turn (`dictate`'s last few).
    */
-  newThread(where: { project: string; conversationId?: string; defaults?: NewThreadDefaults } | { placeId: string }, asked: string | null, ask: ModelAsk = {}): { place: Place; profile: LaunchProfile; model: ChosenModel | null; head: string; heard: MustHear[] } | { error: string } {
+  newThread(where: { project: string; conversationId?: string; said?: string; defaults?: NewThreadDefaults } | { placeId: string }, asked: string | null, ask: ModelAsk = {}): { place: Place; profile: LaunchProfile; model: ChosenModel | null; head: string; heard: MustHear[] } | { error: string } {
     const profiles = this.d.profiles ?? [];
     let profile = this.profileOf(asked);
     // "As usual" names no model: Settings' where the place has it, else the coding app's own.
@@ -1274,7 +1274,7 @@ export class Proposals {
     let place: Place;
     if ("project" in where) {
       // The user's latest words may settle a project on two machines that the backend passed on without its machine.
-      const words = where.conversationId ? this.d.lastUserTurn(where.conversationId).text : "";
+      const words = where.said ?? (where.conversationId ? this.d.lastUserTurn(where.conversationId).text : "");
       const found = this.pickWithDefaults(where.project, given, words, null, where.defaults);
       // A model passed as the profile is settled once the place is: until then, the place is what's asked.
       if ("error" in found) return "error" in profile && !this.asModel(asked, said, given.map((p) => p.models ?? [])) ? profile : found;
@@ -1348,8 +1348,14 @@ export class Proposals {
    * Lattice"), so the readback says which one was picked.
    */
   private pickWithDefaults(project: string, given: Place[], said: string, placeId: string | null, defaults: NewThreadDefaults = NO_DEFAULTS): { place: Place } | { error: string } {
-    const words = project.trim() || defaults.project || "";
-    const found = pickPlace(words, spokenPlaces(preferred(given, defaults, `${project} ${said}`, placeId)), { said, placeId });
+    // A machine they named is where it starts, or nowhere: never another machine instead (29 November: "in Fenestra"
+    // started in Lattice's "No project", the default machine's).
+    const machine = machineSaid(`${project} ${said}`, knownMachines(given, this.d.adapter.connectionStatus?.() ?? []));
+    const there = machine ? given.filter((p) => placeParts(p).machine?.toLowerCase() === machine.toLowerCase()) : given;
+    if (machine && !there.length) return { error: `${machine} isn't connected right now (it may be asleep), so nothing was started. Say so, and ask whether to start it on another computer.` };
+    const noProject = !project.trim() && saysNoProject(said) && there.some((p) => sayKey(placeParts(p).project) === sayKey(NO_PROJECT));
+    const words = project.trim() || (noProject ? NO_PROJECT : "") || defaults.project || "";
+    const found = pickPlace(words, spokenPlaces(preferred(there, defaults, `${project} ${said}`, placeId)), { said, placeId });
     if ("error" in found) return found;
     return { place: spokenPlaces(given).find((p) => p.id === found.place.id) ?? found.place };
   }
@@ -1460,6 +1466,100 @@ export class Proposals {
   }
 
   /**
+   * Sends a Point by Point walkthrough's bundled reply (`walk_reply` `go: "send"`): assembled server-side up to
+   * `DRAFT_MAX + 2000` (so multi-point bundles never hit the 1,000-character spoken follow-up cap), read back by name
+   * and size like a dictated reply, honoring `keepReplies` and `confirm.reply` (none, yes, readback, tap / Face ID).
+   * Once sent, `execute` clears the active walk.
+   */
+  async proposeReplyWalk(
+    conversationId: string,
+    d: { walkId: string; itemId: string; message: string; points: number },
+    keepReplies: KeepReplies = "send",
+    levels: ConfirmLevels = READBACK_ALL,
+  ): Promise<ToolResult> {
+    const current = this.preparing(conversationId);
+    const now = this.now();
+    if (!this.d.adapter.actions.includes("follow_up")) return { error: "This system can't take follow-ups." };
+    const message = d.message.trim();
+    if (!message) return { error: "Nothing captured yet to send." };
+    if (message.length > DRAFT_MAX + 2000) return { error: "That bundled reply is too long to send in one go. Save it to Drafts or split it up." };
+    const target = this.d.named().find((n) => n.id === d.itemId);
+    if (!target) {
+      const settled = this.d.settled?.().find((n) => n.id === d.itemId);
+      if (settled) return { error: `${saidBefore(settled)} is settled, so nothing was sent. Save it to Drafts if you want to keep it.` };
+      return { error: "That thread is settled or gone, so nothing was sent. Save it to Drafts if you want to keep it." };
+    }
+    const targets = [{ itemId: target.id, handle: target.handle, group: target.group }];
+    const held = target.item.gate && target.item.questionId ? target.item : null;
+    if (held?.gate && held.questionId) {
+      if (letsRun(message)) return this.notByVoice(conversationId, held);
+      if (stopsIt(message)) return this.stopHeld(targets[0], held);
+    }
+    const repeat = this.sentAlready(conversationId, targets[0], message, now);
+    if (repeat) return { error: repeat };
+    const clash = lookalike(targets, "Send", "your", this.d.named(), this.d.settled?.() ?? []);
+    if (clash) return { error: tooAlike(clash) };
+    const keeping = keepReplies === "keep" && !held;
+    const levelOf = () => this.levelNow("follow_up", levels.reply ?? "readback");
+    const reason = keeping ? null : await this.check([{ kind: "follow_up", itemId: target.id, message }]);
+    if (reason) return { error: reason };
+    if (!current()) return { error: "That proposal was stopped or replaced; nothing was proposed." };
+    let level = levelOf();
+    if (held && level !== "tap") level = "readback";
+    const atOnce = !keeping && level === "none";
+    const createdFrom = this.d.spoken(conversationId).length;
+    const words = message.split(/\s+/).filter(Boolean).length;
+    const summary = size(words, d.points);
+    const readback = held?.gate
+      ? `That stops ${held.gate.matched} and sends ${targets[0].handle} your bundled reply, ${summary}. Send it?`
+      : `Send ${saidBefore(targets[0])} your bundled reply, ${summary}.`;
+    const mustHear: Proposal["mustHear"] = held?.gate
+      ? [
+          { words: [], need: 0, from: createdFrom, sequence: speechTokens(norm("that stops")) },
+          { words: [], need: 0, from: createdFrom, sequence: speechTokens(norm(targets[0].handle)) },
+        ]
+      : [{ words: [], need: 0, from: createdFrom, head: nameTokens(`Send ${target.handle}`), named: 1, where: whereTokens(targets[0]), next: "your" }];
+    if (!atOnce) this.supersede(conversationId);
+    const p: Proposal = {
+      id: `P-${randomUUID().slice(0, 8)}`,
+      conversationId,
+      action: "follow_up",
+      targets,
+      fields: {
+        message,
+        walkId: d.walkId,
+        confirm: level,
+        ...(held?.gate && held.questionId ? { held: { matched: held.gate.matched, questionId: held.questionId } } : {}),
+      },
+      readback,
+      mustHear,
+      createdFrom,
+      expiresAt: now + EXPIRY_MS,
+      state: atOnce ? "executing" : "proposed",
+      createdAt: now,
+      result: null,
+    };
+    this.d.store.putProposal(p);
+    if (keeping) {
+      const kept = this.keep(conversationId, p.id);
+      return { kept: true, kept_id: kept.kept_id, result: `Kept your bundled reply to ${targets[0].handle}, unsent: it's in Drafts on the phone.`, instruction: [`Say briefly that you kept the bundled reply for ${targets[0].handle} in Drafts (nothing was sent), then carry on.`, kept.back].filter(Boolean).join(" ") };
+    }
+    if (atOnce) {
+      const r = await this.execute(p, false);
+      if (this.d.store.proposal(p.id)?.state !== "proposed") {
+        return "error" in r ? r : { ...r, proposal_id: p.id, instruction: ["It's been carried out already, with no readback and no question: tell the user this result in a few words, adding nothing that isn't in it. Never call confirm for it.", r.back].filter(Boolean).join(" ") };
+      }
+      level = "tap";
+    }
+    if (level === "tap") return this.askForTap(p);
+    if (p.fields.held) {
+      return { proposal_id: p.id, readback, instruction: "Say the readback word for word (it asks the question) and stop. Nothing has happened yet: the command is still waiting. Never offer to let it run." };
+    }
+    const ask = keepReplies === "ask" ? "\"Send it now, or keep it for later?\"" : "\"Shall I go ahead?\"";
+    return { proposal_id: p.id, readback, instruction: `Say the readback word for word, then ask ${ask} and stop. Nothing has happened yet.` };
+  }
+
+  /**
    * A dictated reply kept for later as the call opens (the phone's setting `keepReplies: "keep"`), rather than proposed:
    * nothing is sent, and nothing is asked of the computer (it may be asleep: that's what later is for). Kept as a
    * proposal closed as kept, for the call's receipt, and as the kept reply the phone lists. Not if it's been sent, or may
@@ -1518,7 +1618,9 @@ export class Proposals {
     });
     this.d.log?.(`proposal ${p.id} kept for later`);
     this.d.track?.("reply_kept", { action: "kept", count: 1 });
-    return { kept: true, kept_id: kept.id, result: said, instruction };
+    // A Point by Point bundle kept for later is acted on: its mode is left, as walk_reply save_draft leaves it (modes.ts).
+    const back = p.fields.walkId && leaveReplyWalk(this.d.store, p.fields.walkId) ? backNote(this.d.store, true) : undefined;
+    return { kept: true, kept_id: kept.id, result: said, instruction: [instruction, back].filter(Boolean).join(" "), ...(back ? { back } : {}) };
   }
 
   /** "Keep it for later" for a kept prompt proposed to start (`sendKept`): it stays kept, and nothing is started. */
@@ -1578,6 +1680,10 @@ export class Proposals {
   async sendKept(conversationId: string, keptId: string, levels: ConfirmLevels = READBACK_ALL, where: { project?: string | null; profile?: string | null; model?: string | null; defaults?: NewThreadDefaults } = {}): Promise<ToolResult> {
     const kept = this.d.store.keptReply(keptId);
     if (!kept) return { error: "That reply isn't kept any more: it was sent or discarded. Say so." };
+    if (this.d.store.sentKept([kept.id]).has(kept.id)) {
+      if (!this.sendingKept.has(kept.id)) this.d.store.dropKept(kept.id);
+      return { error: "That reply isn't kept any more: it was sent or discarded. Say so." };
+    }
     const start = parseNewThread(kept.threadId);
     if (start) return this.startKept(conversationId, kept, start, levels, where);
     const onlyByTap = { sent: false, result: "Nothing was sent.", instruction: "Nothing was sent: the user's settings send replies only with a tap. Tell them to tap Send on it in Drafts on their phone." };
@@ -1650,22 +1756,29 @@ export class Proposals {
     const places = spokenPlaces(this.d.places?.() ?? []);
     // A place no longer there (its machine asleep, or gone from T3) is asked about again, as none is.
     let placeId = places.some((p) => p.id === start.placeId) ? start.placeId : null;
-    // With no project named and none dictated for, the default project (Settings → New threads), if there is one.
-    if (where.project?.trim() || (!placeId && where.defaults?.project)) {
+    // A machine named before dictating (`start.machine`) stands, unless they name one now.
+    const lastWords = this.d.lastUserTurn(conversationId).text;
+    const onKept = !placeId && start.machine && !machineSaid(lastWords, knownMachines(this.d.places?.() ?? [], this.d.adapter.connectionStatus?.() ?? [])) ? start.machine : null;
+    const said = onKept ? `${lastWords}, on ${onKept}` : lastWords;
+    // With no project named and none dictated for, "no project" said (T3's "No project"), else the default project
+    // (Settings → New threads), if there is one.
+    if (where.project?.trim() || (!placeId && (saysNoProject(lastWords) || where.defaults?.project))) {
       // "driver" for a prompt dictated for "driver, on Lattice" is that place (14 November: Driver asked which machine).
-      const found = this.pickWithDefaults(where.project ?? "", this.d.places?.() ?? [], this.d.lastUserTurn(conversationId).text, placeId, where.defaults);
+      const found = this.pickWithDefaults(where.project ?? "", this.d.places?.() ?? [], said, placeId, where.defaults);
       if ("error" in found) return found;
       placeId = found.place.id;
     }
     if (!placeId) {
-      const recent = [...places].sort((a, b) => (b.activeAt ?? "").localeCompare(a.activeAt ?? "")).slice(0, 6).map((p) => p.name);
+      // On the machine they named before dictating, its projects: they're asked for one there.
+      const mine = onKept ? places.filter((p) => placeParts(p).machine?.toLowerCase() === onKept.toLowerCase()) : places;
+      const recent = [...mine].sort((a, b) => (b.activeAt ?? "").localeCompare(a.activeAt ?? "")).slice(0, 6).map((p) => p.name);
       // Not "ask the user" outright: on 9 November the backend called this for "keep it for later", was told to ask, and
       // asked again and again ("I already said keep it for later").
       return {
         sent: false,
         kept: true,
         result: "Nothing was started: it has no project yet. It stays kept, in Drafts on the phone.",
-        instruction: `If the user wanted it kept, or didn't clearly ask to start it, say only "Kept. It's in Drafts on your phone." and don't ask about a project. If they asked to start it, ask which project.${recent.length ? ` Projects active lately: ${recent.join("; ")}.` : ""}`,
+        instruction: `If the user wanted it kept, or didn't clearly ask to start it, say only "Kept. It's in Drafts on your phone." and don't ask about a project. If they asked to start it, ask which project${onKept ? ` on ${onKept}, which they named before dictating` : ""}.${recent.length ? ` Projects active lately: ${recent.join("; ")}.` : ""}`,
       };
     }
     // What's said now: a model, one passed as the profile (`asModel`; 20 November), which is a model named now, or "as
@@ -1918,6 +2031,12 @@ export class Proposals {
    * through rings the phone's done tone (`recentlyDone`), and a kept reply it sent is no longer kept.
    */
   private async execute(p: Proposal, retry: boolean, byTap = false): Promise<ToolResult> {
+    // One of a dictated batch's threads (dictate-items.ts): claimed before anything goes, so nothing starts it twice.
+    const claim = this.claimBatchItem(p);
+    if ("refused" in claim) {
+      this.d.store.putProposal({ ...p, state: "cancelled", result: claim.refused });
+      return { error: `${claim.refused} Say so.` };
+    }
     this.executing.set(p.id, { conversationId: p.conversationId, ended: null });
     try {
       const r = p.action === "start_work" ? await this.start(p, retry, byTap) : await this.carryOut(p, retry, byTap);
@@ -1925,11 +2044,68 @@ export class Proposals {
       if (state === "executed" || state === "partial") {
         if (!this.carried.some((c) => c.id === p.id)) this.carried.push({ id: p.id, at: this.now() });
         if (p.fields.keptId) this.d.store.dropKept(p.fields.keptId);
+        // A thread sent to or started while in a mode: its replies are the mode's news too (modes.ts `scopeOf`).
+        const acted = p.action === "follow_up" ? p.targets.map((t) => t.itemId) : p.action === "start_work" ? [this.d.store.proposal(p.id)?.fields.itemId ?? ""] : [];
+        if (acted.length) noteActed(this.d.store, acted, this.now());
+        if (p.fields.walkId) {
+          // Its Point by Point is left (modes.ts) before its walk goes; the rundown below applies its After you act.
+          const left = leaveReplyWalk(this.d.store, p.fields.walkId);
+          this.d.store.deleteWalk(p.fields.walkId);
+          if (left) {
+            const back = backNote(this.d.store, true);
+            return { ...r, back, instruction: [r.instruction, back].filter(Boolean).join(" ") };
+          }
+        }
       }
       return r;
     } finally {
       this.executing.delete(p.id);
+      claim.settle();
     }
+  }
+
+  /**
+   * The kept replies `p` sends (`keptId`, and Drafts' several sent as one, `keptIds`) that are dictated batches' items
+   * (dictate-items.ts `claimKept`), each claimed in its batch for proposal `p` before anything goes: refused, with none
+   * left claimed, when another start has one, one started already, or a start from its batch may have gone. `settle`
+   * records what became of each once it's done. One the batch's own start claimed (its tap) is left for it to settle.
+   */
+  private claimBatchItem(p: Proposal): { refused: string } | { settle: () => void } {
+    const keptIds = [...new Set([...(p.fields.keptId ? [p.fields.keptId] : []), ...(p.fields.keptIds ?? [])])];
+    const held: { batchId: string; keptId: string }[] = [];
+    const settleAll = (o: () => StartOutcome) => {
+      for (const { batchId, keptId } of held) {
+        const index = this.d.store.dictateBatch(batchId)?.items.find((i) => i.keptId === keptId)?.index;
+        if (index !== undefined) this.d.store.changeDictateBatch(batchId, (b) => settleItem(b, index, p.id, o(), this.now()));
+      }
+    };
+    for (const keptId of keptIds) {
+      const batchId = this.d.store.dictateBatchWithKept(keptId);
+      if (!batchId) continue;
+      const out: { got: KeptClaim } = { got: "none" };
+      this.d.store.changeDictateBatch(batchId, (b) => {
+        // A claim no start carries out now (the brain stopped in the middle of it) is unknown first, as the batch's own
+        // routes find it: it may have gone, so it's never left busy for good, nor sent a second time.
+        const r = claimKept(stalled(b, (by) => this.isRunning(by), this.now()), keptId, p.id, this.now());
+        out.got = r.result;
+        return r.batch;
+      });
+      const got = out.got;
+      if (got === "busy" || got === "started" || got === "unknown") {
+        // Nothing goes: those claimed for it already are as they were before.
+        settleAll(() => ({ state: "cancelled" }));
+        return { refused: KEPT_CLAIM_REFUSED[got] };
+      }
+      if (got === "claimed") held.push({ batchId, keptId });
+    }
+    if (!held.length) return { settle: () => {} };
+    return {
+      settle: () => {
+        const after = this.d.store.proposal(p.id);
+        // Still proposed (a readback, a tap at Face ID) or declined: as it was before, to be decided.
+        settleAll(() => ({ state: after?.state ?? "failed", result: after?.result, createdThreadId: after?.action === "start_work" ? after.fields.itemId : null }));
+      },
+    };
   }
 
   /** Proposals being carried out now (`execute`), by id, with their conversation, and why its call ended meanwhile, if it did (`cancelOpen`). */
@@ -1967,7 +2143,7 @@ export class Proposals {
     // A thread renamed since the proposal may now sound like a target: then nothing heard can tell them apart.
     if (p.action !== "settle_subagents" && p.action !== "start_work" && !retry) {
       const verb = { follow_up: "Send", snooze: "Snooze", settle: "Settle", archive: "Archive" }[p.action as Exclude<ProposeAction, "settle_subagents" | "start_work">];
-      const next = p.fields.draftId ? "your" : p.action === "follow_up" ? "this" : p.action === "snooze" ? "until" : null;
+      const next = p.fields.draftId || p.fields.keptId || p.fields.walkId ? "your" : p.action === "follow_up" ? "this" : p.action === "snooze" ? "until" : null;
       const clash = lookalike(p.targets, verb, next, this.d.named(), this.d.settled?.() ?? []);
       if (clash) {
         this.d.store.putProposal({ ...p, state: "cancelled", result: "a name changed" });
@@ -2091,7 +2267,7 @@ export class Proposals {
    * A change the user made with a tap on the phone, signed in: the tap is their yes, so there's no readback. Carried out
    * as an agreed proposal is (the same checks, keys and receipt), and kept as a tap (`TAP`) for the timeline.
    */
-  async tap(action: TapAction, target: ProposalTarget, fields: Pick<Proposal["fields"], "until" | "message" | "keptId" | "draftId" | "questionId" | "afterReply" | "approved" | "noted">, requestId?: string): Promise<Proposal> {
+  async tap(action: TapAction, target: ProposalTarget, fields: Pick<Proposal["fields"], "until" | "message" | "keptId" | "keptIds" | "draftId" | "questionId" | "afterReply" | "approved" | "noted">, requestId?: string): Promise<Proposal> {
     const now = this.now();
     const p: Proposal = {
       id: tapId(requestId), conversationId: TAP, action, targets: [target], fields,
@@ -2106,9 +2282,10 @@ export class Proposals {
    * start is (`proposeDraftStart`: the place and profile), then started once, as a yes would. One with no project yet
    * is started in a call, where Driver asks which. `keptId`: a prompt kept for later in a call, no longer kept once started.
    * Its model is the one named as it was dictated, else Settings' default then, on its provider where the place has it
-   * (a tap has no call's settings).
+   * (a tap has no call's settings). `title`: the thread's title made already (dictate-split.ts), so none is made as it
+   * starts.
    */
-  async tapStart(target: string, message: string, requestId?: string, keptId?: string, how: Pick<Proposal["fields"], "approved" | "noted"> = {}): Promise<Proposal | { error: string }> {
+  async tapStart(target: string, message: string, requestId?: string, keptId?: string, how: Pick<Proposal["fields"], "approved" | "noted"> = {}, title?: string): Promise<Proposal | { error: string }> {
     const start = parseNewThread(target);
     if (!start) return { error: "That new thread couldn't be read, so nothing was started." };
     if (!start.placeId) return { error: "Nothing was started: it has no project yet. Choose one, or start it in a call." };
@@ -2125,7 +2302,8 @@ export class Proposals {
     const now = this.now();
     const p: Proposal = {
       id: tapId(requestId), conversationId: TAP, action: "start_work", targets: [],
-      fields: { placeId: s.place.id, place: s.place.name, profile: s.profile, ...(chosen.model ? { model: chosen.model } : {}), message, target, ...(keptId ? { keptId } : {}), ...how },
+      // `title`: one made already (a dictation split into threads, dictate-split.ts): the start goes with it.
+      fields: { placeId: s.place.id, place: s.place.name, profile: s.profile, ...(chosen.model ? { model: chosen.model } : {}), message, target, ...(keptId ? { keptId } : {}), ...(title ? { title } : {}), ...how },
       readback: `start a new thread in ${s.place.name}, tapped on the phone`, mustHear: [], createdFrom: 0, expiresAt: now, state: "executing", createdAt: now, result: null,
     };
     return this.runTap(p, () => this.start(p, false));
@@ -2133,6 +2311,13 @@ export class Proposals {
 
   /** Keeps a tap, claimed already ("executing"), and carries it out; the same tap sent meanwhile joins this run. */
   private async runTap(p: Proposal, go: () => Promise<ToolResult>): Promise<Proposal> {
+    // One of a dictated batch's threads, sent from Drafts or started from the batch: claimed before anything goes.
+    const claim = this.claimBatchItem(p);
+    if ("refused" in claim) {
+      const refused: Proposal = { ...p, state: "cancelled", result: claim.refused };
+      this.d.store.putProposal(refused);
+      return refused;
+    }
     this.d.store.putProposal(p);
     const run = go().then(() => this.d.store.proposal(p.id)!);
     this.tapping.set(p.id, run);
@@ -2140,7 +2325,40 @@ export class Proposals {
       return await run;
     } finally {
       this.tapping.delete(p.id);
+      claim.settle();
     }
+  }
+
+  /** Whether proposal or tap `id` is being carried out now, in this brain (a batch's claim held by it is live). */
+  isRunning(id: string): boolean {
+    return this.tapping.has(id) || this.executing.has(id) || this.batchClaims.has(id);
+  }
+
+  /**
+   * Starts from a dictated batch (server.ts `runBatch`) holding an item's claim now, by owner (its tap's id), from the
+   * claim until it's settled: a claim held by none of these, or by no proposal or tap being carried out, the brain
+   * stopped in the middle of (dictate-items.ts `stalled`), whichever start or send comes to it next.
+   */
+  readonly batchClaims = new Set<string>();
+
+  /**
+   * A tap whose outcome isn't known (`unknown`) tried again under its own keys, as a spoken yes to one is: the connector
+   * answers the same key as it went, so it can't go twice. One not unknown, or past the time a retry is safe, as it is.
+   */
+  async retryTap(id: string): Promise<Proposal | null> {
+    const p = this.d.store.proposal(id);
+    const running = this.tapping.get(id);
+    if (running) return running;
+    if (!p || p.conversationId !== TAP || p.state !== "unknown" || this.now() > p.createdAt + RETRY_MS) return p;
+    const again: Proposal = { ...p, state: "executing" };
+    const after = await this.runTap(again, () => (again.action === "start_work" ? this.start(again, true) : this.carryOut(again, true)));
+    // Refused as a retry (its computer offline, its thread gone): still not known, as it was.
+    if (after.state === "executing") {
+      const back: Proposal = { ...after, state: "unknown" };
+      this.d.store.putProposal(back);
+      return back;
+    }
+    return after;
   }
 
   /** Taps being carried out now, by id: the same tap sent again joins its run rather than run twice. */

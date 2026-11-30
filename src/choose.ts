@@ -2,7 +2,7 @@
 // (docs/launch/mockups/connector-setup). What's chosen becomes the policy's `actions`, `steer`, `answer`,
 // `maxRuntimeMode` and `agents`; this file turns one into the other, and parses the flags for doing it without a terminal.
 import type { ActionKind } from "./contract.ts";
-import { AGENTS, DOCUMENT_MODES, GUARD_MAX, RULES, RUNTIME_MODES, type Agent, type DocumentAccess, type Rules, type RuntimeMode } from "./policy.ts";
+import { AGENTS, DOCUMENT_MODES, GUARD_MAX, isBuilder, RULES, RUNTIME_MODES, type Agent, type DocumentAccess, type Rules, type RuntimeMode } from "./policy.ts";
 import { describeFound, NAMES, ORDER, type Found } from "./agents.ts";
 import { ask, checklist, cmd, type Row } from "./ui.ts";
 import { versionAtLeast } from "./claude/registry.ts";
@@ -43,12 +43,13 @@ const actionsOf = (caps: Record<Cap, boolean>): ActionKind[] =>
 /** The choice a policy file holds (raw JSON, as written; the older top-level booleans too). */
 export function choiceOf(raw: any): Choice {
   const actions: string[] = Array.isArray(raw?.actions) ? raw.actions : [];
-  const on: Record<Agent, boolean> = { t3: raw?.t3 ?? true, claude: !!raw?.claude, codex: !!raw?.codex, opencode: !!raw?.opencode, pi: !!raw?.pi, gemini: false, copilot: false, cursor: !!raw?.cursor };
+  const on = Object.fromEntries(AGENTS.map((a) => [a, a === "t3" ? raw?.t3 ?? true : !!raw?.[a]])) as Record<Agent, boolean>;
   const off: Partial<Record<Agent, Cap[]>> = {};
   if (raw?.agents && typeof raw.agents === "object") {
     for (const a of AGENTS) {
       const v = raw.agents[a];
-      on[a] = v === undefined ? false : v === true || (typeof v === "object" && v !== null && v.on !== false);
+      // Not mentioned: off, except T3 Code, on unless turned off (as policy.ts reads it).
+      on[a] = v === undefined ? a === "t3" : v === true || (typeof v === "object" && v !== null && v.on !== false);
       if (typeof v !== "object" || v === null) continue;
       const own: string[] | undefined = Array.isArray(v.actions) ? v.actions : undefined;
       const caps: Cap[] = [];
@@ -95,6 +96,8 @@ export function startingChoice(raw: any | null, found: Found[]): Choice {
 export function policyFields(c: Choice): Record<string, unknown> {
   const agents: Record<string, unknown> = {};
   for (const a of ORDER) {
+    // An app builder only once it's on, so a file stays one an older 10and2 reads (it knows no builder).
+    if (isBuilder(a) && !c.on[a]) continue;
     const off = (c.off[a] ?? []).filter((cap) => c.caps[cap]);
     if (!c.on[a] || !off.length) { agents[a] = c.on[a]; continue; }
     const narrowed: Record<string, unknown> = {};

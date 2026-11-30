@@ -44,6 +44,48 @@ test("common API credentials, JWTs, private keys and assignments are redacted", 
   assert.equal(redactText("terraform apply -var max_tokens=4000 -var bucket_key=x -var monkey=y"), "terraform apply -var max_tokens=4000 -var bucket_key=x -var monkey=y");
 });
 
+test("ordinary prose about bearers, tokens and passwords comes through unchanged", () => {
+  for (const prose of [
+    "He was the bearer of bad news.",
+    "Access token: expires after one hour.",
+    "- Password: use the one in Doppler",
+    "Uses Bearer authentication for the API.",
+    "Secret: there isn't one yet.",
+  ]) assert.equal(redactText(prose), prose);
+  // A token's shape after either is still masked.
+  assert.equal(redactText("curl -H 'authorization: bearer abc'"), "curl -H 'authorization: bearer [REDACTED]'");
+  assert.equal(redactText("use Bearer 9f8e7d6c5b4a3928 for it"), "use Bearer [REDACTED] for it");
+  assert.equal(redactText("Password: hunter2 and Token: a1b2c3d4e5"), "Password: [REDACTED] and Token: [REDACTED]");
+  // In backticks, as Markdown quotes code, as in other quotes: the value is masked.
+  assert.equal(redactText("Password: `hunter2` and api_key: `9f8e7d6c5b4a3928`"), "Password: [REDACTED] and api_key: [REDACTED]");
+  assert.equal(redactText("DB_PASSWORD = `hunter` here"), "DB_PASSWORD = [REDACTED] here");
+  assert.equal(redactText("use Bearer `9f8e7d6c5b4a3928` for it"), "use Bearer `[REDACTED]` for it");
+});
+
+test("secrets in config files, JSON and exports are redacted", () => {
+  assert.equal(redactText("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "aws_secret_access_key = [REDACTED]");
+  assert.equal(redactText(`{"client_secret": "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "name": "app"}`), `{"client_secret": "[REDACTED]", "name": "app"}`);
+  assert.equal(redactText(`{"apiKey":"abc def"}`), `{"apiKey":"[REDACTED]"}`);
+  // A string with an escaped quote in it is masked whole, and a dict's single-quoted key and value too.
+  assert.equal(redactText(String.raw`{"password": "abc\"def123", "name": "app"}`), `{"password": "[REDACTED]", "name": "app"}`);
+  assert.equal(redactText(String.raw`terraform apply -var password="abc\"def123" -var x=1`), "terraform apply -var password=[REDACTED] -var x=1");
+  assert.equal(redactText(`{'client_secret': '9f8e7d6c5b4a3928', 'name': 'app'}`), `{'client_secret': '[REDACTED]', 'name': 'app'}`);
+  // A header's name as a key, hyphens and all.
+  assert.equal(redactText(`{"X-Auth-Token": "abc123xyz", "Accept": "json"}`), `{"X-Auth-Token": "[REDACTED]", "Accept": "json"}`);
+  assert.equal(redactText(`{'X-Vault-Token': 'abc123xyz', 'Accept': 'json'}`), `{'X-Vault-Token': '[REDACTED]', 'Accept': 'json'}`);
+  assert.equal(redactText("DB_PASSWORD = hunter2hunter2"), "DB_PASSWORD = [REDACTED]");
+  assert.equal(redactText("export STRIPE_KEY=abcdef123456"), "export STRIPE_KEY=[REDACTED]");
+  // In quotes too, still only a key's shape; and a JSON header's bearer token.
+  assert.equal(redactText(`export STRIPE_KEY="abcdef123456"; export STRIPE_KEY='abcdef123456'; SORT_KEY="name"`), `export STRIPE_KEY=[REDACTED]; export STRIPE_KEY=[REDACTED]; SORT_KEY="name"`);
+  assert.equal(redactText(`{"Authorization": "Bearer SuperSecretTok", "Accept": "json"}`), `{"Authorization": "Bearer [REDACTED]", "Accept": "json"}`);
+  // A line that's only a secret's name and one value, as a config file or a header writes it: the value, whatever its shape.
+  assert.equal(redactText("password: hunter\n  - password: correct-horse\napi_key: MySecret!@#\r\nX-Auth-Token: SuperSecretTok\nexport DB_PASSWORD = mysecretpass\n\"password\": p@ss,word1  "),
+    "password: [REDACTED]\n  - password: [REDACTED]\napi_key: [REDACTED]\r\nX-Auth-Token: [REDACTED]\nexport DB_PASSWORD = [REDACTED]\n\"password\": [REDACTED]  ");
+  assert.equal(redactText("password: $DB_PASSWORD\nmax_tokens: 4000\nPassword: use the one in Doppler"), "password: $DB_PASSWORD\nmax_tokens: 4000\nPassword: use the one in Doppler");
+  // A key that isn't a secret's, or a value without a token's shape, is still shown.
+  assert.equal(redactText(`S3_BUCKET_KEY=prod/terraform.tfstate {"cacheKey": "users"} sort_key = name`), `S3_BUCKET_KEY=prod/terraform.tfstate {"cacheKey": "users"} sort_key = name`);
+});
+
 test("display fields are filtered without changing routing and reply references", () => {
   const secret = "sk-abcdefghijklmnop";
   const frame = { type: "res", id: secret, ok: true, value: { text: secret, prompt: secret, headings: [`Key ${secret}`], reply: { runId: secret, messageId: secret, at: "today" } } };
@@ -64,6 +106,25 @@ test("Stripe, Google, GitLab, npm and Hugging Face keys, and passwords in databa
   for (const scheme of ["postgres", "postgresql", "mysql", "redis", "rediss", "mongodb", "mongodb+srv", "amqp"]) {
     assert.equal(redactText(`DATABASE_URL is ${scheme}://app:s3cr3t-pa55@db.internal:5432/shop`), `DATABASE_URL is ${scheme}://app:[REDACTED]@db.internal:5432/shop`, scheme);
   }
-  // An address without a password, or another scheme's, is shown as it is.
-  assert.equal(redactText("postgres://app@db.internal/shop and https://user:x@example.com"), "postgres://app@db.internal/shop and https://user:x@example.com");
+  // An address without a password is shown as it is; any scheme's password is masked, the user and host shown.
+  assert.equal(redactText("postgres://app@db.internal/shop and https://user:x@example.com/a?b=c@d"), "postgres://app@db.internal/shop and https://user:[REDACTED]@example.com/a?b=c@d");
+  assert.equal(redactText("open https://example.com:8080/x?to=a@b.c or ssh://git@host/x"), "open https://example.com:8080/x?to=a@b.c or ssh://git@host/x");
+});
+
+test("GitHub's fine-grained tokens, Basic credentials, hyphenated and JSON key names are redacted", () => {
+  const tail = "a1B2c3D4e5F6g7H8i9J0k1L2";
+  assert.equal(redactText(`clone with github_${"pat"}_11AB${tail} now`), "clone with [REDACTED] now");
+  assert.equal(redactText(`curl -H "Authorization: Basic ${btoa(`u:${tail}`)}" x`), `curl -H "Authorization: Basic [REDACTED]" x`);
+  assert.equal(redactText(`X-Api-Key: ${tail}`), "X-Api-Key: [REDACTED]");
+  assert.equal(redactText(`curl -H "x-api-key: ${tail}" --api-key=${tail} x-api-key=${tail}`), `curl -H "x-api-key: [REDACTED]" --api-key=[REDACTED] x-api-key=[REDACTED]`);
+  assert.equal(redactText(`{"apiKey": "${tail}", "client_secret":"${tail}", "max_tokens": 4000}`), `{"apiKey": "[REDACTED]", "client_secret":"[REDACTED]", "max_tokens": 4000}`);
+  assert.equal(redactText(`{"apiKey": "ab\\"${tail}", "n": 1}`), `{"apiKey": "[REDACTED]", "n": 1}`, "an escaped quote inside");
+  // Ordinary prose that only looks like one is shown.
+  assert.equal(redactText("Basic setup is done. Use max-tokens=4000 and a monkey-wrench."), "Basic setup is done. Use max-tokens=4000 and a monkey-wrench.");
+});
+
+test("an open question's choices and a held send's reason are redacted", () => {
+  const secret = "sk-abcdefghijklmnop";
+  assert.deepEqual(redactOutbound({ choices: [`Use ${secret}`, "No"], why: `failed: token=${secret}`, earlier: ["2026-11-18T10:00:00Z"] }),
+    { choices: ["Use [REDACTED]", "No"], why: "failed: token=[REDACTED]", earlier: ["2026-11-18T10:00:00Z"] });
 });

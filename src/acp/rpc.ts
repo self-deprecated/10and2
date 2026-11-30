@@ -141,9 +141,11 @@ export class AcpClient {
   }
   /**
    * Ends the agent now, resolving once it has exited (on Windows, the folder it runs in can't be removed until then).
-   * Its input is closed first, which an ACP agent ends on, and so does a worker it started. On Windows its whole tree is
-   * ended (Gemini's launcher runs its worker as a process of its own); elsewhere SIGTERM, then SIGKILL after 3 s. It
-   * never waits more than 6 s, so closing can't hang on it.
+   * On Windows its whole tree is ended (Gemini's launcher runs its worker as a process of its own), and only then is its
+   * input closed: `taskkill` finds the agent by its pid, and an agent that ended on its input first could leave that pid
+   * to a process Windows starts next, which would be ended in its place (once a test's `10and2 brain setup`, exit 1 with
+   * nothing said, CI 26 November). Elsewhere its input is closed first, which an ACP agent ends on, and so does a worker
+   * it started; then SIGTERM, and SIGKILL after 3 s. It never waits more than 6 s, so closing can't hang on it.
    */
   kill(): Promise<void> {
     const child = this.child;
@@ -152,11 +154,12 @@ export class AcpClient {
       let exited = false, tree = process.platform !== "win32";
       const timers: NodeJS.Timeout[] = [];
       const finish = () => { if (!exited || !tree) return; for (const t of timers) clearTimeout(t); resolve(); };
+      const end = () => { try { child.stdin!.end(); } catch { /* gone */ } };
       child.once("exit", () => { exited = true; finish(); });
-      try { child.stdin!.end(); } catch { /* gone */ }
       if (process.platform === "win32") {
-        execFileCommand("taskkill", ["/pid", String(child.pid), "/T", "/F"], { timeout: 5000 }, (err) => { if (err) child.kill(); tree = true; finish(); });
+        execFileCommand("taskkill", ["/pid", String(child.pid), "/T", "/F"], { timeout: 5000 }, (err) => { if (err) child.kill(); end(); tree = true; finish(); });
       } else {
+        end();
         child.kill();
         timers.push(setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, 3000));
       }

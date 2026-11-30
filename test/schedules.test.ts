@@ -143,16 +143,33 @@ test("a set without an id cancels it; one already sent stays and is reported as 
   assert.deepEqual(held(set([send({ id: "R-r3-1:a", when: { at: iso(AT + HOUR) }, until: iso(AT + 3 * HOUR) })])).find((h) => h.id === "R-r3-1:a")?.state, "cancelled", "a cancelled id can't come back");
 });
 
-test("the same id and content again is left as it is; the same id with other content is refused", async (t) => {
-  const { set, one, s } = setup(t);
+test("the same id again is left as it is and answered as it is, whatever its content now; an id another pairing used is refused", async (t) => {
+  const { set, one, s, ledger, local, policy } = setup(t);
   held(set([send()]));
   const again = held(set([send()]));
   assert.deepEqual(again[0], { id: "R-r1-1:a", state: "waiting", at: iso(AT) });
   const other = held(set([send({ action: { kind: "follow_up", itemId: "a", message: "stop" } })]));
-  assert.deepEqual(other[0], { id: "R-r1-1:a", state: "refused", code: "conflict", why: "That id was already used for something else." });
+  assert.deepEqual(other, [{ id: "R-r1-1:a", state: "waiting", at: iso(AT) }], "the one held is answered as it is: it still goes");
   assert.equal(one()!.state, "waiting", "the one held is kept, not cancelled");
   assert.equal(s.view().length, 1);
   assert.deepEqual(held(set([send(), send()]))[1], { id: "R-r1-1:a", state: "refused", code: "conflict", why: "That id is in the set twice." });
+  // An id another pairing used is refused: it isn't this one's to report.
+  const elsewhere = new Schedules({ ledger, local, policy, device: "device-2", gate: () => true, now: () => T0 });
+  assert.deepEqual(elsewhere.set(1, [send({ action: { kind: "follow_up", itemId: "a", message: "stop" } })], T0), { held: [{ id: "R-r1-1:a", state: "refused", code: "conflict", why: "That id was already used for something else." }] });
+});
+
+test("an entry for an id still held that can't be taken (other content, a newer version, unreadable) is answered as the one held, never refused: it still goes", async (t) => {
+  const { set, run, fake, one } = setup(t);
+  held(set([send()]));
+  for (const entry of [send({ action: { kind: "follow_up", itemId: "a", message: "stop" } }), send({ v: 2 }), send({ when: "soon" })]) {
+    const answer = held(set([entry]));
+    assert.deepEqual(answer, [{ id: "R-r1-1:a", state: "waiting", at: iso(AT) }], JSON.stringify(entry));
+    assert.ok(!answer.some((h) => h.state === "refused"), "the brain would take it as not sent while it goes");
+  }
+  await run(AT);
+  assert.deepEqual(fake.executed.map((e) => e.action), [{ kind: "follow_up", itemId: "a", message: "carry on" }], "it goes as first set");
+  assert.deepEqual(held(set([send({ v: 2 })])).map((h) => [h.id, h.state]), [["R-r1-1:a", "sent"]], "and is answered as sent after");
+  assert.equal(one()!.state, "sent");
 });
 
 test("Stop while it's held for its work system not running cancels it, and nothing goes when it's back", async (t) => {

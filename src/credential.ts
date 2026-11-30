@@ -139,7 +139,9 @@ export class Credentials {
     try { const v = JSON.parse(readFileSync(this.file, "utf8")); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; } catch { return {}; }
   }
   private writeFile(all: Record<string, string>) {
+    // The mode is only a new folder's: one already there keeps its own until it's set.
     mkdirSync(configDirectory(this.env), { recursive: true, mode: 0o700 });
+    chmodSync(configDirectory(this.env), 0o700);
     const tmp = `${this.file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(all, null, 2) + "\n", { mode: 0o600 });
     chmodSync(tmp, 0o600);

@@ -144,6 +144,20 @@ const KEEP_NOTES = {
 const keepNote = (who: "voice" | "backend", keep: KeepReplies) => (keep === "send" ? "" : ` ${fill(KEEP_NOTES[who][keep])}`);
 
 /**
+ * What happens to the current call when the user asks to be called back (the phone's setting `callBackHangUp`):
+ * hang up right away ("hang_up"), stay on the call and offer to hang up ("ask"), or stay on without offering ("stay").
+ * Absent (an older phone): "hang_up".
+ */
+export const CALL_BACK_HANG_UPS = ["hang_up", "ask", "stay"] as const;
+export type CallBackHangUp = (typeof CALL_BACK_HANG_UPS)[number];
+export const callBackHangUpOf = (v: unknown): CallBackHangUp => (CALL_BACK_HANG_UPS.includes(v as CallBackHangUp) ? (v as CallBackHangUp) : "hang_up");
+const CALL_BACK_HANG_UP_NOTES = {
+  voice: { ask: "voice.callback-hang-up.ask", stay: "voice.callback-hang-up.stay" },
+  backend: { ask: "backend.callback-hang-up.ask", stay: "backend.callback-hang-up.stay" },
+} as const;
+const callBackHangUpNote = (who: "voice" | "backend", setting: CallBackHangUp) => (setting === "hang_up" ? "" : ` ${fill(CALL_BACK_HANG_UP_NOTES[who][setting])}`);
+
+/**
  * What a request for a new thread that doesn't say what it's for does (the phone's setting `newThreadPrompt`): ask
  * whether to dictate it or say it now, dictate it at once, or ask what it should say (dictating only when asked).
  */
@@ -204,8 +218,8 @@ const namesNote = (who: keyof typeof NAMES_NOTES, names: ThreadNames) => (names 
 const VOCABULARY = { voice: "voice.vocabulary", backend: "backend.vocabulary" } as const;
 const vocabularyNote = (who: keyof typeof VOCABULARY, words: readonly string[]) => (words.length ? `\n${fill(VOCABULARY[who], { words: words.join(", ") })}` : "");
 
-export function frontendInstructions(briefing: string, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wake = STANDARD_WAKE_WORD, words: readonly string[] = [], names: ThreadNames = "called"): string {
-  return fill("voice", { briefing, keep_replies: keepNote("voice", keep), confirm_levels: confirmNote("voice", confirm), wake, vocabulary: vocabularyNote("voice", words), thread_names: namesNote("voice", names) }, prompts);
+export function frontendInstructions(briefing: string, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wake = STANDARD_WAKE_WORD, words: readonly string[] = [], names: ThreadNames = "called", callBackHangUp: CallBackHangUp = "hang_up"): string {
+  return fill("voice", { briefing, keep_replies: keepNote("voice", keep), confirm_levels: confirmNote("voice", confirm), wake, vocabulary: vocabularyNote("voice", words), thread_names: namesNote("voice", names), callback_hang_up: callBackHangUpNote("voice", callBackHangUp) }, prompts);
 }
 
 /** How many of a coding app's models the launch note names, on one machine; the rest are counted. */
@@ -253,7 +267,7 @@ function modelsNote(places: Place[]): string {
  * `zone`: the phone's (stage 3.8), so "now", and the snooze dates the backend writes from it, are on the user's clock,
  * as `parseUntil` reads them; without one, the runtime's, as before.
  */
-export function backendInstructions(briefing: string, now: Date, note: string | null = null, launch: string | null = null, reports: string | null = null, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, kept: string | null = null, words: readonly string[] = [], newThread: NewThreadPrompt = "ask", defaults: NewThreadDefaults = NO_DEFAULTS, names: ThreadNames = "called", zone: string | null = null): string {
+export function backendInstructions(briefing: string, now: Date, note: string | null = null, launch: string | null = null, reports: string | null = null, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, kept: string | null = null, words: readonly string[] = [], newThread: NewThreadPrompt = "ask", defaults: NewThreadDefaults = NO_DEFAULTS, names: ThreadNames = "called", zone: string | null = null, callBackHangUp: CallBackHangUp = "hang_up"): string {
   // On the phone's clock, its zone isn't named (Fable's finding on 3.8: nothing the user hears names a zone or an offset,
   // so none is within reach of the model's words); the runtime's, as before, names its own.
   const local = now.toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", ...(validZone(zone) ? { timeZone: zone! } : { timeZoneName: "short" }) });
@@ -268,6 +282,7 @@ export function backendInstructions(briefing: string, now: Date, note: string | 
     kept: kept ? `\n${kept}\n` : "",
     vocabulary: vocabularyNote("backend", words),
     thread_names: namesNote("backend", names),
+    callback_hang_up: callBackHangUpNote("backend", callBackHangUp),
   }, prompts);
 }
 

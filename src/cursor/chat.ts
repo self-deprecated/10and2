@@ -50,7 +50,8 @@ export function sentAt(text: string): number | null {
 }
 
 /** Long prompts and progress notes are cut; a finished reply is kept whole (it's what 10 & 2 reads out). */
-const PROMPT_CHARS = 20_000, NOTE_CHARS = 4000;
+export const PROMPT_CHARS = 20_000;
+const NOTE_CHARS = 4000;
 
 type Line = { k: "u"; text: string; at: number | null } | { k: "a"; text: string; tools: number } | { k: "end"; status: string };
 

@@ -20,7 +20,7 @@
 export type Access = "signed_in" | "anonymous" | "pairing" | "connector" | "webhook" | "internal";
 
 /** What an id in a request names, in the account it belongs to. */
-export type IdKind = "thread" | "kept" | "proposal" | "reading" | "conversation" | "draft" | "device" | "run" | "message" | "place" | "rule";
+export type IdKind = "thread" | "kept" | "proposal" | "reading" | "conversation" | "draft" | "device" | "run" | "message" | "place" | "rule" | "session" | "batch";
 
 /**
  * A field of a request that names something in the caller's account: the path's `:id`, a query parameter, or a body
@@ -85,6 +85,8 @@ export const ROUTES: Route[] = [
   { method: "POST", path: "/internal/data/restore", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/data/reset", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/try-level", access: "internal", by: "brain", where: "cloud" },
+  { method: "POST", path: "/internal/ops-account", access: "internal", by: "brain", where: "cloud" },
+  { method: "POST", path: "/internal/labels", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/flag-work", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/close-active", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/analytics-consent", access: "internal", by: "brain", where: "cloud" },
@@ -120,6 +122,7 @@ export const ROUTES: Route[] = [
   { method: "POST", path: "/connector/pair/poll", access: "pairing", by: "pairing", where: "cloud", body: { deviceCode: "ABCDEFGH.0123456789" } },
   { method: "GET", path: "/connector", access: "connector", by: "brain", where: "both" },
   { method: "POST", path: "/connector/revoke", access: "connector", by: "brain", where: "cloud" },
+  { method: "GET", path: "/connector/me", access: "connector", by: "brain", where: "cloud" },
   { method: "GET", path: "/api/connector/pairing", access: "signed_in", by: "pairing", where: "cloud", query: "userCode=ABCD-EFGH" },
   { method: "POST", path: "/api/connector/approve", access: "signed_in", by: "pairing", where: "cloud", body: { userCode: "ABCD-EFGH" } },
   { method: "POST", path: "/api/connector/deny", access: "signed_in", by: "pairing", where: "cloud", body: { userCode: "ABCD-EFGH" } },
@@ -173,8 +176,14 @@ export const ROUTES: Route[] = [
       body("keptDraft.id", "draft", { with: LEFT_UNSENT }),
       body("keptDraft.itemId", "thread", { with: LEFT_UNSENT }),
       body("keptId", "kept", { with: LEFT_UNSENT }),
+      // Back from dictating several threads at once, split already (dictate-split.ts).
+      body("batchId", "batch", { with: { mode: "reading" } }),
     ] },
   { method: "POST", path: "/api/session/stop", access: "signed_in", by: "brain", where: "both", body: { cancelWaits: false } },
+  // The call screen's Quiet: Driver stops talking mid-sentence, the call goes on. Sent again for the same words, one cue.
+  { method: "POST", path: "/api/call/interrupt", access: "signed_in", by: "brain", where: "both", body: {},
+    idempotent: { key: "the utterance it stopped", tested: ["brain/test/interrupt.test.ts", "interrupt: one cue per utterance; a double tap sends no more"] },
+    ids: [body("sessionId", "session", { unseen: "Quiet stops nothing while Driver is silent, as the caller's own call is here; brain/test/interrupt.test.ts shows the caller's live call stopped" })] },
   { method: "GET", path: "/api/wait", access: "signed_in", by: "brain", where: "both", query: "conversation=c-0123456789&wait=0", ids: [query("conversation", "conversation")] },
   { method: "POST", path: "/api/wait/cancel", access: "signed_in", by: "brain", where: "both", body: {} },
   { method: "POST", path: "/api/phone", access: "signed_in", by: "brain", where: "both", body: { token: "ab".repeat(32), env: "sandbox" } },
@@ -188,7 +197,14 @@ export const ROUTES: Route[] = [
   // (a thread's page, Siri) or by the call's card's OK, and the sheet's changes to one.
   { method: "GET", path: "/api/rules", access: "signed_in", by: "brain", where: "both" },
   {
-    method: "POST", path: "/api/rules", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", requestId: REQUEST_ID }, ids: [body("id", "thread", { with: { requestId: "<fresh>" } })],
+    method: "POST", path: "/api/rules", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", requestId: REQUEST_ID },
+    ids: [
+      body("id", "thread", { with: { requestId: "<fresh>" } }),
+      // The unified rule (automations.ts): several threads from the sheet, and a spec's threads and its send's thread.
+      body("ids.0", "thread", { with: { requestId: "<fresh>", ids: ["<own:thread>"] } }),
+      body("spec.scope.ids.0", "thread", { with: { requestId: "<fresh>", spec: { scope: { kind: "threads", ids: ["<own:thread>"] }, when: { kind: "replies" }, then: [{ kind: "notify" }] } } }),
+      body("spec.then.0.threadId", "thread", { with: { requestId: "<fresh>", spec: { scope: { kind: "threads", ids: ["<own:thread>"] }, when: { kind: "replies" }, then: [{ kind: "send", threadId: "<own:thread>", message: "Carry on." }], consent: { via: "tap" } } } }),
+    ],
     idempotent: { key: "requestId", tested: ["brain/test/watch.test.ts", "POST /api/rules on a working thread: one watch, made by the app"] },
   },
   {
@@ -196,6 +212,8 @@ export const ROUTES: Route[] = [
     idempotent: { key: "the choices: it sets each one given", tested: ["brain/test/watch.test.ts", "PUT /api/rules/:id changes a watch in place, its row the answer; sent twice"] },
   },
   { method: "DELETE", path: "/api/rules/:id", access: "signed_in", by: "brain", where: "both", ids: [pathId("rule")] },
+  // The Rule Builder's plain English, read into a spec in code (no model call): nothing is made until `POST /api/rules`.
+  { method: "POST", path: "/api/rules/parse", access: "signed_in", by: "brain", where: "both", body: { text: "When API replies, call me" } },
   // Your rules (docs/launch/engine.md §11, 3.4): the file, each line's reading and the examples; saved over the version it
   // was opened at (a save after another is refused, 409). Quiet for a while, and the Focus filter's report.
   { method: "GET", path: "/api/rules/file", access: "signed_in", by: "brain", where: "both" },
@@ -292,11 +310,56 @@ export const ROUTES: Route[] = [
   },
   { method: "DELETE", path: "/api/kept/:id", access: "signed_in", by: "brain", where: "both", idempotent: { key: "the id: one already gone is discarded too" }, ids: [pathId("kept")] },
 
+  // Dictation outside a call (dictate-split.ts): where one goes, and a long one split into threads to start or save.
+  { method: "POST", path: "/api/dictate/route", access: "signed_in", by: "brain", where: "both", body: { text: "Fix the login bug on the API thread." } },
+  {
+    method: "POST", path: "/api/dictate/split", access: "signed_in", by: "brain", where: "both", body: { text: "Fix the login bug. Also, write the launch post." },
+    ids: [body("conversationId", "conversation")],
+  },
+  { method: "GET", path: "/api/dictate/batches/:id", access: "signed_in", by: "brain", where: "both", ids: [pathId("batch")] },
+  {
+    method: "POST", path: "/api/dictate/batches/:id/start", access: "signed_in", by: "brain", where: "both", body: { requestId: REQUEST_ID, saveRest: true }, ids: [pathId("batch")],
+    idempotent: { key: "requestId: the same id for the same batch is answered as it was; each item starts once, a tap of its own" },
+  },
+  {
+    method: "POST", path: "/api/dictate/batches/:id/save", access: "signed_in", by: "brain", where: "both", body: { overrides: { 0: { title: "Gift cards behind a flag" } } }, ids: [pathId("batch")],
+    idempotent: { key: "the batch: an item kept in Drafts is kept once, under one id, as it is now" },
+  },
+  {
+    method: "POST", path: "/api/dictate/batches/:id/edit", access: "signed_in", by: "brain", where: "both", body: { overrides: { 0: { prompt: "Add gift cards at checkout." } } }, ids: [pathId("batch")],
+    idempotent: { key: "the edits: the same edits again change nothing more" },
+  },
+
   // The user's vocabulary: the words their speech is misheard as (vocabulary.ts).
   { method: "GET", path: "/api/vocabulary", access: "signed_in", by: "brain", where: "both" },
   {
     method: "PUT", path: "/api/vocabulary", access: "signed_in", by: "brain", where: "both", body: { words: [{ word: "embargo", misheard: ["embar go"] }] },
     idempotent: { key: "words: it sets the user's whole list" },
+  },
+  // The settings that follow the account: the wake word, the voices, how replies are read… (preferences.ts).
+  { method: "GET", path: "/api/preferences", access: "signed_in", by: "brain", where: "both" },
+  {
+    method: "PUT", path: "/api/preferences", access: "signed_in", by: "brain", where: "both", body: { values: { wakeWord: "Claude" } },
+    idempotent: { key: "values: it sets each one given, keeping the rest" },
+  },
+
+  // User-configurable, shareable YAML skills (skills.ts, docs/launch/walk.md).
+  { method: "GET", path: "/api/modes", access: "signed_in", by: "brain", where: "both" },
+  { method: "PUT", path: "/api/modes", access: "signed_in", by: "brain", where: "both", body: { letThrough: "questions" } },
+  { method: "POST", path: "/api/modes", access: "signed_in", by: "brain", where: "both", body: { go: "exit" } },
+  { method: "GET", path: "/api/skills", access: "signed_in", by: "brain", where: "both" },
+  {
+    method: "POST", path: "/api/skills/preview", access: "signed_in", by: "brain", where: "both",
+    body: { yaml: "v: 1\nid: user.sample\nname: Sample Walk\narchetype: walk\ndescription: Quick walk.\nparams:\n  transport: read\n" },
+  },
+  {
+    method: "PUT", path: "/api/skills/:slug", access: "signed_in", by: "brain", where: "both",
+    body: { skill: { v: 1, name: "Sample Walk", archetype: "walk", description: "Quick walk.", params: { transport: "read" } } },
+    idempotent: { key: "slug: saving the same skill twice leaves one row" },
+  },
+  {
+    method: "DELETE", path: "/api/skills/:slug", access: "signed_in", by: "brain", where: "both",
+    idempotent: { key: "slug: deleting one already gone succeeds" },
   },
 
   // Replies read out, and the briefing.

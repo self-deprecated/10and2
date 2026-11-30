@@ -6,6 +6,8 @@ export type Deps = {
   sleep?: (ms: number) => Promise<void>;
   /** Tells the user where to go and what code to check; called once the pairing exists. */
   show: (p: Pairing) => void;
+  /** Called once when polling has failed several times running (and again after it recovers and fails again). */
+  unreachable?: () => void;
   signal?: AbortSignal;
 };
 
@@ -17,8 +19,14 @@ export function originOf(brain: string): string {
 }
 export const linkUrl = (origin: string) => `${origin.replace(/^http/, "ws")}/connector`;
 
+/** How long one request may take: a connection that hangs fails like one that drops, and the poll tries again. */
+const REQUEST_MS = 15_000;
+/** How many polls in a row may fail before the user is told. */
+const FAILURES_TOLD = 3;
+
 async function post(f: typeof fetch, url: string, body: object, signal?: AbortSignal): Promise<any> {
-  const res = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
+  const timeout = AbortSignal.timeout(REQUEST_MS);
+  const res = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   const json: any = await res.json().catch(() => null);
   if (res.status === 404) throw new Error(`There's no 10 & 2 at ${new URL(url).host}. Check the address you gave with --brain.`);
   if (!res.ok) throw new Error(json?.error ? String(json.error) : `10 & 2 couldn't start pairing (error ${res.status}). Try again in a minute.`);
@@ -34,7 +42,7 @@ export async function pair(origin: string, machine: { name: string; platform: st
     d.signal?.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
   }));
   const p = await post(f, `${origin}/connector/pair`, machine, d.signal).catch((e) => {
-    if (e instanceof TypeError) throw new Error(`Couldn't reach ${new URL(origin).host}. Check your internet connection and try again.`);
+    if (e instanceof TypeError || (e as Error)?.name === "TimeoutError") throw new Error(`Couldn't reach ${new URL(origin).host}. Check your internet connection and try again.`);
     throw e;
   }) as Pairing;
   if (typeof p?.deviceCode !== "string" || typeof p.userCode !== "string" || typeof p.verificationUrl !== "string") throw new Error("10 & 2's answer wasn't understood. Update with `npm i -g 10and2` and try again.");
@@ -43,14 +51,17 @@ export async function pair(origin: string, machine: { name: string; platform: st
   d.show(p);
   const deadline = Date.now() + Math.max(1, p.expiresIn || 600) * 1000;
   const interval = Math.max(1, p.interval || 5) * 1000;
+  let failures = 0;
   while (Date.now() < deadline) {
     await sleep(interval);
     if (d.signal?.aborted) throw new Error("Pairing was cancelled.");
     const r = await post(f, `${origin}/connector/pair/poll`, { deviceCode: p.deviceCode }, d.signal).catch((e) => ({ status: "error", error: e }));
-    if (r.status === "approved" && typeof r.credential === "string") return r.credential;
-    if (r.status === "denied") throw new Error("This computer was turned down on the website.");
-    if (r.status === "expired") throw new Expired();
-    // pending, or a passing network failure: keep polling until the code expires.
+    if (r?.status === "approved" && typeof r.credential === "string" && r.credential.trim()) return r.credential;
+    if (r?.status === "denied") throw new Error("This computer was turned down on the website.");
+    if (r?.status === "expired") throw new Expired();
+    if (r?.status === "pending") { failures = 0; continue; }
+    // A network failure or an answer that isn't one: keep polling until the code expires, saying so after a few.
+    if (++failures === FAILURES_TOLD) d.unreachable?.();
   }
   throw new Expired();
 }

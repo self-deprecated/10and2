@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,7 +15,9 @@ const action: Action = { kind: "settle", itemId: "a" };
 test("the ledger dedupes concurrent and durable receipts, and refuses a changed action", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ledger-"));
   t.after(() => removeDir(dir));
+  chmodSync(dir, 0o755);
   let ledger = new Ledger(dir);
+  assertPrivate(dir, 0o700);
   let calls = 0;
   const opts = { retrySafe: false, execute: async (): Promise<Receipt> => { calls++; return { ok: true }; } };
   assert.deepEqual(await Promise.all([ledger.execute(action, "k", opts), ledger.execute(action, "k", opts)]), [{ ok: true }, { ok: true }]);

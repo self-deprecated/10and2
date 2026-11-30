@@ -100,6 +100,11 @@ export function loadConfig(o: { cloud?: boolean } = {}) {
     voice: env.DRIVER_VOICE ?? "marin",
     /** Reading replies aloud: the engine (models.ts `READING_ENGINES`), and how long and how much of its audio is kept. */
     ttsModel: env.DRIVER_TTS_MODEL ?? READING_ENGINES[0],
+    /**
+     * ElevenLabs' key: with one, its Turbo model reads instead while the plan's credits last (speech.ts `Prefer`); empty,
+     * `ttsModel` reads everything. Needs Text to Speech and User (read).
+     */
+    elevenLabsKey: env.ELEVENLABS_API_KEY ?? "",
     /** Rewrites replies for listening, when the phone asks for that. */
     rewriteModel: env.DRIVER_REWRITE_MODEL ?? "gpt-6-luna",
     /** A reply longer than this is rewritten in parts of about this size, at once; 0 rewrites it in one call. */

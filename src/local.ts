@@ -45,7 +45,7 @@ export type LocalAdapter = {
 };
 
 /** Each work system's own name (agents.ts `NAMES`, which this file can't import without the adapters). */
-const SYSTEMS: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", t3: "T3 Code" };
+const SYSTEMS: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
 const target = (a: Action) => a.kind === "start_work" ? a.placeId : a.itemId;
 
 /**
@@ -189,8 +189,11 @@ export class Local implements Adapter {
   async readDocument(id: string, docId: string): Promise<DocumentText> {
     const access = this.policy.documents ?? "off";
     if (access === "off") throw new Error("Document reading is turned off on this computer.");
+    if (!/^[0-9a-f]{16}$/.test(docId)) throw new Error("That document id isn't valid.");
     const r = this.route(id);
     if (!r.e.adapter.docContext?.(r.id)) throw new Error("That thread isn't visible to 10 & 2.");
+    // Docs are registered as a report finds them, so after a restart the thread's are found again first.
+    if (!this.docs.has(id, docId)) await this.report(id);
     return this.docs.read(id, docId, access);
   }
   replies(id: string): Promise<PastReply[]> { const r = this.route(id); return r.e.adapter.replies?.(r.id) ?? Promise.resolve([]); }

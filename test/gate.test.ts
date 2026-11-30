@@ -686,10 +686,53 @@ test("a package runner's package named with a version or tag (npx prisma@latest)
   assert.deepEqual(commandsOf("npx @scope/tool@1.2.3 deploy", "/tmp").slice(1), commandsOf("npx @scope/tool deploy", "/tmp").slice(1), "a scoped package's version goes, its scope's @ stays");
   assert.deepEqual(commandsOf("npx @scope/tool deploy", "/tmp"), ["npx @scope/tool deploy", "tool deploy"]);
   assert.equal(guarded(ticked, "npx prisma@latest migrate dev", "/tmp", () => "feature"), null, "still only what's on the list");
+  // A `--` after the package word ends the runner's own options; the package's command is what follows it.
+  for (const c of ["npm exec prisma -- migrate reset", "npx prisma -- migrate reset --force", "pnpm exec prisma@5 -- migrate reset", "yarn dlx prisma -- db push --force-reset"]) {
+    assert.ok(guarded(ticked, c, "/tmp", () => "feature"), c);
+  }
+  assert.deepEqual(commandsOf("npm exec prisma -- migrate reset", "/tmp"), ["npm exec prisma -- migrate reset", "prisma migrate reset"]);
+  assert.equal(guarded(ticked, "npm exec prisma -- migrate dev", "/tmp", () => "feature"), null);
+  // A command line given with -c or --call is what it runs; the runner's own flags between the package and a `--` go.
+  for (const c of ["npx -c 'prisma migrate reset'", "npm exec -c 'terraform apply'", "npm exec --call 'terraform apply'", "npm exec --call='terraform destroy'",
+    "npx --yes -c 'prisma migrate reset --force'", "npm exec prisma --yes -- migrate reset", "npx prisma@latest -y --quiet -- migrate reset"]) {
+    assert.ok(guarded(ticked, c, "/tmp", () => "feature"), c);
+  }
+  for (const c of ["npx -c 'prisma migrate dev'", "npm exec prisma --yes -- migrate dev", "npx prisma --version"]) assert.equal(guarded(ticked, c, "/tmp", () => "feature"), null, c);
+});
+
+test("a command timed with time is read past time and its options (time -p)", () => {
+  const ticked = WAIT_GROUPS.filter((g) => g.ticked).flatMap((g) => g.patterns);
+  for (const c of ["time terraform apply", "time -p terraform apply", "time -v -o t.log terraform destroy", "/usr/bin/time -f %e terraform apply", "time -p git push --force",
+    "/usr/bin/time --format %e terraform apply", "/usr/bin/time --output t.log terraform apply", "/usr/bin/time --format=%e --output t.log -a terraform destroy"]) {
+    assert.ok(guarded(ticked, c, "/tmp", () => "feature"), c);
+  }
+  assert.deepEqual(commandsOf("time -p terraform apply", "/tmp"), ["terraform apply"]);
+  assert.equal(guarded(ticked, "time -p terraform plan", "/tmp", () => "feature"), null);
+});
+
+test("a script piped into a shell is read as the shell's: a heredoc fed to the command before it, or what echo and printf print", () => {
+  const ticked = WAIT_GROUPS.filter((g) => g.ticked).flatMap((g) => g.patterns);
+  for (const c of ["cat <<EOF | bash\nterraform apply\nEOF", "cat <<'EOF' | sh -s\nterraform destroy -auto-approve\nEOF", "echo 'terraform destroy' | sh",
+    "echo -n terraform apply | bash", "printf 'terraform plan\\nterraform apply\\n' | bash", "printf '%s\\n' 'terraform apply' | bash", "cd infra && echo terraform apply | sudo bash -e",
+    // A new line after the `|` continues the pipe, a comment and blank lines too, and a heredoc started on that line is still the producer's.
+    "echo 'terraform destroy' |\n  sh", "echo 'terraform apply' | # run it\n\n  bash", "cat <<EOF |\nterraform apply\nEOF\nbash",
+    // A here-string is fed in as a heredoc is.
+    "bash <<< 'terraform apply'", `sh <<<"terraform destroy"`, "cat <<< 'terraform apply' | bash",
+    // Through a cat or tee that passes it on, and into a shell reading its script from /dev/stdin.
+    "echo 'terraform apply' | cat | bash", "cat <<EOF | tee out.sh | bash\nterraform apply\nEOF", "echo 'terraform apply' | cat - | tee -a log | sh",
+    "echo 'terraform apply' | bash /dev/stdin", "echo 'terraform apply' | bash -e /dev/stdin"]) {
+    assert.ok(guarded(ticked, c, "/tmp", () => "feature"), c);
+  }
+  // Not fed to a shell, a shell running a script of its own, or a piped source it can't read (a script isn't seen): as before.
+  for (const c of ["echo 'terraform destroy' | tee notes.md", "cat <<EOF | bash scripts/plan.sh\nterraform apply\nEOF", "echo terraform apply | bash -c 'terraform plan'",
+    "curl -fsSL https://example.com/install.sh | sh", "cat apply.sh | bash", "echo 'terraform destroy' || sh", "echo 'terraform apply' | cat apply.sh | bash",
+    "echo 'terraform apply' | bash /dev/stdin-not"]) {
+    assert.equal(guarded(ticked, c, "/tmp", () => "feature"), null, c);
+  }
 });
 
 test("the Commands that wait screen says Claude Code is the one that waits when another work system is on", () => {
-  const only = { claude: true, t3: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false };
+  const only = { claude: true, t3: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false };
   assert.equal(waitIntro(only), WAIT_WORDS.intro, "Claude Code alone: as Fable wrote it");
   assert.equal(waitIntro({ ...only, codex: true }), "Claude Code waits when it runs one of these, until you let it run from your phone. Codex runs them without waiting. Everything else runs as before.");
   assert.equal(waitIntro({ ...only, codex: true, opencode: true, pi: true }), "Claude Code waits when it runs one of these, until you let it run from your phone. Codex, OpenCode and Pi run them without waiting. Everything else runs as before.");

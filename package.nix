@@ -29,7 +29,7 @@ in
       ln -s $sourceRoot/brain brain
     '';
     nodejs = nodejs_24;
-    npmDepsHash = "sha256-HhlJ3B2QQmUJ3QBf7lfU6iPwYoGyn+0h3h9paP7EDec=";
+    npmDepsHash = "sha256-Ip2FDuOwdJCVQI/zu7UgKMsJmdPKoTdi96mGav5n3ZM=";
     # The same bundled files npm publishes (`npm run build`): no TypeScript or node_modules at runtime.
     installPhase = ''
       runHook preInstall

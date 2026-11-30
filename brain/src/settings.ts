@@ -26,8 +26,11 @@ export const isAllowance = (label: unknown): label is AllowanceLabel => typeof l
 export const MINUTES = {
   /** Talking in fast mode uses minutes this many percent as fast. */
   fastPercent: 150,
-  /** A reading's audio in 10 & 2's voice uses one second per this many characters (about a third of a minute a minute). */
-  readingCharsPerSecond: 45,
+  /**
+   * A reading's audio in 10 & 2's voice uses one second per this many characters: half a minute a minute (about 900
+   * characters a minute; Jordan, 29 November: a call 1, a cloud reading ½, the iPhone's voice 0). A third (45) until then.
+   */
+  readingCharsPerSecond: 30,
   /** Each pick-up (a call, a call-back, back from Hold) uses at least this many seconds: the provider's minimum. */
   pickupSeconds: 15,
   /** The trial: this many free seconds a day (UTC)… */
@@ -73,6 +76,11 @@ export type Settings = {
    * routes answer 503 and the phones read in their own voice. Read for each segment, not once a call.
    */
   readingEngine: string;
+  /**
+   * Whether ElevenLabs reads instead while its credits last, where the server has its key (speech.ts `Prefer`). Off:
+   * `readingEngine` reads everything. A kill switch, so current's off beats a candidate.
+   */
+  elevenLabs: boolean;
   /** How fast things use minutes, and the trial (`MINUTES`). A plan's weekly minutes are its level's (cloud/src/plan.ts). */
   minutes: Minutes;
   allowances: Record<AllowanceLabel, number>;
@@ -84,12 +92,6 @@ export type Settings = {
   banner: { text: string } | null;
   /** The oldest iOS build (12 digits) that may start a new call; null: any. Enforced by the server only (§6). */
   minBuild: { ios: string | null };
-  /**
-   * Calls off: the Worker refuses every session start, the demo's too, with a line the apps show (cloud/src/router.ts).
-   * A call already connected carries on until its session ends. Global like the banner: current's only
-   * (docs/launch/ops-safety.md).
-   */
-  callsOff: boolean;
   /** The Ops version these came from (docs/launch/ops-app.md §4.2); null: git's defaults. Not a setting. */
   version: number | null;
 };
@@ -106,13 +108,13 @@ export function defaults(cfg: Pick<Config, "idleMs" | "maxSessionMs" | "liveMode
     voice: cfg.voice,
     sampleText: VOICE_SAMPLE_TEXT,
     readingEngine: cfg.ttsModel ?? READING_ENGINES[0],
+    elevenLabs: true,
     minutes: { ...MINUTES },
     allowances: { ...ALLOWANCES },
     backgroundCentsPerDay: BACKGROUND_CENTS_PER_DAY,
     prompts: {},
     banner: null,
     minBuild: { ios: null },
-    callsOff: false,
     version: null,
   };
 }
@@ -205,6 +207,7 @@ export const SETTINGS: Record<string, { label: string; check: Check; gated?: boo
   voice: { label: "Conversation voice, unless the phone chose one", check: oneOf(CONVERSATION_VOICES) },
   sampleText: { label: "What each reading voice's sample says", check: sampleText },
   readingEngine: { label: "What reads replies aloud (off: the phones read in their own voice)", check: oneOf([...READING_ENGINES, "off"]) },
+  elevenLabs: { label: "ElevenLabs reads replies while its credits last, where the server has its key (off: only the engine above)", check: bool },
   minutes: {
     label: "How fast minutes are used, and the trial",
     check: fields({ fastPercent: int(100, 400), readingCharsPerSecond: int(10, 200), pickupSeconds: int(0, 60), trialDailySeconds: int(0, 3600), trialDays: int(0, 14) }),
@@ -212,7 +215,6 @@ export const SETTINGS: Record<string, { label: string; check: Check; gated?: boo
   allowances: { label: "Free seconds each UTC day, by account label", check: fields({ tester: int(0, 3600), presenter: int(0, 14_400) }) },
   backgroundCentsPerDay: { label: "Safety limit on background work (briefing, rewrites, new threads' titles, threads' purposes) per account per UTC day (cents)", check: int(0, 500) },
   banner: { label: "Banner in the app, shown once", check: banner },
-  callsOff: { label: "Calls off: refuse every new call, for everyone", check: bool },
   minBuild: { label: "Oldest iOS build that may start a new call", check: fields({ ios: (v) => (v === null || (typeof v === "string" && /^\d{12}$/.test(v)) ? null : "must be a 12-digit build or none") }) },
   liveModel: { label: "Voice model", check: oneOf(LIVE_MODELS), gated: true },
   backendModel: { label: "Backend model", check: oneOf(BACKEND_MODELS), gated: true },
@@ -276,6 +278,12 @@ export type Bundle = {
   /** Messages to users with staff or live (docs/launch/messages.md), and the switch that stops them all. */
   messages?: Served[];
   messagesOff?: boolean;
+  /**
+   * Calls off (docs/launch/ops-safety.md): the Worker refuses every session start, the demo's too, with a line the apps
+   * show (cloud/src/router.ts). Ops' own switch, kept outside versions (config-store.ts `setCallsOff`), so turning it on
+   * never waits on a version's eval and turning it off never publishes anything else.
+   */
+  callsOff?: boolean;
 };
 /** Whom an account counts as, from its server-verified labels. */
 export type Who = { tester: boolean; staff: boolean };
@@ -322,14 +330,14 @@ export function resolve(base: Settings, bundle: Bundle | null, o: Resolving = {}
     if (!o.ungated) problems.push(`its prompt or model settings are inert: no eval pass for them on this brain`);
   }
   const settings = apply(base, overrides, pick.id);
-  // The app's banner, the oldest build allowed and calls off are global: always current's, never a candidate's (§4.4).
+  // The app's banner and the oldest build allowed are global: always current's, never a candidate's (§4.4).
   // So is the reading voice switched off: a kill switch that a candidate tried on staff can't keep on.
   if (pick !== bundle?.current) {
     const current = resolve(base, bundle ? { ...bundle, candidate: null } : null, { passes: o.passes, ungated: o.ungated }).settings;
     settings.banner = current.banner;
     settings.minBuild = current.minBuild;
-    settings.callsOff = current.callsOff;
     if (current.readingEngine === "off") settings.readingEngine = "off";
+    if (!current.elevenLabs) settings.elevenLabs = false;
   }
   return { settings, problems };
 }

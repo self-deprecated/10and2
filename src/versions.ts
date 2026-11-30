@@ -42,10 +42,13 @@ export const MINIMUM: Record<Agent, Partial<Record<Feature, string>>> = {
   cursor: { read: "2026.08.11", follow_up: "2026.11.19", continue: "2026.11.19", start: "2026.11.19", start_worktree: "2026.11.19" },
   // Orchestration protocol 2, scoped sessions and thread launches all came with 0.1.0; 0.0.45 refuses the connection.
   t3: { read: "0.1.0", follow_up: "0.1.0", steer: "0.1.0", answer: "0.1.0", start: "0.1.0", start_worktree: "0.1.0", tidy: "0.1.0" },
+  // Hosted: reached through their own servers, which have no version to be behind.
+  lovable: {},
+  v0: {},
 };
 
 /** Each agent's own update command, which works however it was installed (all exist well before each floor). */
-export const UPDATE: Record<Agent, string> = { claude: "claude update", codex: "codex update", pi: "pi update self", opencode: "opencode upgrade", gemini: "npm install -g @google/gemini-cli@latest", copilot: "copilot update", t3: "t3 update", cursor: "cursor-agent update" };
+export const UPDATE: Record<Agent, string> = { claude: "claude update", codex: "codex update", pi: "pi update self", opencode: "opencode upgrade", gemini: "npm install -g @google/gemini-cli@latest", copilot: "copilot update", t3: "t3 update", cursor: "cursor-agent update", lovable: "", v0: "" };
 
 /** The leading x.y.z of a version as numbers ("0.1.6-dev.2d3b" → [0, 1, 6]); null when there isn't one. */
 function parts(v: string): number[] | null {

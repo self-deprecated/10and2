@@ -10,15 +10,18 @@ import { isNewThread } from "../drafts.ts";
 import { spokenPlaces, type NewThreadDefaults } from "../places.ts";
 import type { WatchedReplies } from "../updates.ts";
 import type { LiveConn, SessionConfig } from "./live.ts";
-import { asOf, backendInstructions, briefed, briefingBlock, frontendInstructions, keptNote, launchNote, type NewThreadPrompt, type Recent, type ThreadNames } from "./prompts.ts";
-import { namedItems, ONLY_STOPPED, runTool, seenOf, TOOLS, type CardRefuses, type ToolDeps, type Watched } from "./tools.ts";
+import { asOf, backendInstructions, briefed, briefingBlock, frontendInstructions, keptNote, launchNote, type CallBackHangUp, type NewThreadPrompt, type Recent, type ThreadNames } from "./prompts.ts";
+import { effectiveSkills, skillsNote } from "../skills.ts";
+import { dataText } from "../dictate-split.ts";
+import { advancesAfterAct, firewallOf, letsThrough, loadModes, markOffered, modesKey, modesNote, modesNow, noteHeld, spoken, type Held } from "../modes.ts";
+import { namedItems, ONLY_STOPPED, replyWalkOf, rundownOf, runTool, seenOf, TOOLS, type CardRefuses, type ToolDeps, type Watched } from "./tools.ts";
 import { masked, type ReadingStyle } from "../reading.ts";
 import { datedLine, driveBlock, historyLine } from "../drives.ts";
 import { toldHandle } from "../waits.ts";
 import { ago, describe, realClock, type Clock, type Timer } from "../util.ts";
-import { asksOnlyToStop, asksToHangUp, asksToStopThat, endsWithGoodbye, initialEndState, onlyGreets, step, type EndInput, type EndState } from "./endPolicy.ts";
+import { asksOnlyToStop, asksToEndForCallBack, asksToHangUp, asksToStopThat, endsWithGoodbye, initialEndState, onlyGreets, step, type EndInput, type EndState } from "./endPolicy.ts";
 import { deliberate, reasonText, type EndReason } from "./endReason.ts";
-import { asksToFlag, issueIn, noteIsTheirs, type Flags } from "../flags.ts";
+import { asksAboutFlag, asksToFlag, issueIn, noteIsTheirs, type Flags } from "../flags.ts";
 import { fill, type Prompts } from "./sections.ts";
 import { checkFacts } from "../receipts.ts";
 import { median, type Calls } from "../calls.ts";
@@ -32,12 +35,12 @@ import { phoneZoneIn } from "../ring.ts";
 import { LATER_PREFIX } from "../later.ts";
 import { namesWaiting } from "../later-lines.ts";
 import { COULDNT_SEE, KEPT_WAITING, NOT_SENT } from "../faceid.ts";
-import { moreNews } from "../reach.ts";
+import { moreNews, quotable } from "../reach.ts";
 import type { Choices, DraftCard, StatusFact, Watching } from "../engine.ts";
 import { headOf } from "../rules.ts";
 import { CARD } from "../watch-card.ts";
 
-export { asksOnlyToStop, asksToHangUp, asksToPause, endsWithGoodbye, onlyGreets } from "./endPolicy.ts";
+export { asksOnlyToStop, asksToEndForCallBack, asksToHangUp, asksToPause, endsWithGoodbye, onlyGreets } from "./endPolicy.ts";
 
 /** What each conversation has said, across the sessions (bursts) it spans. */
 export class Conversations {
@@ -74,6 +77,20 @@ export class Conversations {
     const buf = this.buffers.get(id);
     const now = buf?.role === "user" && spokenWords(buf.text) ? [{ text: this.corrected(buf), atSpoken: buf.atSpoken }] : [];
     return [...(this.userTurns.get(id) ?? []), ...now].filter((t) => t.atSpoken > from);
+  }
+  /** How many of the user's turns are over: where the next one, or the one under way, is in `userTurnsFrom`. */
+  userTurnCount(id: string): number {
+    return this.userTurns.get(id)?.length ?? 0;
+  }
+  /**
+   * The user's turns from the `n`th on (`userTurnCount` as it was then), the one under way included: every turn said
+   * after a moment, by its place among them, so two said before the assistant spoke again ("Stop", "Thanks") are both
+   * there, where `userSince`, by what the assistant had said, would have neither.
+   */
+  userTurnsFrom(id: string, n: number): UserTurn[] {
+    const buf = this.buffers.get(id);
+    const now = buf?.role === "user" && spokenWords(buf.text) ? [{ text: this.corrected(buf), atSpoken: buf.atSpoken }] : [];
+    return [...(this.userTurns.get(id) ?? []), ...now].slice(n);
   }
   /** The assistant's next words begin a new utterance: mark it in what was spoken (not in the stored transcript). */
   utteranceStarts(id: string) {
@@ -138,8 +155,13 @@ export type SessionOptions = {
    * no opening note and a rejoined one only its note, and both wait for the user, as before 3 November.
    */
   speakFirstNew?: boolean;
-  /** How Driver opens a new call it speaks first in (the phone's setting `greeting`); absent: "hello". */
+  /** How Driver opens a call the user started, new or rejoined (the phone's setting `greeting`); absent: "hello". */
   greeting?: Greeting;
+  /**
+   * With `greeting` "hello" and untold news: whether the hello says, in one fixed line, that there's news (the phone's
+   * setting `announceNewsOnStart`); false: the hello alone, the news kept until asked. Absent (an older phone): true.
+   */
+  announceNewsOnStart?: boolean;
   /** What a reply Driver words for a thread does (the phone's setting `keepReplies`); absent: "send". */
   keepReplies?: KeepReplies;
   /** The user's wake word (the phone's setting `wakeWord`); absent: "10 & 2". */
@@ -152,6 +174,8 @@ export type SessionOptions = {
   newThreadPrompt?: NewThreadPrompt;
   /** What a new thread uses where the user doesn't say (the phone's Settings → New threads); absent: none. */
   newThreadDefaults?: NewThreadDefaults;
+  /** What happens to the call when the user asks to be called back (the phone's setting `callBackHangUp`); absent: "hang_up". */
+  callBackHangUp?: CallBackHangUp;
 };
 
 /** The user's notes and the changes from other conversations, since `memoryStart`. */
@@ -216,8 +240,9 @@ export type DictatedOut = { handle: string; proposalId: string | null; readback:
  * A new thread's dictated prompt, kept as `keptId` (Not sent) until the user says what to do with it: `words` long, for
  * `place` if they named the project before dictating, else perhaps for a project it names (`suggested`). `named`: the
  * project as they named it before dictating when it couldn't be settled, and `suggested` are its places to choose from.
+ * `machine`: with no place, the computer they named before dictating, where it starts.
  */
-export type NewThreadOut = { keptId: string; words: number; place: string | null; suggested: string[]; named?: string };
+export type NewThreadOut = { keptId: string; words: number; place: string | null; suggested: string[]; named?: string; machine?: string };
 /** A reply the user was dictating when they went back to the conversation: saved on the phone, not sent. */
 /**
  * A reply left unsent when the user came back to the call: its thread and parts, and once the brain has kept it
@@ -244,14 +269,19 @@ export type Opening =
    */
   | { kind: "reading"; read: ReadOut[]; said: string; news: CallbackReply[]; kept?: KeptDraft; held?: number }
   /** After the user dictated a reply on the phone and heard it back (perhaps while replies were read to them): Driver asks to send it. */
-  | { kind: "draft"; draft: DictatedOut; read: ReadOut[]; news: CallbackReply[] };
+  | { kind: "draft"; draft: DictatedOut; read: ReadOut[]; news: CallbackReply[] }
+  /**
+   * Back from dictating several threads at once (Gishgallop, dictate-split.ts): the batch's threads still to start, each
+   * kept in Drafts, by the number Driver says (from 1), with where each goes; `project`, where all of them go, if one.
+   */
+  | { kind: "gishgallop"; batch: { id: string; items: { number: number; title: string; where: string | null }[]; project: string | null; started?: number; /** Being started, or perhaps started: neither offered nor said to have started. */ uncertain?: number; /** Still to decide but not in Drafts (a reply whose thread is gone): neither listed nor offered. */ unkept?: number }; read: ReadOut[]; news: CallbackReply[] };
 
 /**
  * The lines of holds an opening tells (a thread holding a command when its watch ran out or its check-in came: `held`),
  * so the call doesn't tell them again (Fable's ruling on pass B1's review).
  */
 export function heldTold(opening: Opening): string[] {
-  const replies = opening.kind === "callback" ? opening.replies : opening.kind === "reading" || opening.kind === "draft" ? opening.news
+  const replies = opening.kind === "callback" ? opening.replies : opening.kind === "reading" || opening.kind === "draft" || opening.kind === "gishgallop" ? opening.news
     : opening.kind === "new" || opening.kind === "rejoin" ? (opening.news?.items.flatMap((i) => i.replies) ?? []) : [];
   return replies.flatMap((r) => (r.held ? [r.held] : []));
 }
@@ -263,16 +293,48 @@ export function heldTold(opening: Opening): string[] {
  * 3 November Apple's reviewer started a new call and neither side spoke for a minute, and on 16 November a rejoined
  * call did the same. A call carried on (`resume`) or reopened from History (`continue`) waits for the user.
  */
-export function speaksFirst(kind: Opening["kind"], speakFirstNew = true): boolean {
-  if (kind === "callback" || kind === "reading" || kind === "draft") return true;
-  return (kind === "new" || kind === "rejoin") && speakFirstNew;
+export function speaksFirst(kind: Opening["kind"], speakFirstNew = true, greeting?: Greeting): boolean {
+  if (kind === "callback" || kind === "reading" || kind === "draft" || kind === "gishgallop") return true;
+  // Tone only: the phone's tone says the call is up, and Driver waits for the user, new or rejoined.
+  return (kind === "new" || kind === "rejoin") && speakFirstNew && greeting !== "silent";
+}
+
+/**
+ * How a call opens, from its opening and the settings it started with: the one rule the prompts (`buildSessionConfig`)
+ * and the brain's tracking of the opening's news (server.ts) both follow. `speaks`: Driver speaks first (`speaksFirst`).
+ * `note`: there's an opening note at all (none for a new call with speak-first off in Ops, as before 3 November).
+ * `news`: how an opening's untold news is in it: told first ("first", the greeting "news"), kept in its note for when
+ * the user asks ("kept": "hello" and "silent"), deferred until after the user answers the opening ("after": Gishgallop,
+ * which recites dictated batch titles first and tells pending news only once they've said what to do with the threads),
+ * or left out ("none": speak-first off in Ops, new or rejoined, so the next call still has it). `waitForUser`: a call
+ * the user started that waits for them (Tone only, or speak-first off): no tool runs, no answer is continued and no
+ * news is told before their first words (`VoiceSession`'s `waitForUser`).
+ */
+export type StartupPolicy = { speaks: boolean; note: boolean; news: "first" | "kept" | "after" | "none"; waitForUser: boolean };
+export function resolveStartupPolicy(opening: Opening, opts: { speakFirstNew?: boolean; greeting?: Greeting; waitingForUser?: boolean }): StartupPolicy {
+  const greeting = opts.greeting ?? "hello";
+  const speaks = speaksFirst(opening.kind, opts.speakFirstNew ?? true, greeting);
+  if (opening.kind === "resume") return { speaks: false, note: true, news: "none", waitForUser: opts.waitingForUser === true };
+  if (opening.kind === "gishgallop") return { speaks, note: true, news: "after", waitForUser: false };
+  if (opening.kind !== "new" && opening.kind !== "rejoin") return { speaks, note: true, news: speaks ? "first" : "none", waitForUser: false };
+  const ops = opts.speakFirstNew === false;
+  return { speaks, note: !(ops && opening.kind === "new"), news: ops ? "none" : greeting === "news" ? "first" : "kept", waitForUser: !speaks };
+}
+
+/**
+ * Untrusted text with no tag that opens or closes one of the prompt's blocks (<report>, <reports>, <threads>, <news>),
+ * taken out until none is left, so a nested one (`<<report>/report>`) can't form another as it's taken out.
+ */
+function untagged(text: string): string {
+  for (let prev = ""; prev !== text; ) [prev, text] = [text, text.replace(/<\s*\/?\s*(reports?|threads|news)\b[^>]*>/gi, "")];
+  return text;
 }
 
 /**
  * Untrusted text for a <report> block, at most `max` characters: credentials masked (before it's cut, so a cut can't
  * separate one from its name), and nothing in it can close or open a block.
  */
-const data = (text: string, max: number) => headTail(masked(text), max).replace(/<\s*\/?\s*report\b[^>]*>/gi, "");
+const data = (text: string, max: number) => untagged(headTail(masked(text), max));
 
 /** A thread as Driver should say it: its name with its project ("Agent Reel, in sd"), when the thread is known. */
 export type Name = (handle: string, mid?: boolean) => string;
@@ -302,7 +364,7 @@ function newsOf(replies: CallbackReply[], name: Name, heldSaid = true): string {
   return (all ? [fill("news.all", all)] : []).concat(replies.map(({ handle: h, outcome, report, unread, waited, offline, machine, held }) => {
     if (outcome === "unknown" && machine) return fill("news.unknown", { name: name(h, true), machine });
     // A hold's line said first by the opening itself (`heldSaid` false) is only described here, so it's said once.
-    if (outcome === "held" && held) return heldSaid ? fill("call.arrival.held", { line: held }) : fill("news.held", { name: name(h, true) });
+    if (outcome === "held" && held) return heldSaid ? fill("call.arrival.held", { line: quotable(masked(held), 400) }) : fill("news.held", { name: name(h, true) });
     if (outcome === "offline" && offline) {
       const one = offline.names.length === 1;
       return offline.backAfter
@@ -316,7 +378,7 @@ function newsOf(replies: CallbackReply[], name: Name, heldSaid = true): string {
     if (outcome === "passing") return fill("news.passing", { name: handle, progress: report.progress ? fill("news.progress", { progress: data(report.progress, 600) }) : "" }) + checks;
     const what =
       outcome === "question"
-        ? fill("news.question", { name: handle, question: report.question ?? fill("news.question.unknown") })
+        ? fill("news.question", { name: handle, question: report.question ? quotable(masked(report.question), 300) : fill("news.question.unknown") })
         : outcome === "never started"
           ? fill("news.never-started", { name: handle })
           : outcome === "idle"
@@ -334,10 +396,13 @@ function newsOf(replies: CallbackReply[], name: Name, heldSaid = true): string {
 }
 
 /**
- * How Driver opens a new call (the phone's Settings → Calls → When a call starts): "news" says what happened since the
- * last drive or what's waiting; "hello" (the default) only asks what they want to work on, and waits.
+ * How Driver opens a call the user started, new or rejoined (the phone's Settings → Calls → When a call starts):
+ * "silent" (Tone only) says nothing until the user speaks; "hello" (the default) only asks what they want to work on,
+ * or with untold news and `announceNewsOnStart`, says one fixed line that there's news, and waits; "news" tells the
+ * untold news first, or else what happened since the last drive or what's waiting. Untold news a call doesn't tell first
+ * is in its note for when the user asks (`opening.news.quiet`).
  */
-export type Greeting = "news" | "hello";
+export type Greeting = "silent" | "hello" | "news";
 
 /** How long a hold was, as the voice model is told it: "less than a minute", "6 minutes", "1 hour and 5 minutes". */
 export function heldFor(seconds: number): string {
@@ -351,21 +416,37 @@ export function heldFor(seconds: number): string {
 
 /**
  * What a session's opening tells the voice model, from its sections (sections.ts); `prompts` overrides editable ones.
- * `speaks`: whether Driver opens this call by speaking (`speaksFirst`), which a rejoin's note asks for.
+ * `speaks`: whether Driver opens this call by speaking (`speaksFirst`), which a rejoin's note asks for. `greeting` and
+ * `announce` (`SessionOptions`' `greeting` and `announceNewsOnStart`): how a new or rejoined call opens.
  */
-export function openingNote(opening: Opening, changeList: string[], name: Name = (h) => h, prompts: Prompts = {}, speaks = speaksFirst(opening.kind)): string | null {
+export function openingNote(opening: Opening, changeList: string[], name: Name = (h) => h, prompts: Prompts = {}, speaks = speaksFirst(opening.kind), greeting: Greeting = "news", announce = true): string | null {
   const changes = changeList.length ? fill("opening.changes", { changes: changeList.join(" | ") }) : "";
   const meanwhile = (news: CallbackReply[]) =>
     news.length ? fill("opening.meanwhile", { names: news.map((r) => name(r.handle, true)).join(" and "), news: newsOf(news, name) }) : "";
   switch (opening.kind) {
-    case "new":
-      return opening.news ? fill("opening.new.news", newsVars(opening.news, name)) : fill("opening.new", {}, prompts);
+    case "new": {
+      if (greeting === "news") return opening.news ? fill("opening.new.news", newsVars(opening.news, name)) : fill("opening.new", {}, prompts);
+      const kept = opening.news ? fill("opening.news.quiet", newsVars(opening.news, name)) : "";
+      // Tone only: a note only to keep the news for when they ask; none without it.
+      if (greeting === "silent") return kept ? fill("opening.silent") + kept : null;
+      return opening.news && announce ? fill("opening.hello.news", newsVars(opening.news, name)) : fill("opening.hello", {}, prompts) + kept;
+    }
     case "resume":
       return fill("opening.resume", { changes });
     case "continue":
       return fill("opening.continue", { changes }, prompts);
-    case "rejoin":
-      return fill("opening.rejoin", { changes, speak: !speaks ? "" : opening.news ? fill("opening.rejoin.news", newsVars(opening.news, name)) : fill("opening.rejoin.speak") }, prompts);
+    case "rejoin": {
+      // Rejoined, as a new call opens by the greeting: only "news" tells the news first (28 November: a rejoined call
+      // with "hello" told all of it unasked). Speak-first off (Ops): no news, as before.
+      const kept = opening.news ? fill("opening.news.quiet", newsVars(opening.news, name)) : "";
+      const speak = greeting === "silent" ? kept
+        : !speaks ? ""
+        : !opening.news ? fill("opening.rejoin.speak")
+        : greeting === "news" ? fill("opening.rejoin.news", newsVars(opening.news, name))
+        : announce ? fill("opening.rejoin.hello.news", newsVars(opening.news, name))
+        : fill("opening.rejoin.speak") + kept;
+      return fill("opening.rejoin", { changes, speak }, prompts);
+    }
     case "callback": {
       const { replies } = opening;
       const names = (mid: boolean) => replies.map((r, i) => name(r.handle, mid || i < replies.length - 1)).join(" and ");
@@ -423,6 +504,39 @@ export function openingNote(opening: Opening, changeList: string[], name: Name =
         changes,
       }).trimStart();
     }
+    case "gishgallop": {
+      const { batch, read, news } = opening;
+      const n = batch.items.length;
+      const heard = read.length ? `${readOut(read, name)}\n` : "";
+      const meanwhile_ = news.length ? meanwhile(news) + fill("opening.gishgallop.news-later") : "";
+      const started = batch.started ?? 0;
+      const uncertain = batch.uncertain ?? 0;
+      const unkept = batch.unkept ?? 0;
+      // None left in Drafts to decide, but some that couldn't be kept there (the thread each replies to is gone).
+      if (!n && unkept) return fill("opening.gishgallop.gone", { read: heard, meanwhile: meanwhile_, changes, unkept: String(unkept), line: fill("opening.gishgallop.gone.line", { unkept: String(unkept) }) });
+      // None left to decide: every one started (from Drafts, or another phone), or some not known yet, said so truthfully.
+      if (!n && uncertain) {
+        const counts = { started: String(started), uncertain: String(uncertain) };
+        return fill("opening.gishgallop.unsure", { read: heard, meanwhile: meanwhile_, changes, ...counts, line: fill("opening.gishgallop.unsure.line", counts) });
+      }
+      if (!n) return fill("opening.gishgallop.none", { read: heard, meanwhile: meanwhile_, changes });
+      // What was dictated (titles, where each goes, the project all go in) is data, inside <batch>, never words of the
+      // instructions: each item by its own number, which it keeps whatever has started.
+      const project = batch.project ? `all in | ${dataText(batch.project.replace(/\s+/g, " "), 120)}\n` : "";
+      return fill("opening.gishgallop", {
+        read: heard,
+        count: String(n),
+        all_in: project ? fill("opening.gishgallop.all-in") : "",
+        list: project + batch.items.map((i) => `${i.number} | ${dataText(i.title.replace(/\s+/g, " "), 120)} | ${i.where ? dataText(i.where.replace(/\s+/g, " "), 120) : "no project yet"}`).join("\n"),
+        already: (started ? fill("opening.gishgallop.already", { started: String(started) }) : "") + (uncertain ? fill("opening.gishgallop.uncertain", { uncertain: String(uncertain) }) : "") + (unkept ? fill("opening.gishgallop.unkept", { unkept: String(unkept) }) : ""),
+        batch: batch.id,
+        lead: fill(n === 1 ? "opening.gishgallop.lead.one" : started || uncertain || unkept ? "opening.gishgallop.lead.some" : "opening.gishgallop.lead", { count: String(n) }),
+        where: project ? fill("opening.gishgallop.where") : "",
+        ask: fill(n === 1 ? "opening.gishgallop.ask.one" : "opening.gishgallop.ask", { count: String(n) }),
+        meanwhile: meanwhile_,
+        changes,
+      });
+    }
     case "draft": {
       const { draft, read, news } = opening;
       const heard = read.length ? `${readOut(read, name)}\n` : "";
@@ -456,11 +570,14 @@ export function openingNote(opening: Opening, changeList: string[], name: Name =
  * each is said; and the count line for the rest, said exactly.
  */
 function newsVars(n: OpeningNews, name: Name): Record<string, string> {
+  // Thread names, rules' whys and the hello's line come from coding agents and the user's rules: untrusted, so none of
+  // them can close a quote or a <news> block, or start a line of their own (Sol's review of 28 November).
+  const safe: Name = (h, mid) => quotable(name(h, mid));
   return {
-    news: n.items.map((i) => newsOf(i.replies, name) + fill("opening.news.why", { why: i.why })).join("\n"),
+    news: n.items.map((i) => newsOf(i.replies, safe) + fill("opening.news.why", { why: quotable(i.why) })).join("\n"),
     length: fill(n.items.length === 1 ? "opening.news.length.one" : "opening.news.length.each"),
     more: n.more ? fill("opening.news.more", { line: moreNews(n.more) }) : "",
-    line: n.hello,
+    line: quotable(n.hello),
   };
 }
 
@@ -488,6 +605,8 @@ export function backendNote(opening: Opening, name: Name = (h) => h, speaks = sp
   }
   if (opening.kind === "callback" && opening.notified && opening.replies.some((r) => r.outcome === "offline")) return `${fill("backend-note.offline")} ${fill("backend-note.spoke-first")}`;
   if (opening.kind === "callback" && opening.notified) return `${fill("backend-note.notified")} ${fill("backend-note.spoke-first")}`;
+  // A new call that waits for the user (Tone only) has nothing the backend must know.
+  if (opening.kind === "new" && !speaks) return null;
   if (opening.kind === "new" || opening.kind === "callback" || opening.kind === "reading") return fill("backend-note.spoke-first");
   if (opening.kind !== "draft") return null;
   const { handle, proposalId, readback, newThread, keep } = opening.draft;
@@ -498,7 +617,8 @@ export function backendNote(opening: Opening, name: Name = (h) => h, speaks = sp
       kept: t.keptId,
       project: t.place ? fill("backend-note.draft.new-thread.placed", { place: t.place })
         : t.named && t.suggested.length ? fill("backend-note.draft.new-thread.named", { named: t.named, projects: t.suggested.join("; or ") })
-        : t.suggested.length ? fill("backend-note.draft.new-thread.suggested", { projects: t.suggested.join(" or ") }) : fill("backend-note.draft.new-thread.unplaced"),
+        : t.suggested.length ? fill("backend-note.draft.new-thread.suggested", { projects: t.suggested.join(" or ") })
+        : t.machine ? fill("backend-note.draft.new-thread.unplaced-on", { machine: t.machine }) : fill("backend-note.draft.new-thread.unplaced"),
     });
   }
   const what = fill("opening.draft.reply", { name: name(handle, true) });
@@ -533,16 +653,19 @@ export function preload(briefing: Briefing, now: Date): { block: string; key: st
     const report = briefing.report?.(c.itemId);
     const running = c.status === "running";
     // The report is the reply as last read: a card behind it (`newer`) has no state for it yet, only its date.
+    // A thread's title and project are agents' words too.
+    const [handle, group] = [untagged(c.handle), untagged(c.group)];
     const about = c.newer
-      ? `"${c.handle}" [${c.group}] ${running ? "still running (not done), " : ""}replied ${ago(c.newer.at, t)} (not summarized yet), last active ${ago(c.updatedAt, t)}${c.starred ? ", a thread the user follows" : ""}`
-      : `"${c.handle}" [${c.group}] ${c.state.replace(/_/g, " ")}${c.reply ? ` ${asOf(c.reply.at, t)}` : ""}, last active ${ago(c.updatedAt, t)}${c.starred ? ", a thread the user follows" : ""}`;
+      ? `"${handle}" [${group}] ${running ? "still running (not done), " : ""}replied ${ago(c.newer.at, t)} (not summarized yet), last active ${ago(c.updatedAt, t)}${c.starred ? ", a thread the user follows" : ""}`
+      : `"${handle}" [${group}] ${c.state.replace(/_/g, " ")}${c.reply ? ` ${asOf(c.reply.at, t)}` : ""}, last active ${ago(c.updatedAt, t)}${c.starred ? ", a thread the user follows" : ""}`;
     // What the reply's run ran of its checks, from the computer, one clause built in code (stage 3.10).
     const facts = checkFacts(report?.checks);
     const docLines = report?.docs?.length
       ? "\n" + report.docs.map((d) => {
-          const secs = d.headings.length ? `; sections: ${d.headings.slice(0, 4).join(", ")}` : "";
+          // A name and its headings are the document's words, so as untrusted as the reply's.
+          const secs = d.headings.length ? `; sections: ${d.headings.slice(0, 4).map((h) => data(h, 80)).join(", ")}` : "";
           const tag = d.reason === "review_wait" ? " [for review]" : d.offer === "primary" ? " [main doc]" : "";
-          return `Linked doc: ${d.name} (~${d.minutes} min${secs})${tag}`;
+          return `Linked doc: ${data(d.name, 120)} (~${d.minutes} min${secs})${tag}`;
         }).join("\n")
       : "";
     const entry = item && report?.text
@@ -595,7 +718,8 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   const drive = opts.memoryDays
     ? driveBlock(deps.store, conversationId, now.getTime(), deps.store.memoryStart(opts.memoryDays, now.getTime()), { items: deps.briefing.allItems(), view, names })
     : null;
-  const block = briefingBlock(view, recent, now, told, drive, deps.engine?.awaySaid() ?? null);
+  // Where the user is in the modes that nest (modes.ts) comes first: it scopes the rest.
+  const block = [modesNote(deps.store, now.getTime()), briefingBlock(view, recent, now, told, drive, deps.engine?.awaySaid() ?? null), rundownOf(deps).note, replyWalkOf(deps).note, skillsNote(effectiveSkills(deps.store))].filter(Boolean).join("\n");
   const history = deps.store.recentTurns(conversationId, 12);
   // What was already changed (or left pending, or kept for later) in this conversation, from the ledger, not the model:
   // dated history lines, never sentences to say (7 November: "Sent the message to …", said for a reply never sent).
@@ -604,12 +728,14 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   // Every thread the notes name, with its project.
   const groups = new Map(namedItems(deps.briefing).map((n) => [n.handle, n.group]));
   const name: Name = (h, mid) => (groups.has(h) ? withGroup(h, groups.get(h)!, mid) : h);
-  // A new call that waits for the user (speak-first switched off) has no note for either model, as before 3 November.
-  const silentNew = opening.kind === "new" && opts.speakFirstNew === false;
-  const speaks = speaksFirst(opening.kind, opts.speakFirstNew);
-  // The quiet opening: a hello only, or with untold news, the hello and one line for it (stage 2b).
-  const hello = opening.kind === "new" && opts.greeting !== "news" ? (opening.news ? fill("opening.hello.news", newsVars(opening.news, name)) : fill("opening.hello", {}, opts.prompts)) : null;
-  const text = silentNew ? null : hello ?? openingNote(opening, changes, name, opts.prompts, speaks);
+  // A new or rejoined call opens by the phone's greeting (`openingNote`; absent, the short hello), by the one rule the
+  // brain's tracking of its news follows too (`resolveStartupPolicy`). A new call that waits for the user because
+  // speak-first is switched off has no note for either model, as before 3 November; with it off, a rejoined call none of
+  // the untold news.
+  const policy = resolveStartupPolicy(opening, opts);
+  const speaks = policy.speaks;
+  const opened: Opening = policy.news === "none" && (opening.kind === "new" || opening.kind === "rejoin") ? { kind: opening.kind } : opening;
+  const text = policy.note ? openingNote(opened, changes, name, opts.prompts, speaks, opts.greeting ?? "hello", opts.announceNewsOnStart ?? true) : null;
   // The note of a call Driver opens by speaking (a new or rejoined call, a call-back, back from a reading or a
   // dictation) is the user's turn, which the voice model answers. As a developer message, GPT-Live often began with a
   // burst of another language (eval, 4 November: 2 of 8 runs, none of 8 as the user's), and every burst in a recording
@@ -624,21 +750,21 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   // happened; what the user said to come back is their newest turn.
   const said = opening.kind === "reading" && opening.said.trim() ? [{ type: "message", role: "user", content: [{ type: "input_text", text: opening.said.trim().slice(0, 500) }] }] : [];
   // So does a new call's note: what was said before it is the earlier call's.
-  const after = opening.kind === "callback" || opening.kind === "reading" || opening.kind === "draft" || opening.kind === "rejoin" || opening.kind === "continue";
-  const input = after ? [...turns, ...note, ...said] : history.length || (opening.kind === "new" && !silentNew) ? [...note, ...turns] : undefined;
+  const after = opening.kind === "callback" || opening.kind === "reading" || opening.kind === "draft" || opening.kind === "gishgallop" || opening.kind === "rejoin" || opening.kind === "continue";
+  const input = after ? [...turns, ...note, ...said] : history.length || (opening.kind === "new" && note.length) ? [...note, ...turns] : undefined;
   const always = [{ type: "session.closed" }, { type: "error" }];
   // The words the user says, for both models: their speech can come through misheard (vocabulary.ts). Their own, as they
   // made them (a machine's name too, "Quartz" heard as "Courts"), never added by the app.
   const words = vocabularyOf(deps.store).words();
   return {
     model: opts.liveModel,
-    instructions: frontendInstructions(block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, opts.wakeWord, words, opts.threadNames),
+    instructions: frontendInstructions(block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, opts.wakeWord, words, opts.threadNames, opts.callBackHangUp),
     audio: opts.transport === "ws" ? { format: { type: "audio/pcm", rate: 24000 }, output: { voice: opts.voice } } : { output: { voice: opts.voice } },
     delegation: {
       type: "responses",
       responses: {
         model: opts.backendModel,
-        instructions: backendInstructions(block, now, silentNew ? null : backendNote(opening, name, speaks), deps.adapter.actions.includes("start_work") ? launchNote(spokenPlaces(deps.adapter.places?.() ?? []), deps.profiles ?? []) : null, preload(deps.briefing, now).block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, keptFor(deps, now.getTime()), words, opts.newThreadPrompt, opts.newThreadDefaults, opts.threadNames, phoneZoneIn(deps.store)),
+        instructions: backendInstructions(block, now, policy.note ? backendNote(opened, name, speaks) : null, deps.adapter.actions.includes("start_work") ? launchNote(spokenPlaces(deps.adapter.places?.() ?? []), deps.profiles ?? []) : null, preload(deps.briefing, now).block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, keptFor(deps, now.getTime()), words, opts.newThreadPrompt, opts.newThreadDefaults, opts.threadNames, phoneZoneIn(deps.store), opts.callBackHangUp),
         tools: TOOLS.map((t) => ({ type: "function", strict: true, ...t })),
         // Never "required": it would loop on the answering response.
         tool_choice: "auto",
@@ -672,7 +798,7 @@ const SPEECH_LEVEL = 0.02;
 const SOUND_HOLD_MS = 1500;
 /** News waits this long, at most, for the voice to start saying the backend's answer. */
 const ANSWER_SPOKEN_MS = 5000;
-/** News waits for the user's answer to a readback until nobody has spoken for this long. */
+/** News waits for the user's answer to a readback, a kept draft the call opened asking about, or a dictated batch's item read back, until nobody has spoken for this long. */
 const READBACK_HOLD_MS = 30_000;
 
 /** The RMS level of base64 16-bit little-endian PCM, 0 to 1. */
@@ -704,13 +830,47 @@ export const CAP_WRAP_MS = 15_000;
  */
 /** `fact`: the engine's words for a computer gone offline or back (stage 3.7), told as they are, with no thread's reply. */
 /** `first` (stage 3.10): what its tests did, from the computer, said first and word for word (receipts.ts `testsFirst`). */
-type Arrival = { itemId: string; handle: string; group: string; at: string; summary: string | null; report: string | null; ask: string | null; seen: Seen | null; asked?: Watched; said?: (() => void)[]; question?: true; asking?: true; fact?: string; first?: string };
+/** What kind of news an arrival is, for what the firewall lets through: a question (or a command held for the user's tap), a problem (a failed or stopped run, a computer gone offline), or a reply. */
+function factKind(f: { kind?: string; status?: StatusFact }): Held["kind"] {
+  if (f.kind === "question" || f.kind === "held") return "question";
+  if (f.kind === "offline" || f.status?.lines.some((l) => l.state === "failed" || l.state === "stopped")) return "problem";
+  return "reply";
+}
+
+
+type Arrival = {
+  itemId: string; handle: string; group: string; at: string; summary: string | null; report: string | null; ask: string | null; seen: Seen | null; asked?: Watched; said?: (() => void)[]; question?: true; asking?: true; fact?: string; first?: string; expectParts?: { handle: string; tells?: boolean; allWords?: boolean }[];
+  /** The thread a fact of its own (`later:`, `held:`, `tests:`, `status:`) is about, for the modes' firewall. */
+  thread?: string;
+  /** Held by the firewall while the user was in this mode ("the rundown"), so it's told as held when it's let out. */
+  heldIn?: string;
+  /** Not news itself: the one line the firewall lets through for news it holds (a question that can't wait), in this mode. */
+  breakthrough?: string;
+  /**
+   * How to hand it back to where it came from (the engine's reach-out, the watcher's look), untaken, when the firewall
+   * holds it after it was taken in (`tellArrivals`); `stuck`, a source with no way back, so it waits here instead.
+   */
+  back?: (() => void)[];
+  stuck?: true;
+};
+
+/** A source's way back for an arrival (`Arrival.back`), or that it has none. */
+const wayBack = (back?: () => void): Pick<Arrival, "back" | "stuck"> => (back ? { back: [back] } : { stuck: true });
+
+/** One more source told by `a`'s telling: heard with it, and handed back with it. */
+function joins(a: Arrival, said: () => void, back?: () => void) {
+  (a.said ??= []).push(said);
+  if (back) (a.back ??= []).push(back);
+  else a.stuck = true;
+}
 /**
  * Something to mark heard once Driver names its thread (`VoiceSession.expect`), counted from `from` in what's been said.
  * `summary`: the thread's summary (its project named), which marks only that (`markBriefed`), never its reply heard, and
  * only once Driver tells something about it (`tellsAbout`), not just names it.
  */
-type Expected = { handle: string; from: number; said: () => void; itemId?: string; summary?: { group: string } };
+/** `tells`: the thread's project, as `summary`'s, for news that counts as told only once something is told about it. `allWords`: every keyword of `handle` must appear in the same sentence (e.g. a completion count like "Two of three threads are done"). */
+type DeferredNews = NonNullable<VoiceSession["deps"]["news"]>[number] & { heldWaiting?: (() => void)[] };
+type Expected = { handle: string; from: number; said: () => void; itemId?: string; summary?: { group: string }; tells?: string; allWords?: true; afterSource?: DeferredNews };
 
 /**
  * A user turn that's only a listening sound ("mm-hmm"), often made over Driver: it asks for nothing, so the claim check
@@ -794,6 +954,33 @@ export function asksToDictate(said: string, threads: string[]): boolean {
   return !threads.some((t) => mentionsThread(said, t, threads.filter((o) => o !== t)));
 }
 
+/**
+ * The user's turn asks what's new: news, updates, what's waiting or happened, what they missed. What arms the quiet
+ * opening's news (`arm("quiet")`), with a turn about one of its threads.
+ */
+/** The user's turn defers or declines news ("Skip the news", "Any updates on API? Later, please."), without crossing `.` in "No problem. What's the news?" or an unrelated follow-up question. */
+export function declinesNews(said: string): boolean {
+  const clean = said.replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
+  if (/\b(?:skip|ignore|never ?mind|no|not|don(?:'|\u2019)?t|do not|hold off|hold the|save|without|stop)\b[^.?!]{0,40}\b(?:news|updates?|anything|catch|fill)\b/i.test(clean)) return true;
+  if (/\b(?:news|updates?)\b[^.?!]{0,40}\b(?:later|for now|not now|off)\b/i.test(clean)) return true;
+  if (/\b(?:news|updates?)\b[^.?!]{0,40}\?\s*(?:actually,?\s*)?(?:later|for now|not now|never ?mind|skip(?: it| that)?|hold off)(?:[\s,]*(?:please|thanks|thank you))?[.!\s]*$/i.test(clean)) return true;
+  return false;
+}
+
+export function asksForNews(said: string): boolean {
+  if (declinesNews(said)) return false;
+  return /\b(?:news|updates?|anything (?:new|else)|what(?:'|\u2019)?s (?:new|waiting|happening|going on)|what (?:is|has) (?:new|waiting|happened)|what (?:happened|did i miss)|catch me up|fill me in|i missed)\b/i.test(spokenWords(said));
+}
+
+/**
+ * The user's turn asks to dictate a new thread (used as a backstop when `propose start_work` arrives with no message):
+ * unlike `asksToDictate`, a thread whose name happens to match the project ("driver") never blocks it.
+ */
+export function asksToDictateNewThread(said: string): boolean {
+  const words = spokenWords(said).toLowerCase();
+  if (!/\bdictat(?:e|ing|ion)\b/.test(words)) return false;
+  return !/\b(?:don'?t|do not|stop|no more|not now|never)\b/.test(words);
+}
 /** What a claim said, and the truth when it didn't happen: "sent", "nothing was sent." */
 const CORRECTIONS: Record<Claim, [string, string]> = {
   sent: ["sent", "nothing was sent."], started: ["started", "nothing was started."], settled: ["settled", "nothing was settled."],
@@ -814,6 +1001,15 @@ export function resultShape(result: unknown, threw: boolean): string {
   return `${threw ? "threw" : "error" in r ? "error" : "ok"} [${Object.keys(r).join(", ")}]`;
 }
 
+/** Driver's voice (its words or its audio) in the last this long: it's speaking (`speaking`). */
+const SPEAKING_MS = 2000;
+/** Driver silent this long, or the user heard from, and its next words are a new utterance (`utterance`). */
+const UTTERANCE_GAP_MS = 1000;
+/**
+ * Quiet hides the utterance it stopped (`interrupt`) for at most this long: the transcript comes a second or so after
+ * the speech, so its last words still arrive. Speaking on past it, the voice didn't stop, and Quiet works again.
+ */
+const QUIET_MAX_MS = 3000;
 /** Events that come all the time and say nothing about a stall. */
 const QUIET_EVENTS = new Set(["session.started", "session.output_audio.delta", "session.usage.updated"]);
 
@@ -823,7 +1019,8 @@ export type SessionEnd = { reason: string; billedSeconds: number | null; kind: s
 export class VoiceSession {
   readonly done: Promise<SessionEnd>;
   private finish!: (e: SessionEnd) => void;
-  private readonly pending = new Map<string, { name: string; args: string }>();
+  /** The backend's tool calls waiting for their response to complete, each with the hand-off (`delegation_id`) it came in. */
+  private readonly pending = new Map<string, { name: string; args: string; delegation: string | undefined }>();
   private readonly handled = new Set<string>();
   private toolsRunning = 0;
   private readonly clock: Clock;
@@ -867,10 +1064,21 @@ export class VoiceSession {
      * `at`: its thread and when the reply finished, so it's never told again as a new arrival. `quiet`: the quiet
      * opening's news (stage 2b), whose line names it without telling it: only what's said once the user has spoken counts.
      */
-    news?: { handle: string; said: () => void; itemId?: string; at?: string; quiet?: true }[];
+    news?: { handle: string; said: () => void; itemId?: string; at?: string; quiet?: true; after?: true; held?: string[] }[];
+    /**
+     * A call the user started that waits for them (`StartupPolicy.waitForUser`: Tone only, or speak-first off in Ops):
+     * until their first words, no tool runs, no answer is continued, no news is told, and nothing the voice model hands
+     * off counts as their answer (`answeredUnheard`): Driver didn't speak first to ask anything.
+     */
+    waitForUser?: boolean;
+    /** Called once the user says their first non-empty words in this session (clears Tone-only reconnect gate). */
+    onUserSpoke?: () => void;
     /** The replies the phone read out before this session (a reading's opening): never told again as new arrivals. */
     read?: { itemId?: string; at?: string }[];
-    /** The lines of holds this session's opening tells (`heldTold`): a hold told with the same line isn't told again. */
+    /**
+     * The lines of holds this session's opening tells first (`heldTold`): once the voice has said one, a hold told with
+     * the same line isn't told again (`heldDelivered`).
+     */
     held?: string[];
     /** How the phone reads replies aloud, and in which of OpenAI's voices (if it uses one), for `read_aloud`. */
     readingStyle?: ReadingStyle;
@@ -889,6 +1097,8 @@ export class VoiceSession {
     newThreadPrompt?: NewThreadPrompt;
     /** What a new thread uses where the user doesn't say (the phone's Settings → New threads); absent: none. */
     newThreadDefaults?: NewThreadDefaults;
+    /** What happens to the call when the user asks to be called back (the phone's setting `callBackHangUp`); absent: "hang_up". */
+    callBackHangUp?: CallBackHangUp;
     /**
      * The backend's instructions built afresh from the briefing: when given, a briefing refresh that changes the threads'
      * replies (`preload`) brings the backend up to date mid-session.
@@ -914,6 +1124,11 @@ export class VoiceSession {
      */
     track?: Track;
     opening?: string;
+    /**
+     * The call opens asking what to do with something kept: a return from a reading with a reply kept during it
+     * (`opening.reading.ask-kept`), or a new thread's dictated prompt ("start it now, or keep it for later?"): its kept id.
+     */
+    keptAsked?: string;
     recordingRef?: string;
     /**
      * The cloud's credit meter (contracts §4): given the session's cumulative billed seconds each time OpenAI counts them,
@@ -940,6 +1155,10 @@ export class VoiceSession {
   /** The threads whose last reply the backend has in its prompt, and what that prompt says of them (`preload`). */
   private preloaded: Preloaded[];
   private preloadKey: string;
+  /** The modes as the backend's instructions last had them (`modesKey`): a tool that moves between them refreshes those. */
+  private modesSeen: string;
+  /** Threads whose held news was let out (`heldBack`), with the mode it waited in, to be told as held. */
+  private readonly released = new Map<string, string>();
   private stopRefresh?: () => void;
   private stopWatching?: () => void;
   /** Things to mark heard once the assistant names their thread, counted from when they were expected. */
@@ -992,6 +1211,22 @@ export class VoiceSession {
    */
   private readonly toldReplies = new Map<string, { at: string; question: string | null; said: (() => void)[]; heard: boolean }>();
   private readonly liveTimer: Timer | null;
+  /** When Driver's voice was last heard of: a delta of its words or of its audio (`speaking`). */
+  private voiceAt = -Infinity;
+  /** Driver's utterances, counted: one starts at its first words after a gap, or after the user's words. */
+  private utterance = 0;
+  /** The user's words came since Driver's voice last did: its next words start an utterance. */
+  private heardUser = false;
+  /** The utterance Quiet stopped and when (`interrupt`), until the user speaks. */
+  private quieted: { utterance: number; at: number } | null = null;
+  /** Whether this session has emitted `session.output_audio.delta` frames (live voice transport). */
+  private sawOutputAudio = false;
+  /** After Quiet (while output audio has been flowing), delayed transcript deltas cannot lift Quiet until fresh un-hushed audio arrives. */
+  private quietAwaitingAudio = false;
+  /** After Quiet and a user turn, wait for fresh output audio before delayed captions from the stopped utterance count as speaking. */
+  private awaitingFreshAudio = false;
+  /** When the user's first words cleared Quiet: trailing output deltas from the stopped utterance within a short drain window aren't a new answer. */
+  private quietClearedAt = -Infinity;
   /** A look at the watched threads' replies is under way (`checkLive`). */
   private checkingLive = false;
   /** The backend is working on a turn: from the hand-off until it answers. */
@@ -1039,6 +1274,19 @@ export class VoiceSession {
    * for 38 s, until the user asked a third time.
    */
   private dictateAsked: { turn: number; at: number } | null = null;
+  /**
+   * Whether Driver has said anything since the last hand-off, and whether the voice model handed off by itself after
+   * Driver spoke, before any of the user's words came (`answeredUnheard`), in a call that opened asking about something
+   * kept (`keptAsked`). Such a hand-off answered the user, but only that question: it lets `send_kept` through for that
+   * kept item, nothing else (`keptAnswered`). The brain's own hand-offs (a call it opens) come before Driver says anything. 24 November:
+   * "Start it in driver on Lattice now, or keep it
+   * for later?" got a "yes" that speech-to-text dropped; the voice model handed off on it, and `send_kept` was refused
+   * as before the user, so Driver asked again. In 85 recordings, it and one more such answer (14 November, a machine
+   * named) are the only hand-offs with no words heard after Driver spoke; the 46 before the user's first words that
+   * Driver hadn't spoken before were all the brain's own.
+   */
+  private voiceSinceHandOff = false;
+  private answeredUnheard = false;
   /** When the user's microphone last carried speech-loud sound, and since when news has waited for them to be quiet. */
   private userSoundAt = 0;
   private heldSince = 0;
@@ -1102,25 +1350,31 @@ export class VoiceSession {
     this.deps = deps;
     this.clock = deps.clock ?? realClock;
     // A session taken back after a restart keeps its cap from when it began (`startedAt`).
-    this.endState = { ...initialEndState(this.clock.now(), deps.said, deps.wakeWord), ...(deps.startedAt !== undefined ? { startedAt: deps.startedAt } : {}) };
+    this.endState = { ...initialEndState(this.clock.now(), deps.said, deps.wakeWord, deps.callBackHangUp), ...(deps.startedAt !== undefined ? { startedAt: deps.startedAt } : {}) };
     this.done = new Promise((r) => (this.finish = r));
     deps.store.touchConversation(ids.conversationId);
     deps.store.startSession(ids.sessionId, ids.conversationId, this.clock.now(), deps.fast);
     for (const n of deps.news ?? []) {
-      if (n.quiet) this.quietNews.push(n);
+      if (n.quiet || n.after) this.deferred.push(n);
       else this.expect(n.handle, n.said, n.itemId);
     }
     ({ threads: this.preloaded, key: this.preloadKey } = preload(deps.briefing, new Date(this.clock.now())));
+    this.modesSeen = modesKey(loadModes(deps.store, this.clock.now()));
     // What the briefing gives the models to tell (`briefingBlock`): each thread's summary is heard once Driver names it,
     // so the next call's briefing goes on from there.
     for (const c of briefed(deps.briefing.view(), this.clock.now()).shown) {
       const mark = briefedMark(c);
       this.expect(c.handle, () => deps.store.markBriefed(c.itemId, mark), undefined, c.group);
     }
+    // An active rundown's threads (`rundownOf`), told from the briefing without a list or rundown call: only once Driver
+    // tells something about one, so "Shall I go on to two, Flag Review?" doesn't skip two.
+    const activeWalk = rundownOf(deps);
+    if (activeWalk.id) for (const t of activeWalk.open) this.expect(t.handle, () => deps.store.toldInWalk(activeWalk.id!, t.id), undefined, t.group);
     // A reply the opening tells (a call-back's news, a reply the phone just read out) is where watching it begins: on
     // 7 November a call-back's reply, newer than the briefing's, was told again 24 s in as if it had just come.
     for (const o of [...(deps.news ?? []), ...(deps.read ?? [])]) if (o.itemId && o.at) this.opened.set(o.itemId, o.at);
-    for (const line of deps.held ?? []) this.heldHere.add(line);
+    this.heldFrom = deps.conversations.spoken(ids.conversationId).length;
+    for (const line of deps.held ?? []) this.heldPending.set(line, { from: this.heldFrom, waiting: [] });
     this.watchStars();
     // While the call is on, threads are summarized as they change (briefing.ts `onDemand`).
     this.stopWatching = deps.briefing.watching?.();
@@ -1138,8 +1392,116 @@ export class VoiceSession {
    * Runs `said` once the assistant has named `handle` from now on and the user could hear it: they spoke afterwards, or
    * the session ended deliberately (`deliberate`). A call that drops right after the name leaves it untold, to be told again.
    */
-  expect(handle: string, said: () => void, itemId?: string, summaryIn?: string) {
-    this.expected.push({ handle, from: this.deps.conversations.spoken(this.ids.conversationId).length, said, ...(itemId ? { itemId } : {}), ...(summaryIn !== undefined ? { summary: { group: summaryIn } } : {}) });
+  expect(handle: string, said: () => void, itemId?: string, summaryIn?: string, tellsIn?: string, allWords?: true) {
+    this.expected.push({ handle, from: this.deps.conversations.spoken(this.ids.conversationId).length, said, ...(itemId ? { itemId } : {}), ...(summaryIn !== undefined ? { summary: { group: summaryIn } } : {}), ...(tellsIn !== undefined ? { tells: tellsIn } : {}), ...(allWords ? { allWords } : {}) });
+  }
+
+  /**
+   * Arms the opening's news that waits (`deferred`) of one kind, those `which` picks: from now on, what's said can tell
+   * it, and it counts as told only once something is told about it (`tellsAbout`), never by its name alone; a hold's lines
+   * (`held`) only once said (`heldDelivered`).
+   * - "quiet": a short hello's or Tone only's, armed once the user asks what's new or about its thread, or a tool reads
+   *   that thread (`about`). 28 November (Sol's review): "Hi" answered with "We can work on API" marked API's question told.
+   * - "after": Gishgallop's, which recites dictated batch titles first, armed once the user answers the opening. It waits
+   *   while the backend works (`afterSource`), and a batch item read back puts it back (`dictate_batch`).
+   */
+  private arm(kind: "quiet" | "after", which: (n: DeferredNews) => boolean = () => true) {
+    const trackSource = kind === "after";
+    const armed = this.deferred.filter((n) => !n.quiet === trackSource && which(n));
+    if (!armed.length) return;
+    const named = namedItems(this.deps.briefing);
+    const spokenLen = this.deps.conversations.spoken(this.ids.conversationId).length;
+    for (const n of armed) {
+      this.deferred.splice(this.deferred.indexOf(n), 1);
+      if (n.held?.length) {
+        // A held command counts as told only once its hold line is actually spoken (`heldDelivered`), never on a
+        // generic thread mention like "API is waiting for your approval". Read `n.heldWaiting` dynamically when firing
+        // so waiters attached while armed (or across re-deferrals) are never dropped or prematurely fired.
+        let remaining = 0;
+        const done = () => {
+          if (--remaining === 0) {
+            n.said();
+            for (const w of n.heldWaiting?.splice(0) ?? []) w();
+          }
+        };
+        for (const line of n.held) {
+          if (this.heldHere.has(line)) continue;
+          remaining++;
+          let entry = this.heldPending.get(line);
+          if (entry) entry.waiting.push(done);
+          else {
+            entry = { from: spokenLen, waiting: [done] };
+            this.heldPending.set(line, entry);
+          }
+          if (trackSource) (entry.after ??= []).push({ source: n, done });
+        }
+        if (remaining === 0) {
+          n.said();
+          for (const w of n.heldWaiting?.splice(0) ?? []) w();
+        }
+        continue;
+      }
+      const group = named.find((x) => (n.itemId !== undefined && x.id === n.itemId) || nameKey(x.handle) === nameKey(n.handle))?.group ?? "";
+      this.expect(n.handle, () => n.said(), n.itemId, undefined, group);
+      if (trackSource) this.expected.at(-1)!.afterSource = n;
+    }
+  }
+
+  /**
+   * The opening's hold lines (`deps.held`) the voice has now said, all but a quarter of their words: told in this call
+   * from now on (`heldHere`), and a hold's fact that waited for one is heard once the user could hear it (`told`). Never
+   * before: 28 November (Sol's review), a hold's fact was marked told with nothing said at all.
+   */
+  private heldDelivered() {
+    const spoken = this.deps.conversations.spoken(this.ids.conversationId);
+    const rawWords = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean);
+    const allSubjects = [
+      ...[...this.heldPending.keys(), ...this.heldHere]
+        .map((k) => k.split(/\s+wants to run\b/i)[0]?.trim())
+        .filter((s): s is string => !!s),
+      ...namedItems(this.deps.briefing).map((n) => n.handle),
+    ]
+      .map(rawWords)
+      .filter((w) => w.length > 0);
+    const endsWith = (hay: string[], needle: string[]) =>
+      needle.length > 0 && hay.length >= needle.length && needle.every((w, i) => hay[hay.length - needle.length + i] === w);
+    const busy = this.backendBusy || this.toolsRunning > 0 || this.pending.size > 0;
+    for (const [line, entry] of this.heldPending) {
+      if (busy && entry.after?.length) continue;
+      const slice = spoken.slice(entry.from);
+      const subject = line.split(/\s+wants to run\b/i)[0]?.trim();
+      let checkFrom = entry.from;
+      if (subject) {
+        // Require the exact word sequence IMMEDIATELY before "wants to run" / "is waiting to run" (without breaking
+        // mid-word dots like "Node.js", ignoring optional trailing ", in <project>") to end with `subject`, and not
+        // also end with a longer pending hold subject (e.g. "Build and Deploy" must not satisfy "Deploy").
+        const subWords = rawWords(subject);
+        let matchedOffset = -1;
+        const re = /((?:[^.?!]|\.(?=\S))+?)\b(?:wants? to run|is waiting to run)\b/gi;
+        for (const m of slice.matchAll(re)) {
+          const pre = m[1].replace(/,\s*in\s+[^,]+,?\s*$/i, "").trim();
+          const preWords = rawWords(pre);
+          if (endsWith(preWords, subWords) && !allSubjects.some((other) => other.length > subWords.length && endsWith(preWords, other))) {
+            const at = m[1].toLowerCase().lastIndexOf(subject.toLowerCase());
+            matchedOffset = (m.index ?? 0) + (at >= 0 ? at : Math.max(0, m[1].length - subject.length - 8));
+            break;
+          }
+        }
+        if (matchedOffset < 0) continue;
+        checkFrom = entry.from + matchedOffset;
+      }
+      const words = keyWords(line, true).length;
+      if (!heard({ mustHear: [{ words: [line], need: words - Math.floor(words / 4), from: checkFrom }] }, spoken)) continue;
+      this.heldPending.delete(line);
+      this.heldHere.add(line);
+      for (const said of entry.waiting) this.told.push({ said });
+    }
+  }
+
+  /** A call that waits for the user (`waitForUser`) and hasn't heard any spoken words of theirs yet (ignoring noise markers like `[sniff]`). */
+  private userSpoke = false;
+  private waitingForUser(): boolean {
+    return this.deps.waitForUser === true && !this.userSpoke;
   }
 
   /** Whether `e` is about a thread the user asked what it's for (`askedWhy`): by its id when it has one, else its name. */
@@ -1178,8 +1540,61 @@ export class VoiceSession {
    * a status line. A call says it once (Fable's ruling on pass B1's review): a line already here isn't told again.
    */
   private readonly heldHere = new Set<string>();
-  /** The quiet opening's news (`deps.news`' `quiet`), watched for only once the user has spoken. */
-  private readonly quietNews: NonNullable<VoiceSession["deps"]["news"]> = [];
+  /**
+   * The opening's hold lines not yet said (`heldDelivered`), each with the facts of the same hold that wait for it, and
+   * where in what's said the session began.
+   */
+  private readonly heldPending = new Map<string, { from: number; waiting: (() => void)[]; after?: { source: DeferredNews; done: () => void }[] }>();
+  private heldFrom = 0;
+  /**
+   * The opening's news the voice model has in its note, not yet watched for (`arm`): the quiet opening's (`quiet`) and
+   * Gishgallop's (`after`).
+   */
+  private readonly deferred: DeferredNews[] = [];
+
+  /** Whether the opening has news of `kind` still waiting to be armed. */
+  private deferring(kind: "quiet" | "after"): boolean {
+    return this.deferred.some((n) => !n.quiet === (kind === "after"));
+  }
+
+  /**
+   * `fn` runs once the opening's hold `line`, not yet said, is (`heldPending`, or a deferred opening's hold, once armed
+   * and said); false if no opening holds it. A deferred hold's waiter goes on its source (`heldWaiting`), so the
+   * backend's work and a batch item read back hold it too.
+   */
+  private onHoldLine(line: string, fn: () => void): boolean {
+    const pending = this.heldPending.get(line);
+    const deferred = pending ? undefined : this.deferred.find((n) => n.held?.includes(line));
+    if (pending?.after?.length) (pending.after[0].source.heldWaiting ??= []).push(fn);
+    else if (pending) pending.waiting.push(fn);
+    else if (deferred) (deferred.heldWaiting ??= []).push(fn);
+    return !!pending || !!deferred;
+  }
+  /** Receipt/status lines returned by `dictate_batch` on the current turn so saying them never consumes unrelated news. */
+  private batchLines: string[] = [];
+  /**
+   * A dictated batch's item being read back (`dictate_batch` read, move or proposing), from its tool call until its
+   * preview has been said and the user's next turn or a hand-off begins; null otherwise. Meanwhile nothing said marks
+   * news or replies heard (later tool rounds, `whenSaid`, `answeredFromPrompt`): the preview is untrusted dictated text.
+   * `spoken`: a caption of the preview has come since the backend finished. `lastAt`: its last caption or audio frame.
+   * `gap`: a pause of `UTTERANCE_GAP_MS` or more since, so a fresh reply's audio doesn't keep it going. `answered`: a
+   * substantive turn of the user's that doesn't decline news ended meanwhile.
+   */
+  private batchRead: { spoken: boolean; lastAt: number; gap: boolean; answered: boolean } | null = null;
+  /** `whenSaid` and `answeredFromPrompt` expectations added during the current delegation (held while busy and dropped if `dictate_batch` read/move/proposing runs in the same delegation). */
+  private readonly delegationExpected = new Set<Expected>();
+
+  /** Whether `sentence` is only echoing a `dictate_batch` receipt (e.g. "Saved 1, Billing."), not telling unrelated thread news. */
+  private isBatchReceipt(sentence: string): boolean {
+    if (!this.batchLines.length) return false;
+    if (inLine(sentence, this.batchLines)) return true;
+    const words = keyWords(sentence, true).filter((w) => w !== "number" && w !== "num");
+    if (!words.length) return false;
+    return this.batchLines.some((line) => {
+      const allowed = new Set(keyWords(line, true));
+      return words.every((w) => allowed.has(w));
+    });
+  }
 
   /** The later of `at` and the reply the opening tells for `itemId`: where watching that thread begins. */
   private later(itemId: string, at: string | null): string | null {
@@ -1194,19 +1609,98 @@ export class VoiceSession {
    * user, a send's 120 s, a yes held in the car), so the instructions' kept replies list it for "send it" (`send_kept`):
    * the eval's backend, never told, made one up from the proposal's (20 November, 2 runs of 2).
    */
-  private refreshBackend(kept = false) {
+  private refreshBackend(why: "briefing" | "kept" | "modes" = "briefing") {
     if (this.ended || this.endState.closing || !this.deps.backendInstructions) return;
     try {
       const fresh = preload(this.deps.briefing, new Date(this.clock.now()));
-      if (!kept && fresh.key === this.preloadKey) return;
+      if (why === "briefing" && fresh.key === this.preloadKey) return;
       const instructions = this.deps.backendInstructions();
       this.conn.send({ type: "session.update", session: { delegation: { type: "responses", responses: { instructions } } } });
       this.preloaded = fresh.threads;
       this.preloadKey = fresh.key;
-      this.log(kept ? "backend told of the reply kept in Drafts" : `backend brought up to date (${fresh.threads.length} replies)`);
+      this.log(why === "kept" ? "backend told of the reply kept in Drafts" : why === "modes" ? "backend told where the user is in the modes" : `backend brought up to date (${fresh.threads.length} replies)`);
     } catch (e) {
       this.log(`couldn't bring the backend up to date (${describe(e)})`);
     }
+  }
+
+  /**
+   * The modes' firewall (modes.ts, docs/launch/mode-stack.md), at the source of every piece of news: whether `n` is held
+   * back, because a mode is open and it's about a thread outside it (and not one the user asked to be told about). Held
+   * news is noted on the stack (`held`, the phone's count) and stays where it came from (the engine's untold reach-out,
+   * or the watched reply not yet taken in), so a rollover or a restart loses none of it. What the user lets through (a
+   * question; with problems, a failed run or a computer gone offline too) gets one line offering Focus, once. News let
+   * out after being held is told as held ("While you were in the rundown, …").
+   */
+  private heldBack(n: { key: string; itemId: string; handle: string; group: string; kind: Held["kind"] }): boolean {
+    const now = this.clock.now();
+    const wall = firewallOf(this.deps.store, now);
+    const stack = loadModes(this.deps.store, now);
+    const was = stack.held.find((h) => h.key === n.key);
+    if (!wall || !this.outside(n.itemId, wall)) {
+      if (was) {
+        this.released.set(n.itemId, was.mode);
+        noteHeld(this.deps.store, stack.held.filter((h) => h.key !== n.key), now);
+      }
+      return false;
+    }
+    // Offered once: marked when its line is said (`tellArrivals`), and not queued twice meanwhile.
+    const offer = !was?.offered && letsThrough(wall.letThrough, n.kind) && !this.arrived.some((a) => a.itemId === `breakthrough:${n.key}`);
+    this.noteHeldOnce(n, wall.mode, now);
+    if (offer) {
+      this.arrived.push({ itemId: `breakthrough:${n.key}`, thread: n.itemId, handle: n.handle, group: n.group, at: new Date(now).toISOString(), summary: null, report: null, ask: null, seen: null, breakthrough: wall.mode, ...(n.kind === "question" ? { question: true as const } : {}) });
+      this.tellArrivals();
+    }
+    return true;
+  }
+
+  /**
+   * The one rule of the modes' firewall: `thread` is outside the open mode `wall` (not in its scope), and isn't one the
+   * user asked to hear about (`wait_for` staying on), so its news waits.
+   */
+  private outside(thread: string, wall: NonNullable<ReturnType<typeof firewallOf>>): boolean {
+    return !wall.scope.has(thread) && !this.watching.get(thread)?.asked;
+  }
+
+  /** Notes `n` as held in `mode` on the stack (the phone's count), unless it's held already. */
+  private noteHeldOnce(n: { key: string; itemId: string; kind: Held["kind"]; handle: string }, mode: string, now: number) {
+    const stack = loadModes(this.deps.store, now);
+    if (stack.held.some((h) => h.key === n.key)) return;
+    noteHeld(this.deps.store, [...stack.held, { key: n.key, itemId: n.itemId, kind: n.kind, at: now, handle: n.handle, mode }], now);
+  }
+
+  /**
+   * The user moved between the modes (modes.ts): the backend's instructions say where they are now. By a tool, its
+   * result says so; otherwise (a bundle sent by a tap on Send, or by a yes the brain heard), the voice is told too. A
+   * Brain Dump whose last thread was just started or saved is left whichever tool did it (`dictate_batch`, a yes to a
+   * start's readback), and no tool's words say so: the voice is told where the user is, staying there.
+   */
+  private modesMoved(byTool: boolean, tool?: string) {
+    const key = modesKey(loadModes(this.deps.store, this.clock.now()));
+    if (key === this.modesSeen) return;
+    const dumpLeft = !!this.modesSeen?.includes('"brain_dump"') && !key.includes('"brain_dump"') && tool !== "mode" && tool !== "dictate";
+    // Seen now, whether or not the backend can be told, so it's said once.
+    this.modesSeen = key;
+    this.refreshBackend("modes");
+    if ((byTool && !dumpLeft) || this.ended || this.endState.closing) return;
+    const { levels } = modesNow(this.deps.store, this.clock.now());
+    // What was left outside a tool was acted on (a bundle sent or kept): a rundown below goes on if its skill says so.
+    const next = fill(!dumpLeft && advancesAfterAct(this.deps.store, this.clock.now()) ? "call.modes.moved.advance" : "call.modes.moved.stay");
+    this.conn.send({ type: "session.commentary.append", content: fill("call.modes.moved", { where: levels.length ? levels.map(spoken).join(" › ") : "no mode, just the call", next }), delegation_id: null });
+  }
+
+  /**
+   * The user went to another level on the phone's screen (`POST /api/modes`): both models are told, and the voice says
+   * where they are now, in a few words.
+   */
+  modesTapped() {
+    if (this.ended || this.endState.closing) return;
+    this.modesSeen = modesKey(loadModes(this.deps.store, this.clock.now()));
+    this.refreshBackend("modes");
+    const { levels } = modesNow(this.deps.store, this.clock.now());
+    const where = levels.length ? levels.map(spoken).join(" › ") : "no mode, just the call";
+    this.conn.send({ type: "session.commentary.append", content: fill("call.modes.tapped", { where }), delegation_id: null });
+    this.log(`the user went to another level on the phone (${levels.length} open)`);
   }
 
   /**
@@ -1219,13 +1713,16 @@ export class VoiceSession {
     if (this.deps.liveNotices === false) return;
     const cards = new Map(this.deps.briefing.view().cards.map((c) => [c.itemId, c]));
     const names = this.deps.briefing.names();
+    // A reply an earlier session held back (the modes' firewall) is still news here: watched from what the user knew.
+    const held = new Set(loadModes(this.deps.store, this.clock.now()).held.filter((h) => h.key === `watch:${h.itemId}`).map((h) => h.itemId));
     for (const [id, seen] of this.deps.store.starsSeen()) {
       if (this.watching.has(id)) continue;
       const card = cards.get(id);
       // Not in the briefing's list yet (just started): a later look adds it, any reply it has by then being news.
       const handle = card?.handle ?? names.get(id);
       if (!handle) continue;
-      const at = card?.reply?.at ?? (seen.runAt ? new Date(seen.runAt).toISOString() : null);
+      const known = seen.runAt ? new Date(seen.runAt).toISOString() : null;
+      const at = held.has(id) ? known : (card?.reply?.at ?? known);
       this.watching.set(id, { handle, baseline: this.later(id, at) });
     }
   }
@@ -1263,11 +1760,22 @@ export class VoiceSession {
    * later one still is; it's no longer one the user asked about, so the call ending doesn't wait for it.
    */
   private arrive(a: Omit<Arrival, "asked">) {
+    // Held by the modes' firewall: not taken in, so the thread's next look finds it again, until the user leaves the mode.
+    if (this.heldBack({ key: `watch:${a.itemId}`, itemId: a.itemId, handle: a.handle, group: a.group, kind: a.ask && (a.question || a.asking) ? "question" : "reply" })) return;
     const w = this.watching.get(a.itemId);
     // Never back: a question asked mid-run comes with the reply before it, which may be older than the one known.
     const baseline = w?.baseline && Date.parse(w.baseline) > Date.parse(a.at) ? w.baseline : a.at;
     this.watching.set(a.itemId, { handle: w?.handle ?? a.handle, baseline });
-    this.arrived.push({ ...a, asked: w?.asked });
+    // Handed back (`tellArrivals`): watched from where it was, so the next look finds this reply again, and, if a watcher
+    // was looking for it, noted as held, so the next session's watcher does too (`watchStars`).
+    const restore = () => {
+      if (!w) return void this.watching.delete(a.itemId);
+      this.watching.set(a.itemId, w);
+      const now = this.clock.now();
+      const mode = firewallOf(this.deps.store, now)?.mode;
+      if (mode) this.noteHeldOnce({ key: `watch:${a.itemId}`, itemId: a.itemId, kind: a.ask && (a.question || a.asking) ? "question" : "reply", handle: a.handle }, mode, now);
+    };
+    this.arrived.push({ ...a, asked: w?.asked, back: [...(a.back ?? []), restore] });
     this.log(`${a.handle} replied during the call`);
   }
 
@@ -1279,8 +1787,11 @@ export class VoiceSession {
    * A question (`kind: "question"`) is told by the question, not the thread's last run: one asked mid-run (Claude Code's
    * AskUserQuestion, a permission, T3's request) leaves `at` at the reply before it, which the user may have heard.
    */
-  tellFact(f: { key?: string; itemId: string; handle: string; group: string; at: string; ask: string | null; seen: Seen; kind?: "reply" | "question" | "offline" | "back" | "later" | "held"; offline?: OfflineFact; status?: StatusFact; first?: string; passing?: true; said?: string }, said: () => void): boolean {
+  tellFact(f: { key?: string; itemId: string; handle: string; group: string; at: string; ask: string | null; seen: Seen; kind?: "reply" | "question" | "offline" | "back" | "later" | "held"; offline?: OfflineFact; status?: StatusFact; first?: string; passing?: true; said?: string }, said: () => void, back?: () => void): boolean {
     if (this.ended || this.endState.closing) return false;
+    // The modes' firewall (modes.ts): news about a thread outside the mode the user is in is refused, so the engine keeps
+    // it untold and offers it again a few seconds later; once the user leaves the mode, it's taken.
+    if (this.heldBack({ key: f.key ?? `item:${f.itemId}`, itemId: f.itemId, handle: f.handle, group: f.group, kind: factKind(f) })) return false;
     // A send or a start set up for later (stage 4b; Fable's 4-F, 4-G): its own fact, its line said word for word, marking
     // no reply heard (it's about the send, not what the thread said).
     if ((f.kind === "later" || f.kind === "held") && f.said) {
@@ -1288,7 +1799,7 @@ export class VoiceSession {
       if (this.ownLines.length > 20) this.ownLines.shift();
     }
     if (f.kind === "later" && f.said) {
-      this.arrived.push({ itemId: `later:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], fact: fill("call.arrival.later", { line: f.said }) });
+      this.arrived.push({ itemId: `later:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact: fill("call.arrival.later", { line: f.said }), thread: f.itemId });
       this.tellArrivals();
       return true;
     }
@@ -1300,8 +1811,14 @@ export class VoiceSession {
         said();
         return true;
       }
+      // The opening tells it, and hasn't yet (or keeps it, quiet or deferred, until armed): heard once it's said.
+      if (this.onHoldLine(f.said, said)) return true;
       this.heldHere.add(f.said);
-      this.arrived.push({ itemId: `held:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], fact: fill("call.arrival.held", { line: f.said }) });
+      const line = f.said;
+      // Handed back untold, its line is still to be told.
+      const give = back;
+      const undo = give && (() => (this.heldHere.delete(line), give()));
+      this.arrived.push({ itemId: `held:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(undo), fact: fill("call.arrival.held", { line: f.said }), thread: f.itemId });
       this.tellArrivals();
       return true;
     }
@@ -1309,7 +1826,7 @@ export class VoiceSession {
     // own fact, its sentence said word for word, marking no reply heard.
     if (f.passing && f.first) {
       const fact = fill("call.arrival.passing", { line: f.first, name: withGroup(f.handle, f.group, true) });
-      this.arrived.push({ itemId: `tests:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], fact });
+      this.arrived.push({ itemId: `tests:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact, thread: f.itemId });
       this.tellArrivals();
       return true;
     }
@@ -1317,23 +1834,50 @@ export class VoiceSession {
     // working when a watch or a deadline ran out, how each stood at a check-in. Told in the call-back's own words
     // (`news.*`), with nothing of an old summary; marking no reply heard, since none of its words are told.
     if (f.status) {
-      // A thread's hold this call told already isn't told again (Fable's ruling on pass B1's review); with nothing left to
-      // say, it's heard with that.
-      const lines = f.status.lines.filter((l) => !(l.state === "held" && l.said && this.heldHere.has(l.said)));
-      if (!lines.length && !f.status.done) {
+      // A thread's hold this call told already (or keeps in a quiet opening) isn't told again (Fable's ruling on pass B1's review);
+      // with nothing left to say, it's heard with that. Any pending/quiet holds in this status must ALSO be spoken
+      // before `said()` fires, even when other non-held lines or a completion count remain.
+      const opening = (l: StatusFact["lines"][number]) => l.state === "held" && !!l.said && !this.heldHere.has(l.said) && (this.heldPending.has(l.said) || this.deferred.some((n) => n.held?.includes(l.said!)));
+      const lines = f.status.lines.filter((l) => !(l.state === "held" && l.said && this.heldHere.has(l.said)) && !opening(l));
+      const unseen = f.status.lines.filter(opening);
+      const hasRest = lines.length > 0 || !!f.status.done;
+      if (unseen.length) {
+        let left = unseen.length + (hasRest ? 1 : 0);
+        const after = said;
+        const one = () => { if (--left === 0) after(); };
+        for (const l of unseen) this.onHoldLine(l.said!, one);
+        if (!hasRest) return true;
+        said = one;
+      } else if (!hasRest) {
         said();
         return true;
       }
-      for (const l of lines) if (l.state === "held" && l.said) this.heldHere.add(l.said);
+      const hadHeld = lines.length !== f.status.lines.length;
+      const added = lines.flatMap((l) => (l.state === "held" && l.said && !this.heldHere.has(l.said) ? [l.said] : []));
+      for (const line of added) this.heldHere.add(line);
+      // Handed back untold, its lines are still to be told.
+      if (back) {
+        const give = back;
+        back = () => (added.forEach((line) => this.heldHere.delete(line)), give());
+      }
       f = { ...f, status: { ...f.status, lines } };
       const fact = statusWords(f.status!);
       // A run that ended failed or stopped is one thread's last run: the star watcher's telling of the same run takes these
       // words instead of a reply's. Still working, or a check-in, isn't a run's end: its own fact.
       const one = lines.length === 1 && !f.status!.done && (lines[0].state === "failed" || lines[0].state === "stopped");
+      const statusHandle = lines.length ? lines[0].handle : fact;
+      const expectParts: { handle: string; tells?: boolean; allWords?: boolean }[] | undefined =
+        hadHeld || lines.length > 1 || !!f.status!.done
+          ? [
+              ...lines.map((l) => ({ handle: l.handle, tells: l.state !== "held" })),
+              ...(f.status!.done ? [{ handle: fill("news.all", f.status!.done), allWords: true }] : []),
+            ]
+          : undefined;
       const queued = one ? this.arrived.find((a) => a.itemId === f.itemId) : undefined;
       if (queued) {
         queued.fact = fact;
-        (queued.said ??= []).push(said);
+        if (expectParts?.length) queued.expectParts = [...(queued.expectParts ?? []), ...expectParts];
+        joins(queued, said, back);
         return true;
       }
       const told = one ? this.toldReplies.get(f.itemId) : undefined;
@@ -1343,8 +1887,8 @@ export class VoiceSession {
         return true;
       }
       const at = one && f.at ? f.at : new Date(this.clock.now()).toISOString();
-      if (one) this.arrive({ itemId: f.itemId, handle: f.handle, group: f.group, at, summary: null, report: null, ask: null, seen: null, said: [said], fact });
-      else this.arrived.push({ itemId: `status:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at, summary: null, report: null, ask: null, seen: null, said: [said], fact });
+      if (one) this.arrive({ itemId: f.itemId, handle: statusHandle, group: f.group, at, summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact, ...(expectParts?.length ? { expectParts } : {}) });
+      else this.arrived.push({ itemId: `status:${f.key ?? f.itemId}`, handle: statusHandle, group: f.group, at, summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact, thread: f.itemId, ...(expectParts?.length ? { expectParts } : {}) });
       this.tellArrivals();
       return true;
     }
@@ -1356,7 +1900,7 @@ export class VoiceSession {
       const fact = f.kind === "back" && o.back
         ? fill("call.arrival.back", { machine: o.machine, length: o.back.length, standing: o.back.standing.join(" ") })
         : fill("call.arrival.offline", { machine: o.machine, ago: o.ago, names: spokenNames(o.names), were: one ? "was" : "were", still: one ? "it is still working" : "they are still working" });
-      this.arrived.push({ itemId: `${f.kind}:${f.key ?? o.machine}`, handle: o.machine, group: "", at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], fact });
+      this.arrived.push({ itemId: `${f.kind}:${f.key ?? o.machine}`, handle: o.machine, group: "", at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact });
       this.tellArrivals();
       return true;
     }
@@ -1369,7 +1913,7 @@ export class VoiceSession {
       if (question && !(f.seen.question !== null && queued.seen?.question === f.seen.question)) {
         Object.assign(queued, { ask: f.ask ?? card()?.ask ?? queued.ask, seen: { runAt: Math.max(queued.seen?.runAt ?? 0, f.seen.runAt), question: f.seen.question }, question: true });
       }
-      (queued.said ??= []).push(said);
+      joins(queued, said, back);
       return true;
     }
     // The star watcher told this reply already (or, for a question, that very question): it's heard when that is.
@@ -1380,7 +1924,7 @@ export class VoiceSession {
       return true;
     }
     const c = card();
-    this.arrive({ itemId: f.itemId, handle: f.handle, group: f.group || c?.group || "", at: f.at, summary: c?.summary ?? null, report: null, ask: f.ask ?? c?.ask ?? null, seen: f.seen, said: [said], ...(question ? { question: true as const } : {}), ...(f.first ? { first: f.first } : {}) });
+    this.arrive({ itemId: f.itemId, handle: f.handle, group: f.group || c?.group || "", at: f.at, summary: c?.summary ?? null, report: null, ask: f.ask ?? c?.ask ?? null, seen: f.seen, said: [said], ...wayBack(back), ...(question ? { question: true as const } : {}), ...(f.first ? { first: f.first } : {}) });
     this.tellArrivals();
     return true;
   }
@@ -1438,35 +1982,90 @@ export class VoiceSession {
   }
 
   /**
-   * Tells the voice model, at a quiet moment (nobody speaking for 2 s, the backend and tools idle and its answer said,
-   * no readback waiting for its yes, no hang-up coming), which watched threads replied (`session.commentary.append`:
-   * context it's to tell the user). The backend has their replies from the refresh that found them, or the one a live
-   * look asks for. One the user heard meanwhile is dropped.
+   * Whether news may be told now, a quiet moment: nobody speaking for 2 s, the backend and tools idle and its answer
+   * said, no readback or kept draft waiting for the user's answer, no hang-up coming, and the user has spoken if the call
+   * waits for them. The one place news waits for its moment (the modes' firewall decides which news, `outside`).
    */
-  private tellArrivals() {
-    if (!this.arrived.length || this.ended) return;
+  private quietMoment(now: number): boolean {
+    // A call that waits for the user tells nothing before they speak: a thread finishing 2 s in would make Driver talk
+    // first, unasked (Sol's review of 28 November). It's told at the first quiet moment after their words.
+    if (this.waitingForUser()) return false;
     const e = this.endState;
-    const now = this.clock.now();
-    if (e.closing || e.endRequestedAt || e.awaitingReply || this.backendBusy || this.toolsRunning > 0 || this.pending.size > 0) return;
-    if (now - Math.max(e.lastUserDelta, e.lastAssistantDelta) < 2000) return;
+    if (e.closing || e.endRequestedAt || e.awaitingReply || this.backendBusy || this.toolsRunning > 0 || this.pending.size > 0) return false;
+    const quiet = now - Math.max(e.lastUserDelta, e.lastAssistantDelta);
+    if (quiet < 2000) return false;
     // On 14 November news went 0.3 s after the backend's readback, before the voice had begun saying it, and the voice
     // put it straight after "Send it now, or keep it for later?". The backend's answer is said first, and a readback
     // waiting for its yes is answered first, unless nobody speaks for a long while.
-    if (this.answeredAt > e.lastAssistantDelta && now - this.answeredAt < ANSWER_SPOKEN_MS) return;
-    if (this.holdingYes() && now - Math.max(e.lastUserDelta, e.lastAssistantDelta) < READBACK_HOLD_MS) return;
+    if (this.answeredAt > e.lastAssistantDelta && now - this.answeredAt < ANSWER_SPOKEN_MS) return false;
+    // 24 November: back from dictating a new thread's prompt, Driver asked "Start it now, or keep it for later?" and a
+    // watched thread's reply came 4 s later, before the user answered; the voice told it at once and asked whether to
+    // hear more, so the prompt was nearly left unstarted. A kept draft the call opened to ask about waits the same way, and
+    // so does a dictated batch's item read back, for what to do with it (Jordan, 29 November).
+    if ((this.holdingYes() || this.askingKept() || this.batchRead) && quiet < READBACK_HOLD_MS) return false;
     // The user's words reach the transcript a second or more after they start: on 5 November news broke in as Jordan
     // began a question, and the question went unanswered. Their microphone is a sooner sign, for 20 s at most (a noisy car).
     this.heldSince ||= now;
-    if (now - this.userSoundAt < SOUND_HOLD_MS && now - this.heldSince < 20_000) return;
+    if (now - this.userSoundAt < SOUND_HOLD_MS && now - this.heldSince < 20_000) return false;
     this.heldSince = 0;
+    return true;
+  }
+
+  /**
+   * Tells the voice model, at a quiet moment (`quietMoment`), which watched threads replied (`session.commentary.append`:
+   * context it's to tell the user), but for news the modes' firewall keeps out (`outside`). The backend has their replies
+   * from the refresh that found them, or the one a live look asks for. One the user heard meanwhile is dropped.
+   */
+  private tellArrivals() {
+    if (!this.arrived.length || this.ended) return;
+    const now = this.clock.now();
+    if (!this.quietMoment(now)) return;
     // One the user heard here meanwhile is told: what it tells with it is too.
     const heard = (a: Arrival) => this.heardAlready(a.itemId, a.at, a.question ? { id: a.seen?.question ?? null } : undefined);
     for (const a of this.arrived) if (heard(a)) for (const s of a.said ?? []) s();
-    const arrived = this.arrived.filter((a) => !heard(a));
-    this.arrived = [];
-    if (!arrived.length) return;
+    const fresh = this.arrived.filter((a) => !heard(a));
     // A thread asking now (the engine's question, or one held open) is told as a question: who asks, what, then which.
     const asking = (a: Arrival) => !!a.ask && (a.question === true || a.asking === true);
+    // What the modes' firewall lets through of what it holds (`heldBack`): one line, offering Focus, before any news.
+    // An offer still owed: the mode it was for still open, its thread still outside it, and still let through.
+    const wall = firewallOf(this.deps.store, now);
+    const owed = (a: Arrival) => !!wall && wall.mode === a.breakthrough && !!a.thread && this.outside(a.thread, wall) && letsThrough(wall.letThrough, a.question ? "question" : "problem");
+    const through = fresh.filter((a) => a.breakthrough && owed(a));
+    if (through.length) {
+      this.arrived = fresh.filter((a) => !a.breakthrough);
+      const mode = through[0]!.breakthrough!;
+      const who = through.map((a) => fill(a.question ? "call.arrivals.breakthrough.question" : "call.arrivals.breakthrough.problem", { name: withGroup(a.handle, a.group, true) }));
+      this.conn.send({ type: "session.commentary.append", content: fill("call.arrivals.breakthrough", { mode, who: who.join("; ") }), delegation_id: null });
+      markOffered(this.deps.store, through.map((a) => a.itemId.slice("breakthrough:".length)), now);
+      this.log(`let through that ${through.map((a) => a.handle).join(" and ")} can't wait, in ${mode}`);
+      return;
+    }
+    // Taken in before a mode was opened (queued while the user spoke): it waits here, with its callbacks, until the user
+    // is back where it's news. A computer's going offline or coming back is about no thread: it's told.
+    const waits = (a: Arrival) => {
+      const thread = a.thread ?? (/^(?:offline|back):/.test(a.itemId) ? null : a.itemId);
+      return !!wall && !!thread && this.outside(thread, wall);
+    };
+    const news = fresh.filter((a) => !a.breakthrough);
+    const arrived = news.filter((a) => !waits(a));
+    // Each is handed back to where it came from, untaken (the engine offers it again; the watcher looks again), so the
+    // firewall holds it at its source like the rest, and a rollover or a rejoin before the user leaves the mode still has
+    // it. One with a source that has no way back waits here.
+    this.arrived = [];
+    for (const a of news.filter(waits)) {
+      if (a.stuck || !a.back?.length) this.arrived.push(a);
+      else for (const b of a.back) b();
+    }
+    for (const a of this.arrived) a.heldIn ??= wall!.mode;
+    if (!arrived.length) return;
+    // What the firewall held, let out now (the user left the mode, or went to its thread), is said to have waited.
+    for (const a of arrived) {
+      const mode = this.released.get(a.thread ?? a.itemId);
+      if (mode) {
+        a.heldIn = mode;
+        this.released.delete(a.thread ?? a.itemId);
+      }
+    }
     const told = (a: Arrival) => a.fact ?? (asking(a)
       ? fill("call.arrival.question", { name: withGroup(a.handle, a.group, true), ask: a.ask!.slice(0, 200) })
       : fill("call.arrival", {
@@ -1479,7 +2078,8 @@ export class VoiceSession {
     // What its tests did, from the computer (stage 3.10), said first, word for word.
     const each = arrived.map((a) => (a.first && !a.fact ? fill("call.arrival.first", { what: told(a), line: a.first }) : told(a)));
     const tell = fill(arrived.every(asking) ? "call.arrivals.questions" : "call.arrivals.tell", { each: arrived.length > 1 ? fill("call.arrivals.each") : "" });
-    const content = fill("call.arrivals", { arrivals: each.join("\n"), tell });
+    const heldIn = arrived.find((a) => a.heldIn)?.heldIn;
+    const content = (heldIn ? `${fill("call.arrivals.held", { mode: heldIn })}\n` : "") + fill("call.arrivals", { arrivals: each.join("\n"), tell });
     this.conn.send({ type: "session.commentary.append", content, delegation_id: null });
     this.laterLine = null;
     this.log(`told the voice model ${arrived.map((a) => a.handle).join(" and ")} replied`);
@@ -1488,11 +2088,28 @@ export class VoiceSession {
       if (!seen && !a.said?.length) continue;
       const told = { at: a.at, question: seen?.question ?? null, said: [...(a.said ?? [])], heard: false };
       this.toldReplies.set(a.itemId, told);
-      this.expect(a.handle, () => {
-        if (seen) this.deps.store.markSeen(a.itemId, seen, this.ids.conversationId);
+      const finish = () => {
+        if (seen) {
+          this.deps.store.markSeen(a.itemId, seen, this.ids.conversationId);
+          // Without an engine (demo/local), drop a plain wait whose thread was just told in the live call so it won't ring later.
+          if (!this.deps.engine) {
+            const w = this.deps.waits.get(this.ids.conversationId);
+            if (w && !w.mode && w.items.some((i) => i.itemId === a.itemId)) {
+              if (w.ready) this.deps.waits.told(this.ids.conversationId, w);
+              else this.deps.waits.cancel(this.ids.conversationId);
+            }
+          }
+        }
         told.heard = true;
         for (const s of told.said) s();
-      });
+      };
+      if (a.expectParts?.length) {
+        let left = a.expectParts.length;
+        const partDone = () => { if (--left === 0) finish(); };
+        for (const p of a.expectParts) this.expect(p.handle, partDone, undefined, undefined, p.tells ? "" : undefined, p.allWords ? true : undefined);
+      } else {
+        this.expect(a.handle, finish);
+      }
     }
   }
 
@@ -1502,6 +2119,7 @@ export class VoiceSession {
    * round-up, which tells no one reply.
    */
   private answeredFromPrompt(text: string) {
+    if (this.batchRead) return;
     const names = [...namedItems(this.deps.briefing), ...namedItems(this.deps.briefing, true)].map((n) => n.handle);
     const named = this.preloaded.filter((p) => mentionsThread(text, p.handle, names));
     if (named.length !== 1 || named[0].running || this.expected.some((e) => e.handle === named[0].handle && !e.summary)) return;
@@ -1509,6 +2127,8 @@ export class VoiceSession {
     if (this.whyAsked(named[0])) return;
     const { handle, itemId, seen } = named[0];
     this.expect(handle, () => this.deps.store.markSeen(itemId, seen, this.ids.conversationId));
+    const added = this.expected.at(-1);
+    if (added) this.delegationExpected.add(added);
   }
 
   /** Has the model answer before the user says anything (the call-back's news). */
@@ -1597,6 +2217,11 @@ export class VoiceSession {
     if (this.outAt || this.ended || this.endState.closing) return;
     this.outAt = this.clock.now();
     this.outKind = kind;
+    if (this.waitingForUser()) {
+      this.log(`${kind} while waiting for the user: ending silently without speaking`);
+      this.end({ kind }, null);
+      return;
+    }
     this.log(kind === "demo_over" ? "the demo's time is up: saying goodbye" : kind === "tools_refused" ? "the backend's tools were refused: saying so and ending the call" : `out of credits at ${this.billed} s: saying goodbye`);
     this.conn.send({
       type: "session.commentary.append",
@@ -1623,6 +2248,7 @@ export class VoiceSession {
     }
     if (this.outAt && this.clock.now() - this.outAt > 8000) this.endForCredits();
     this.judgeClaims();
+    if (this.toolsRunning === 0) this.modesMoved(false);
     this.tellArrivals();
     if (this.dictateAsked && this.clock.now() - this.dictateAsked.at >= DICTATE_UNHEEDED_MS) void this.dictateUnheeded();
     this.flagUnheeded();
@@ -1635,7 +2261,7 @@ export class VoiceSession {
     this.advance({
       type: "tick", busy: this.toolsRunning > 0 || this.pending.size > 0 || this.statementUnsaid(),
       maxMs: this.deps.maxMs, idleMs: this.deps.idleMs, stallMs: this.deps.stallMs,
-      holding: this.backendBusy || this.holdingYes(),
+      holding: this.backendBusy || this.holdingYes(), answering: this.backendBusy,
     });
   }
 
@@ -1657,6 +2283,23 @@ export class VoiceSession {
     return true;
   }
 
+  /**
+   * The user has said anything in this session: words heard. A hand-off that answered Driver's question about something
+   * kept (`answeredUnheard`) counts only for `send_kept` (`keptAnswered`), not for the call's other guarded tools.
+   */
+  private userAnswered(): boolean {
+    if (this.waitingForUser()) return false;
+    return this.endState.userWords.trim() !== "";
+  }
+
+  /**
+   * The call opened to ask what to do with something kept, unsent (a dictated reply or new thread's prompt, or a reply
+   * kept during a reading), and the user hasn't answered yet. None of these is a proposal until they do.
+   */
+  private askingKept(): boolean {
+    return (this.deps.opening === "draft" || !!this.deps.keptAsked) && !this.userAnswered() && !this.answeredUnheard;
+  }
+
   /** A change proposed in this conversation awaits the user's yes. */
   private holdingYes(): boolean {
     try {
@@ -1674,7 +2317,30 @@ export class VoiceSession {
         // The user's microphone, as the model hears it (Driver's own voice isn't in it): loud enough is someone speaking.
         if (typeof ev.audio === "string" && level(ev.audio) > SPEECH_LEVEL) this.userSoundAt = this.clock.now();
         break;
+      case "session.output_audio.delta":
+        this.sawOutputAudio = true;
+        if (this.clock.now() - this.quietClearedAt < 150) break;
+        this.awaitingFreshAudio = false;
+        this.voiced();
+        this.quietAwaitingAudio = this.hushed();
+        if (this.batchRead?.spoken) {
+          const now = this.clock.now();
+          if (now - this.batchRead.lastAt >= UTTERANCE_GAP_MS) this.batchRead.gap = true;
+          else if (!this.batchRead.gap) this.batchRead.lastAt = now;
+        }
+        break;
       case "session.input_transcript.delta":
+        // The user speaks: what Quiet stopped is over, and what Driver says next is theirs to hear (and to stop again).
+        // Clear `voiceAt` from the stopped utterance and ignore trailing frames/captions arriving during the 150 ms drain
+        // window (and until fresh audio arrives if output audio was flowing).
+        if (this.quieted || this.quietAwaitingAudio) {
+          if (this.sawOutputAudio) this.awaitingFreshAudio = true;
+          this.quietClearedAt = this.clock.now();
+          this.voiceAt = -Infinity;
+        }
+        this.heardUser = true;
+        this.quieted = null;
+        this.quietAwaitingAudio = false;
         if (!this.userSaid) {
           this.counts.userTurns++;
           this.dictateAsked = null;
@@ -1686,14 +2352,24 @@ export class VoiceSession {
         this.advance({ type: "user_delta", delta: ev.delta ?? "" });
         this.deps.conversations.append(conversationId, "user", ev.delta ?? "");
         this.userSaid += ev.delta ?? "";
+        if (!this.userSpoke && spokenWords(this.userSaid)) {
+          this.userSpoke = true;
+          this.deps.onUserSpoke?.();
+        } else if (!this.userSpoke && this.userSaid.length > 2000 && !this.userSaid.includes("[", this.userSaid.lastIndexOf("]") + 1)) {
+          // Bound pure recognition-noise streams (e.g. 40+ `[sniff]` markers) without ever splitting a bracketed marker.
+          this.userSaid = "";
+        }
         if (this.readbackLines) this.tellReadbackLines(true);
         // The user is answering: what Driver told before this was heard.
         this.heard();
-        // The quiet opening's news is told only by what's said from now on, never by its line.
-        for (const n of this.quietNews.splice(0)) this.expect(n.handle, n.said, n.itemId);
         break;
       case "session.output_transcript.delta": {
         const delta: string = ev.delta ?? "";
+        const drained = this.awaitingFreshAudio || this.quietAwaitingAudio || this.clock.now() - this.quietClearedAt < 150;
+        if (delta && !drained) this.voiced();
+        // Quiet muted the remote audio track on the phone: trailing transcript from the hushed utterance wasn't heard,
+        // so never append it to `Conversations.spoken` (readback proof) or satisfy news, hold, or statement expectations.
+        if (drained || this.hushed()) break;
         if (this.turnAt && delta) {
           const ms = this.clock.now() - this.turnAt;
           this.track("turn_answered", { ms });
@@ -1701,6 +2377,7 @@ export class VoiceSession {
           this.turnAt = 0;
         }
         if (delta && !this.firstSpokeAt) this.firstSpokeAt = this.clock.now();
+        if (delta.trim()) this.voiceSinceHandOff = true;
         // The voice begins saying a purpose answer, the backend done: the user's turn under way now is no answer to it.
         if (delta && this.askedWhy.length && this.whyAnswered === null && !this.backendBusy && this.toolsRunning === 0 && this.pending.size === 0) {
           this.whyAnswered = this.counts.userTurns;
@@ -1708,8 +2385,23 @@ export class VoiceSession {
         // Driver went straight on, not after a question of its own: the user's words were said over it, not a turn it took.
         const end = this.voiceEnd;
         const talkedOver = !!delta && !!end && !end.asked && typeof ev.start_ms === "number" && ev.start_ms - end.ms < READ_ON_MS;
+        // Trust audio timestamps when present; otherwise stay in the preview while audio/captions have flowed
+        // continuously without an >= UTTERANCE_GAP_MS pause (`batchRead.gap`).
+        const continuedPreview = typeof ev.start_ms === "number" && !!end
+          ? ev.start_ms - end.ms < READ_ON_MS
+          : !!this.batchRead && !this.batchRead.gap && this.clock.now() - this.batchRead.lastAt < UTTERANCE_GAP_MS;
         if (delta && typeof ev.end_ms === "number") this.voiceEnd = { ms: ev.end_ms, asked: /\?\W*$/.test(delta) };
+        const hasSubstantivePending = this.hasSubstantivePendingUserTurn();
+        let armDeferredNow = false;
+        if (delta.trim() && this.batchRead?.spoken && (hasSubstantivePending || this.batchRead.answered) && !continuedPreview && !this.backendBusy && this.toolsRunning === 0 && this.pending.size === 0) {
+          armDeferredNow = !hasSubstantivePending && this.batchRead.answered;
+          this.batchRead = null;
+        }
         this.endUserTurn(false, talkedOver);
+        if (armDeferredNow) this.arm("after");
+        if (delta.trim() && this.batchRead && !this.backendBusy && this.toolsRunning === 0 && this.pending.size === 0) {
+          Object.assign(this.batchRead, { spoken: true, lastAt: this.clock.now(), gap: false });
+        }
         if (this.freshUtterance && delta) {
           this.freshUtterance = false;
           this.deps.conversations.utteranceStarts(conversationId);
@@ -1720,21 +2412,47 @@ export class VoiceSession {
         this.deps.conversations.append(conversationId, "assistant", delta);
         this.voiceSaid += delta;
         if (/[.?!]/.test(delta)) this.heardClaims();
+        if (this.heldPending.size && /[.?!]/.test(delta)) this.heldDelivered();
         // Judge a mention only once its sentence is over: "Agent Reel" may yet go on to "… Dashboard".
         if (this.expected.length && /[.?!]/.test(delta)) {
           const spoken = this.deps.conversations.spoken(conversationId);
-          const done = spoken.slice(0, Math.max(spoken.lastIndexOf("."), spoken.lastIndexOf("?"), spoken.lastIndexOf("!")) + 1);
+          const endMatch = [...spoken.matchAll(/[?!]|\.(?=\s|$)/g)].at(-1);
+          const done = endMatch ? spoken.slice(0, endMatch.index! + 1) : "";
           const names = [...namedItems(this.deps.briefing), ...namedItems(this.deps.briefing, true)].map((n) => n.handle);
-          // Sentence by sentence: "Agent Reel Dashboard passed. Agent Reel failed." names each once.
+          // Sentence by sentence: "Agent Reel Dashboard passed. Agent Reel failed." names each once (without splitting mid-word dots like "Node.js").
           const told = (e: Expected) =>
-            done.length > e.from && done.slice(e.from).split(/(?<=[.?!])/).some((sentence) => e.summary ? tellsAbout(sentence, e.handle, e.summary.group, names) : mentionsThread(sentence, e.handle, names));
+            done.length > e.from && done.slice(e.from).split(/(?<=[?!])|(?<=\.)(?=\s|$)/).some((sentence) => {
+              if (e.allWords) {
+                const need = keyWords(e.handle, true);
+                const got = new Set(keyWords(sentence, true));
+                return need.length > 0 && need.every((w) => got.has(w));
+              }
+              if (e.tells !== undefined && /\b(?:wants? to run|is waiting to run)\b/i.test(sentence)) return false;
+              if (e.afterSource && this.isBatchReceipt(sentence)) return false;
+              return e.summary || e.tells !== undefined ? tellsAbout(sentence, e.handle, e.summary?.group ?? e.tells!, names) : mentionsThread(sentence, e.handle, names);
+            });
           // What was waiting for a thread the user asked what it's for waits: that answer isn't its news (`whyHeld`).
-          this.expected = this.expected.filter((e) => this.whyHeld.has(e) || !(told(e) && (this.told.push({ said: e.said, itemId: e.itemId }), true)));
+          // Deferred opening news (`afterSource`) also waits while the backend is still running the turn's tools so
+          // filler like "Reading number 1, Billing." never consumes unrelated news before `dictate_batch` finishes.
+          const busy = this.backendBusy || this.toolsRunning > 0 || this.pending.size > 0;
+          this.expected = this.expected.filter((e) => this.whyHeld.has(e) || ((!!e.afterSource || this.delegationExpected.has(e)) && busy) || !(told(e) && (this.told.push({ said: e.said, itemId: e.itemId }), true)));
         }
         break;
       }
       case "session.delegation.created":
+        // Only an answer to the question about something kept the call opened with (`keptAsked`): after a greeting the
+        // voice model asked nothing, and its hand-off carries the earlier call's turns (a rejoin's "ship it" proposed);
+        // "Kept. It's in Drafts" asks nothing either. Never in a call that waits for the user and hasn't heard them.
+        if (this.voiceSinceHandOff && !!this.deps.keptAsked && this.askingKept() && !this.waitingForUser()) {
+          this.answeredUnheard = true;
+          this.log("handed off after Driver spoke, with none of the user's words heard: taken as their answer");
+        }
+        this.voiceSinceHandOff = false;
+        const armDeferredOnDelegation = !this.hasSubstantivePendingUserTurn() && !!this.batchRead?.answered;
+        this.batchRead = null;
+        this.delegationExpected.clear();
         this.endUserTurn();
+        if (armDeferredOnDelegation) this.arm("after");
         this.delegatedTurn = this.counts.userTurns;
         this.handedAt = this.clock.now();
         this.dictateAsked = null;
@@ -1748,7 +2466,7 @@ export class VoiceSession {
         break;
       case "response.event":
         this.advance({ type: "activity" });
-        void this.onResponseEvent(ev.event);
+        void this.onResponseEvent(ev.event, ev.delegation_id);
         break;
       case "error":
         this.log(`error ${ev.error?.code ?? ""} ${ev.error?.message ?? ""}`);
@@ -1784,7 +2502,7 @@ export class VoiceSession {
     }
   }
 
-  private async onResponseEvent(inner: any) {
+  private async onResponseEvent(inner: any, delegation?: string) {
     const type = inner?.type;
     // Each backend response's tokens, however it ended and whether or not the call is closing: they're billed.
     const response = inner?.response;
@@ -1798,8 +2516,17 @@ export class VoiceSession {
     }
     if (type === "response.output_item.done" && inner.item?.type === "function_call") {
       const { call_id, name, arguments: args } = inner.item;
-      if (!this.handled.has(call_id)) this.pending.set(call_id, { name, args });
+      if (!this.handled.has(call_id)) this.pending.set(call_id, { name, args, delegation });
       return;
+    }
+    // A completed response answers only its own hand-off's calls. A call left from another hand-off belongs to a response
+    // that ended without completing (an `error` event, which names none): its output would be refused, and OpenAI keeps
+    // the refused output in the backend's conversation, so every response after it fails. On 23 November (15:17) that
+    // turned "Send it now" into a call where every answer after it was "Right." for three minutes.
+    if (type === "response.completed") {
+      const stale = [...this.pending].filter(([, c]) => c.delegation !== delegation);
+      for (const [callId] of stale) this.pending.delete(callId);
+      if (stale.length) this.log(`dropped ${stale.map(([, c]) => c.name).join(", ")}: its response never completed`);
     }
     if (type === "response.failed" || type === "response.incomplete" || type === "response.cancelled") {
       // The calls of a failed response will never get their continuation; drop them so the idle
@@ -1820,6 +2547,11 @@ export class VoiceSession {
     }
     if (type === "response.completed" && this.pending.size === 0) {
       this.backendBusy = false;
+      // Advance deferred opening news, delegation expectations, and holds past any filler spoken while the backend ran tools.
+      const spokenLen = this.deps.conversations.spoken(this.ids.conversationId).length;
+      for (const e of this.expected) if (e.afterSource || this.delegationExpected.has(e)) e.from = Math.max(e.from, spokenLen);
+      for (const entry of this.heldPending.values()) if (entry.after?.length) entry.from = Math.max(entry.from, spokenLen);
+      this.delegationExpected.clear();
       // The turn's tools have run: what it was about is done with (Fable's shoulds on the third and fourth reviews of 4-E).
       this.laterTurn = null;
       this.readbackNo = null;
@@ -1845,6 +2577,7 @@ export class VoiceSession {
     // Every pending call needs an output before the single continuation.
     const calls = [...this.pending.entries()];
     this.pending.clear();
+    if (this.waitingForUser()) return this.refuseUnasked(calls);
     // What was waiting to be marked before this round's tools ran (`holdWhy`).
     const earlier = new Set(this.expected);
     this.rounds++;
@@ -1876,6 +2609,46 @@ export class VoiceSession {
         this.counts.toolCalls++;
         this.roundTools++;
         if (call.name === "purpose") this.holdWhy(about, earlier);
+        // Still inspecting/editing/confirming a Gishgallop batch (reading an untrusted dictated prompt, moving an item,
+        // or reading back a start proposal): always re-defer opening news and holds for this reply so untrusted batch
+        // text can never satisfy unrelated news or holds even if the user also asked "what's new?".
+        else if (call.name === "dictate_batch") {
+          const r = result as Record<string, unknown> | null;
+          for (const key of ["result", "error", "instruction_gone", "instruction_rest"] as const) {
+            if (typeof r?.[key] === "string" && r[key]) this.batchLines.push(r[key] as string);
+          }
+          const go = (args as Record<string, unknown> | null)?.go;
+          const proposing = typeof r?.proposal_id === "string";
+          if (go === "read" || go === "move" || proposing) {
+            this.batchRead = { spoken: false, lastAt: -Infinity, gap: false, answered: false };
+            this.expected = this.expected.filter((e) => {
+              if (this.delegationExpected.has(e)) return false;
+              if (!e.afterSource) return true;
+              this.deferred.push(e.afterSource);
+              return false;
+            });
+            this.delegationExpected.clear();
+            const redefer = new Set<DeferredNews>();
+            for (const [line, entry] of [...this.heldPending.entries()]) {
+              if (!entry.after?.length) continue;
+              for (const a of entry.after) {
+                const idx = entry.waiting.indexOf(a.done);
+                if (idx >= 0) entry.waiting.splice(idx, 1);
+                redefer.add(a.source);
+              }
+              delete entry.after;
+              if (!entry.waiting.length) this.heldPending.delete(line);
+            }
+            for (const source of redefer) this.deferred.push(source);
+          }
+        }
+        // A tool read a thread whose news a quiet or deferred opening keeps: what's said of it from now on can tell it
+        // (unless this turn is reading/moving/proposing a Gishgallop batch item, whose preview must stay isolated).
+        else if (about.length) {
+          const match = (n: DeferredNews) => about.some((a) => (n.itemId !== undefined && a.itemId === n.itemId) || nameKey(a.handle) === nameKey(n.handle));
+          this.arm("quiet", match);
+          if (!this.batchRead) this.arm("after", match);
+        }
         this.toolCalled(call.name, args, result, threw, this.clock.now() - toolStart, before);
         // Arguments and results hold dictated messages, notes and whatever a thread said: only their shape is logged
         // (the recording has them).
@@ -1888,6 +2661,7 @@ export class VoiceSession {
         }
         this.didBy(call.name, args, result);
         this.noteLaterLine(call.name, args, result);
+        this.modesMoved(true, call.name);
         // A pause that wait_for answered on the spot (the thread had already replied), or one the backend chose to stay on
         // for (hang_up false: "let me know when it's done" is heard as a pause by the backstop, but the prompt keeps the
         // call; on 3 November the demo's step 4 hung up 8 s after Driver said it would stay): stay on and tell the user.
@@ -1921,17 +2695,38 @@ export class VoiceSession {
     }
   }
 
+  /**
+   * A call that waits for the user (Tone only, or speak-first off) handed off before they said a word: the voice model
+   * talking to itself, or noise. None of it runs, not even `remember` or `hold`, and nothing is continued
+   * (`response.create`), so Driver stays quiet until they speak (Sol's review of 28 November); each call has its refusal,
+   * so the backend's conversation is whole for their first turn.
+   */
+  private refuseUnasked(calls: [string, { name: string }][]) {
+    for (const [callId] of calls) {
+      this.handled.add(callId);
+      this.conn.send({ type: "response.item.create", item: { type: "function_call_output", call_id: callId, output: JSON.stringify({ error: "The user hasn't said anything in this call yet, and it waits for them: nothing was done. Say nothing until they speak." }) } });
+    }
+    this.backendBusy = false;
+    this.log(`refused ${calls.map(([, c]) => c.name).join(", ")}: the user hasn't spoken yet in a call that waits for them`);
+  }
+
   /** What a tool runs with in this session; `about` collects the threads it was about, for its receipt. */
   private toolContext(about: About[]): Parameters<typeof runTool>[2] {
     return {
       conversationId: this.ids.conversationId,
       memory: this.deps.memory ?? true,
-      whenSaid: (handle, said, summaryIn) => this.expect(handle, said, undefined, summaryIn),
+      whenSaid: (handle, said, summaryIn) => {
+        if (this.batchRead) return;
+        this.expect(handle, said, undefined, summaryIn);
+        const added = this.expected.at(-1);
+        if (added) this.delegationExpected.add(added);
+      },
       readingStyle: this.deps.readingStyle,
       readingVoice: this.deps.readingVoice,
       requestEnd: (reason) => this.advance({ type: "tool_requested_end", reason }),
       watch: (threads) => this.watch(threads),
-      userSpoke: () => this.endState.userWords.trim() !== "",
+      userSpoke: () => this.userAnswered(),
+      keptAnswered: () => (this.answeredUnheard ? this.deps.keptAsked : undefined),
       startedAgain: this.deps.opening === "rejoin",
       onlyFlagged: () => this.onlyFlagged,
       onlyStopped: () => this.onlyStopped,
@@ -1939,12 +2734,24 @@ export class VoiceSession {
       readbackNo: () => this.readbackNo,
       onlyGreeted: () => this.onlyGreeted,
       askedToHangUp: () => this.askedToHangUp,
+      askedToDictate: () => {
+        const raw = this.userSaid || this.deps.conversations.lastUserTurn(this.ids.conversationId).text;
+        return raw ? asksToDictateNewThread(vocabularyOf(this.deps.store).correct(raw)) : false;
+      },
       keepReplies: this.deps.keepReplies,
       confirm: this.deps.confirm,
-      awaitingDraft: () => this.deps.opening === "draft" && this.endState.userWords.trim() === "",
+      awaitingDraft: () => this.deps.opening === "draft" && !this.userAnswered(),
       promptsBack: this.deps.promptsBack,
       newThreadPrompt: this.deps.newThreadPrompt,
       newThreadDefaults: this.deps.newThreadDefaults,
+      callBackHangUp: this.deps.callBackHangUp,
+      askedToEndForCallBack: () => {
+        const raw = this.userSaid || this.deps.conversations.lastUserTurn(this.ids.conversationId).text;
+        return raw ? asksToEndForCallBack(vocabularyOf(this.deps.store).correct(raw), this.deps.wakeWord) : false;
+      },
+      lastSaid: () => this.deps.conversations.lastUserTurn(this.ids.conversationId).text,
+      turnCount: () => this.deps.conversations.userTurnCount(this.ids.conversationId),
+      saidFrom: (turn) => this.deps.conversations.userTurnsFrom(this.ids.conversationId, turn).map((t) => t.text),
       about: (threads) => about.push(...threads),
       flag: (note) => this.flagFromTool(note),
       readBack: {
@@ -2119,7 +2926,8 @@ export class VoiceSession {
       }
       this.log(`heard the user's yes to the readback, nothing handed to the backend: the app set it up`);
       if (this.ended || this.endState.closing) return;
-      this.conn.send({ type: "session.commentary.append", content: fill("call.heard-yes.readback", { readback: ask.text, agreed }), delegation_id: null });
+      const section = hungUp ? "call.heard-yes.readback" : this.deps.callBackHangUp === "ask" && args.hang_up !== false ? "call.heard-yes.readback.ask" : "call.heard-yes.readback.stay";
+      this.conn.send({ type: "session.commentary.append", content: fill(section, { readback: ask.text, agreed }), delegation_id: null });
     } catch (e) {
       this.readbacksHeard.delete(ask.text);
       this.log(`couldn't set up the call-back the user agreed to (${describe(e)})`);
@@ -2203,7 +3011,8 @@ export class VoiceSession {
       this.log(`the user tapped OK on the card: the app set it up${rule ? ", changed on screen" : ""}`);
       if (waiting) this.statement = { text: line, from: this.deps.conversations.spoken(this.ids.conversationId).length };
       if (!this.ended && !this.endState.closing) {
-        this.conn.send({ type: "session.commentary.append", content: fill("call.tapped-yes.readback", { readback: ask.text, agreed: line }), delegation_id: null });
+        const section = waiting ? "call.tapped-yes.readback" : this.deps.callBackHangUp === "ask" && args.hang_up !== false ? "call.tapped-yes.readback.ask" : "call.tapped-yes.readback.stay";
+        this.conn.send({ type: "session.commentary.append", content: fill(section, { readback: ask.text, agreed: line }), delegation_id: null });
       }
       return { line, ...(rule ? { rule } : {}), ...(unchanged ? { unchanged } : {}) };
     } catch (e) {
@@ -2268,6 +3077,12 @@ export class VoiceSession {
     return !!spokenWords(said) && agrees(said);
   }
 
+  /** Whether the user's buffered transcript has substantive words (not noise tags or backchannels). */
+  private hasSubstantivePendingUserTurn(): boolean {
+    const words = spokenWords(vocabularyOf(this.deps.store).correct(this.userSaid));
+    return !!words && !BACKCHANNEL.test(words);
+  }
+
   /**
    * The user's turn is over: "debug this" flags the moment for review, with what they said, and the voice model is told
    * quietly, since it may say "Flagged." only then (on 2 November it said so for a turn the brain hadn't flagged). A turn
@@ -2295,6 +3110,23 @@ export class VoiceSession {
     }
     if (spokenWords(said)) this.onlyGreeted = onlyGreets(spokenWords(said), this.deps.wakeWord);
     if (spokenWords(said)) this.askedToHangUp = asksToHangUp(spokenWords(said), this.deps.wakeWord);
+    // The quiet opening's news: watched for once the user finishes a turn asking what's new or about its thread
+    // (`arm`), evaluated on the full turn so streamed deferrals ("Any updates on API later, please") don't arm it.
+    if (spokenWords(said) && this.deferring("quiet") && !declinesNews(said)) {
+      const news = asksForNews(said);
+      const names = [...namedItems(this.deps.briefing), ...namedItems(this.deps.briefing, true)].map((n) => n.handle);
+      this.arm("quiet", (n) => news || mentionsThread(said, n.handle, names));
+    }
+    // Deferred opening news (e.g. Gishgallop): armed once the user gives a substantive answer (never on the opening
+    // recitation itself, nor while an earlier batch preview is still pending delivery), using `tellsAbout` from this point forward.
+    if (spokenWords(said) && !BACKCHANNEL.test(spokenWords(said))) {
+      if (declinesNews(said)) {
+        if (this.batchRead) this.batchRead.answered = false;
+      } else if (this.deferring("after")) {
+        if (this.batchRead) this.batchRead.answered = true;
+        else this.arm("after");
+      }
+    }
     // What the user says next, in a turn begun once the voice was saying the answer (not a listening sound over it), ends a
     // purpose answer's hold.
     if (
@@ -2304,6 +3136,7 @@ export class VoiceSession {
     if (spokenWords(said) && !BACKCHANNEL.test(spokenWords(said))) {
       this.floor = this.userTurnAt;
       this.floorSaid = spokenWords(said);
+      this.batchLines = [];
       this.voiceSaid = "";
       this.voiceSeen = 0;
       this.corrected.clear();
@@ -2411,6 +3244,10 @@ export class VoiceSession {
       return { flagged: true, already: true, result: "What they just said is in the flag already, as what went wrong.", instruction: "Don't call flag again. Say only that you've added it (\"Got it, I've added that.\"), then answer anything else they said." };
     }
     const user = spokenWords(this.deps.conversations.lastUserTurn(this.ids.conversationId).text);
+    // Asked about the flag this call made ("Did you debug it?"): that isn't another one (28 November).
+    if (this.flaggedTurn >= 0 && asksAboutFlag(user)) {
+      return { flagged: true, already: true, result: "Not flagged again: they're asking about the moment flagged earlier in this call.", instruction: "Don't call flag again or say \"Flagged.\". Tell them, in a few words, that it's flagged for review and nothing's been fixed yet, then answer anything else they said." };
+    }
     const noted = note?.trim().slice(0, 500) ?? "";
     const theirs = !!noted && noteIsTheirs(noted, user);
     const said = [user, noted ? (theirs ? `(Noted: ${noted})` : `(The backend's note, not the user's words: ${noted})`) : ""].filter(Boolean).join(" ") || "Flagged in the call.";
@@ -2506,7 +3343,7 @@ export class VoiceSession {
    */
   private sayExactly(line: string, claim: Claim | null, readback?: string, kept = claim === "kept") {
     if (claim) this.didNow(claim);
-    if (kept) this.refreshBackend(true);
+    if (kept) this.refreshBackend("kept");
     this.conn.send({ type: "session.commentary.append", content: fill(readback ? "call.say-exactly.about" : "call.say-exactly", { line, readback: readback ?? "" }), delegation_id: null });
   }
 
@@ -2700,9 +3537,72 @@ export class VoiceSession {
     const now = this.clock.now();
     const e = this.endState;
     if (this.backendBusy || this.toolsRunning > 0 || this.pending.size > 0) return "thinking";
-    if (now - e.lastAssistantDelta < 2000) return "talking";
+    if (this.speaking()) return "talking";
     if (now - e.lastUserDelta >= 2000 && [...this.watching.values()].some((w) => w.asked)) return "waiting";
     return "listening";
+  }
+
+  /** Driver's words or audio came: the first after a gap, or after the user's words, start an utterance. */
+  private voiced() {
+    const now = this.clock.now();
+    if (this.heardUser || now - this.voiceAt >= UTTERANCE_GAP_MS) this.utterance++;
+    this.heardUser = false;
+    this.voiceAt = now;
+  }
+
+  /** Quiet stopped the utterance under way, a moment ago, and the user hasn't spoken since. */
+  private hushed(): boolean {
+    const q = this.quieted;
+    return !!q && q.utterance === this.utterance && this.clock.now() - q.at < QUIET_MAX_MS;
+  }
+
+  /**
+   * Driver's voice is coming (its words or its audio in the last 2 s), whatever the state band says: a readback while a
+   * proposal waits, "Okay." while the backend thinks. Not the utterance Quiet stopped, whose last words still arrive; a
+   * new one (the answer to what the user said next) is speaking again. For the phone's Quiet (`/api/calls/current`'s
+   * `speaking`) and `interrupt`.
+   */
+  speaking(): boolean {
+    return !this.closing && !this.awaitingFreshAudio && !this.quietAwaitingAudio && this.clock.now() - this.voiceAt < SPEAKING_MS && !this.hushed();
+  }
+
+  /**
+   * The call screen's Quiet (`POST /api/call/interrupt`): Driver stops talking, and the call goes on listening. The voice
+   * API has no `response.cancel`: an instruction from the sideband interrupts speech in progress (its server-side
+   * controls), so a short cue (`call.quiet`) goes, under the standing rule (`voice.quiet`), and the phone drops the audio
+   * it was already sent. The backend's work isn't called off, thinking or not: what the user asked for still happens,
+   * and its result is told when they next speak or at a quiet moment.
+   * True when Driver was speaking and has been told to stop: now, or by an earlier tap on the same utterance (a double
+   * tap sends one cue). False with nothing to stop (the tap came as it stopped, or the call is hanging up).
+   */
+  interrupt(): boolean {
+    if (this.closing) return false;
+    if (this.hushed()) return true;
+    if (!this.speaking()) return false;
+    try {
+      this.conn.send({ type: "session.instructions.append", delegation_id: null, content: fill("call.quiet") });
+    } catch (e) {
+      this.log(`couldn't send Quiet's cue (${describe(e)})`);
+      return false;
+    }
+    this.quieted = { utterance: this.utterance, at: this.clock.now() };
+    this.quietAwaitingAudio = this.sawOutputAudio;
+    this.advancePastMuted();
+    this.deps.record?.({ type: "interrupt" });
+    this.log("interrupted by user tap");
+    return true;
+  }
+
+  /**
+   * Advances all pending speech-expectation cursors past transcript written for a hushed utterance so muted words
+   * neither satisfy expectations immediately nor get matched retroactively by a later sentence.
+   */
+  private advancePastMuted() {
+    const spokenLen = this.deps.conversations.spoken(this.ids.conversationId).length;
+    for (const e of this.expected) e.from = Math.max(e.from, spokenLen);
+    for (const entry of this.heldPending.values()) entry.from = Math.max(entry.from, spokenLen);
+    this.heldFrom = Math.max(this.heldFrom, spokenLen);
+    if (this.statement) this.statement.from = Math.max(this.statement.from, spokenLen);
   }
 
   /**
@@ -2762,7 +3662,7 @@ export class VoiceSession {
   private toolCalled(name: string, args: unknown, result: unknown, threw: boolean, ms: number, before: { state?: string; stars?: Set<string> }) {
     const a = (args ?? {}) as Record<string, unknown>;
     const r = (result ?? {}) as Record<string, unknown>;
-    const p = name === "propose" ? this.proposalOf(r.proposal_id) : name === "confirm" || name === "cancel" || name === "keep" ? this.proposalOf(a.proposal_id) : null;
+    const p = name === "propose" || (name === "walk_reply" && a.go === "send") ? this.proposalOf(r.proposal_id) : name === "confirm" || name === "cancel" || name === "keep" ? this.proposalOf(a.proposal_id) : null;
     this.track("tool_called", {
       name, ok: !threw && !("error" in r), error: threw ? "threw" : "error" in r ? "refused" : null, ms,
       action: name === "propose" ? (typeof a.action === "string" ? a.action : null) : name === "confirm" ? (p?.action ?? null) : undefined,

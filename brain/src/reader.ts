@@ -266,7 +266,7 @@ const DURATION = new RegExp(String.raw`(?:\b(?:in|within|for|after|over)\s+)?${L
  * minutes": 75): a question's call must wait as long. Each one plain length, as example 11's are; any other ("1 and a
  * half hours and a half", "20 minutes and 5 hours") is NaN, which no call's minutes are.
  */
-function minutesSaid(line: string): number[] {
+export function minutesSaid(line: string): number[] {
   return [...normalLine(line).matchAll(LENGTH)].filter(([m]) => LENGTH_UNIT.test(m)).map(([m]) => {
     // "one hundred and twenty minutes": a hundred minutes and the rest (`parseLength` counts to ninety-nine).
     const h = /^(?:a|one)[\s-]+hundred(?:[\s-]+and)?(?:[\s-]+(.+?))?[\s-]*(?:min(?:ute)?s?)$/.exec(m);

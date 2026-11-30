@@ -127,6 +127,16 @@ export function procStart(pid: number, platform = process.platform, imageOf: Ima
 }
 
 /**
+ * When a Linux process started, in ms: its start ticks (`procStart`, at USER_HZ, 100 a second) after the computer's
+ * start (`btime` in /proc/stat, `procStat`). /proc/<pid>'s own times are when the kernel made that entry, which can be
+ * days later.
+ */
+export function linuxStartMs(ticks: string | null, procStat: string): number | null {
+  const btime = /^btime\s+(\d+)\s*$/m.exec(procStat)?.[1];
+  return ticks && /^\d+$/.test(ticks) && btime ? Number(btime) * 1000 + Number(ticks) * 10 : null;
+}
+
+/**
  * When this computer last started, by the earliest estimate seen: one made from the clock alone moves later whenever
  * the clock steps forward (or a paused VM syncs it), and live sessions started before it would look left behind.
  */

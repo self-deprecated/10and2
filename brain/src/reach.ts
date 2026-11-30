@@ -148,12 +148,19 @@ const numberWord = (n: number) => NUMBER_WORDS[n - 1] ?? String(n);
 export const moreNews = (n: number) => (n === 1 ? "And one more thread has news." : `And ${numberWord(n)} more threads have news.`);
 
 /**
+ * Untrusted text (a thread's title, a rule's why) set inside the app's own words, often in quotes: one line, with no
+ * quotes, backticks, angle brackets or control characters to close a quote or a block, or start a line of its own.
+ */
+export const quotable = (text: string, max = 200) =>
+  text.replace(/[\u0000-\u001f\u007f"\u201c\u201d`<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, max).trim();
+
+/**
  * The quiet opening's one line when there's untold news (the phone's greeting "hello"; Fable's 2b topic 3), said exactly:
  * "Hi, I'm here. API has a question for you." / "Hi, I'm here. API has news." / "Hi, I'm here. Three threads have news."
  * Names alone, as the fixed lines say them.
  */
 export function helloNews(items: { handle: string; question: boolean }[]): string {
-  if (items.length === 1) return `Hi, I'm here. ${items[0].handle} ${items[0].question ? "has a question for you" : "has news"}.`;
+  if (items.length === 1) return `Hi, I'm here. ${quotable(items[0].handle, 80)} ${items[0].question ? "has a question for you" : "has news"}.`;
   const n = numberWord(items.length);
   return `Hi, I'm here. ${n[0].toUpperCase()}${n.slice(1)} threads have news.`;
 }
@@ -372,6 +379,11 @@ export type Situation = {
   inCall: string | null;
   /** Conversations a phone is holding for (`/api/wait`). */
   holding: readonly string[];
+  /**
+   * The modes' firewall with no live call (modes.ts; docs/launch/mode-stack.md): a phone holds inside a mode (a
+   * Ping-Pong loop, a reading or a hold from a rundown) and this is about a thread outside it, not let through. It waits.
+   */
+  walled?: boolean;
   /** A ring can go: this brain can push, a phone registered for rings (Call me back on), and the level rings for it. */
   ring: boolean;
   /** A notification can go: the engine is on for the account (its gate), and a phone with Notifications on. */
@@ -418,6 +430,7 @@ export function dueNow(r: ReachOut, now: number): ReachOut {
 export function reach(r: ReachOut, s: Situation): Channel[] {
   if (s.inCall) return ["call"];
   if (r.conversationId && s.holding.includes(r.conversationId)) return [];
+  if (s.walled) return [];
   if (s.ring && r.duties.some((d) => d.ring)) return ["ring"];
   if (s.notify && r.duties.some((d) => d.tell || d.ring || d.urgency === "batched")) return ["notification"];
   return ["kept"];
@@ -431,11 +444,12 @@ export const ANSWER_CHARS = 40;
 /**
  * The buttons a question's notification offers: every one of its own options as its work system lists them
  * (`Report.choices`), so a tap selects that option, or none at all. None for more than three (a button for some would
- * hide the rest), one longer than a button shows, empty, two alike, masked as a credential, or naming the AI provider.
+ * hide the rest), one longer than a button shows, empty, two alike, masked as a credential (here or by the connector, whose label a tap wouldn't match), or naming the AI
+ * provider.
  */
 export function tapChoices(choices: string[] | null | undefined): string[] {
   if (!Array.isArray(choices) || choices.length < 2 || choices.length > ANSWERS_MAX) return [];
-  const ok = choices.every((c) => typeof c === "string" && c.trim() === c && c.length > 0 && c.length <= ANSWER_CHARS && !/[\r\n]/.test(c) && masked(c) === c && !FORBIDDEN.test(c));
+  const ok = choices.every((c) => typeof c === "string" && c.trim() === c && c.length > 0 && c.length <= ANSWER_CHARS && !/[\r\n]/.test(c) && masked(c) === c && !c.includes("[REDACTED") && !FORBIDDEN.test(c));
   return ok && new Set(choices.map((c) => c.toLowerCase().replace(/\s+/g, " "))).size === choices.length ? [...choices] : [];
 }
 

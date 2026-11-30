@@ -37,7 +37,7 @@ export type Pending = { proposalId: string; text: string; reason?: string; threa
 export type Draft = DraftCard & { id: string; state: "waiting"; expiresAt: number };
 /** What a call leaves for History: its agenda as it ended (the item under way counts as done) and its receipts. */
 export type CallRecord = { agenda: AgendaItem[]; receipts: Receipt[] };
-export type CallSnapshot = { conversationId: string; state?: CallState; agenda: AgendaItem[]; receipts: Receipt[]; pending: Pending | null; held?: HeldCard | null; draft?: Draft; next: string };
+export type CallSnapshot = { conversationId: string; state?: CallState; speaking?: boolean; agenda: AgendaItem[]; receipts: Receipt[]; pending: Pending | null; held?: HeldCard | null; draft?: Draft; next: string };
 
 /**
  * A held command the user asked to let run by voice in this call, with Call mode on screen (Commands that wait; Fable's
@@ -94,6 +94,27 @@ export function receiptOf(name: string, args: any, result: Record<string, unknow
       if (args?.rundown === true) return { kind: "lookup", text: `Went through ${Number(result.count) || 0} threads${project}`, threads: [] };
       return { kind: "lookup", text: `Looked at ${LISTS[args?.filter] ?? "your threads"}${project}`, threads: [] };
     }
+    case "rundown": {
+      if (result.ended === true) return { kind: "lookup", text: "Ended the rundown", threads: [] };
+      if (result.done === true) return { kind: "lookup", text: "Finished the rundown", threads: [] };
+      if (result.parked === true && one) return { kind: "lookup", text: "Parked it for later", threads };
+      const n = Number(result.n);
+      const total = Number(result.total);
+      if (n && total && one) return { kind: "lookup", text: `Rundown ${n} of ${total}`, threads };
+      return { kind: "lookup", text: "Stepped through the rundown", threads };
+    }
+    case "walk_reply": {
+      // Sending a bundled reply creates a Proposal (shown by CallView's own proposal/receipt tracking, like `propose`).
+      if (args?.go === "send" || "proposal_id" in result) return null;
+      if (result.ended === true) return { kind: "lookup", text: "Ended Point by Point", threads };
+      if (result.kept === true) return { kind: "change", state: "executed", text: "Saved Point by Point draft", threads };
+      if (result.captured === true) return { kind: "lookup", text: `Noted answer for point ${Number(result.n) || ""}`.trim(), threads };
+      if (result.review === true) return { kind: "lookup", text: "Reviewed Point by Point answers", threads };
+      const n = Number(result.n);
+      const total = Number(result.total);
+      if (n && total) return { kind: "lookup", text: `Point ${n} of ${total}`, threads };
+      return { kind: "lookup", text: "Walked through its reply", threads };
+    }
     case "details":
       return { kind: "lookup", text: one ? "Looked it up" : `Looked up ${names}`, threads };
     // What a thread is for: looked up, or the user's own words for it noted (only the app's note changes, as with remember).
@@ -118,6 +139,8 @@ export function receiptOf(name: string, args: any, result: Record<string, unknow
       return { kind: "change", state: "executed", text: "Noted for your next drives", threads: [] };
     case "dictate":
       return result.dictating ? { kind: "call", text: typeof args?.handle === "string" && args.handle.trim() && !(typeof args?.project === "string" && args.project.trim()) ? "Hung up to take your reply" : "Hung up to take your prompt", threads } : null;
+    case "ping_pong":
+      return result.dictating || result.holding || result.reading ? { kind: "call", text: "Started Ping-Pong loop", threads } : null;
     case "end_session":
       return result.ending ? { kind: "call", text: "Ended the call", threads: [] } : null;
     case "hold":
@@ -287,7 +310,7 @@ export class CallView {
   }
 
   /** The call as it stands; receipts only those new or changed since cursor `since` (an earlier `next`). */
-  snapshot(since: string | null = null, state?: CallState): CallSnapshot {
+  snapshot(since: string | null = null, state?: CallState, speaking?: boolean): CallSnapshot {
     const now = this.now();
     const all = this.receipts(now);
     const [key, n] = (since ?? "").split(".");
@@ -304,7 +327,7 @@ export class CallView {
     const reason = open ? faceIdReason(open) : null;
     const pending = open ? { proposalId: open.id, text: glance(open), ...(reason ? { reason } : {}), ...(threadsOf(open).length === 1 ? { threadId: threadsOf(open)[0] } : {}), expiresAt: open.expiresAt, ...(open.fields.card ? { card: open.fields.card } : {}) } : null;
     const draft = this.draft && now <= this.draft.expiresAt ? { draft: this.draft } : {};
-    return { conversationId: this.conversationId, ...(state ? { state } : {}), agenda: this.agendaOf(all), receipts, pending, held: this.held(), ...draft, next: `${this.key}.${this.rev}` };
+    return { conversationId: this.conversationId, ...(state ? { state } : {}), ...(speaking !== undefined ? { speaking } : {}), agenda: this.agendaOf(all), receipts, pending, held: this.held(), ...draft, next: `${this.key}.${this.rev}` };
   }
 
   /** The hold asked about by voice in this call (`heldAskedKey`), while its thread still holds it. */

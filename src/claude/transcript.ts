@@ -149,7 +149,10 @@ export class Transcript {
   runId: string | null = null;
   /** The permission mode the session last ran with (a mode switch, or the user's latest message), if it says. */
   permissionMode: string | null = null;
-  /** Prose document paths written via Write/Edit tools during the latest turn (for linked-doc discovery). */
+  /**
+   * Prose document paths written during the latest turn (for linked-doc discovery): any it wrote whole (Write), and a
+   * plan it edited (Edit, in a `plans` folder); an edit elsewhere (a README's typo) isn't a document it means for you.
+   */
   writtenDocs: string[] = [];
   private past = new Map<string, PastReply>();
   /**
@@ -266,7 +269,8 @@ export class Transcript {
       if (text) this.progress = text;
       const content = Array.isArray(r.message?.content) ? r.message.content : [];
       for (const b of content) {
-        if (b?.type === "tool_use" && (b.name === "Write" || b.name === "Edit") && typeof b.input?.file_path === "string"
+        if (b?.type === "tool_use" && typeof b.input?.file_path === "string"
+          && (b.name === "Write" || (b.name === "Edit" && /[\\/]plans[\\/][^\\/]+$/.test(b.input.file_path)))
           && /\.(?:md|markdown|mdx|txt|rst|adoc|org)$/i.test(b.input.file_path) && !this.writtenDocs.includes(b.input.file_path) && this.writtenDocs.length < 10) {
           this.writtenDocs.push(b.input.file_path);
         }

@@ -1,0 +1,320 @@
+// Lovable and v0 through their MCP servers: the sign-in (oauth.ts), the client (mcp.ts) and the adapter with each
+// builder's source, against a stand-in server (fixtures/builders/server.ts) answering as the real ones did on
+// 29 November 2026. No real builder, no model, no network.
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { approve, fakeBuilder, type Fake, type Tools } from "./fixtures/builders/server.ts";
+import { login, refresh, SignedOut, type Tokens } from "../src/builders/oauth.ts";
+import { McpClient, Unknown } from "../src/builders/mcp.ts";
+import { BuilderAdapter } from "../src/builders/adapter.ts";
+import { LovableSource, replyText } from "../src/builders/lovable.ts";
+import { answerTo, V0Source } from "../src/builders/v0.ts";
+import type { Policy } from "../src/policy.ts";
+import type { Action, LaunchProfile } from "../src/contract.ts";
+import { removeDir } from "./fixtures/platform.ts";
+
+const build: LaunchProfile = { name: "Build", runtimeMode: "full-access", workspace: "root", interactionMode: "default" };
+const policyFor = (agent: "lovable" | "v0", o: Partial<Policy> = {}): Policy => ({ brain: "wss://unused.invalid/connector", projects: [], actions: ["follow_up", "settle", "snooze", "archive", "start_work"],
+  maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, [agent]: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...o });
+
+async function signedIn(fake: Fake): Promise<Tokens> {
+  return login({ endpoint: fake.endpoint, scope: "mcp", open: (url) => { void approve(url); } });
+}
+
+async function harness(t: TestContext, agent: "lovable" | "v0", tools: Tools, o: { policy?: Partial<Policy>; sse?: boolean } = {}) {
+  const fake = await fakeBuilder(tools, { sse: o.sse });
+  const dir = mkdtempSync(join(tmpdir(), `10and2-${agent}-`));
+  const saved: Tokens[] = [];
+  const mcp = new McpClient({ endpoint: fake.endpoint, tokens: await signedIn(fake), version: "test", saved: (t) => { saved.push(t); } });
+  const builder = agent === "lovable" ? new LovableSource(mcp) : new V0Source(mcp);
+  const adapter = new BuilderAdapter({ policy: policyFor(agent, o.policy), builder, db: join(dir, `${agent}.db`), log: () => {}, busyMs: 3_600_000, idleMs: 3_600_000 });
+  t.after(async () => { await adapter.close(); await fake.close(); removeDir(dir); });
+  await adapter.start();
+  return { fake, adapter, saved };
+}
+
+// ---- Sign-in and the client ----
+
+test("signing in registers 10 & 2 as its own client, with PKCE and a 127.0.0.1 callback, and refreshes", async (t) => {
+  const fake = await fakeBuilder({ ping: () => ({ ok: 1 }) });
+  t.after(() => fake.close());
+  let opened = "";
+  const tokens = await login({ endpoint: fake.endpoint, scope: "mcp", open: (url) => { opened = url; void approve(url); } });
+  const u = new URL(opened);
+  assert.equal(u.searchParams.get("code_challenge_method"), "S256");
+  assert.match(u.searchParams.get("redirect_uri")!, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+  assert.equal(u.searchParams.get("resource"), fake.endpoint);
+  assert.ok(tokens.access && tokens.refresh && tokens.expiresAt! > Date.now());
+  const next = await refresh(tokens);
+  assert.notEqual(next.access, tokens.access);
+  await assert.rejects(refresh(tokens), SignedOut, "a refresh token is good once");
+});
+
+test("the client refreshes when the server says the token is no good, keeps the new one, and answers JSON or an event stream", async (t) => {
+  for (const sse of [false, true]) {
+    const fake = await fakeBuilder({ echo: (a) => ({ said: a.words }) }, { sse });
+    t.after(() => fake.close());
+    const saved: Tokens[] = [];
+    const mcp = new McpClient({ endpoint: fake.endpoint, tokens: await signedIn(fake), version: "test", saved: (t) => { saved.push(t); } });
+    assert.deepEqual(await mcp.call("echo", { words: "hi" }), { said: "hi" });
+    fake.expireAll();
+    assert.deepEqual(await mcp.call("echo", { words: "again" }), { said: "again" }, "refreshed and retried once");
+    assert.equal(saved.length, 1, "the refreshed tokens were kept");
+    fake.expireAll(); fake.refuseRefresh();
+    await assert.rejects(mcp.call("echo", { words: "no" }), SignedOut);
+    assert.equal(mcp.signedOut, true);
+  }
+});
+
+test("a call whose connection drops after the server took it is unknown, not failed", async (t) => {
+  const fake = await fakeBuilder({ send: () => ({ ok: true }) });
+  t.after(() => fake.close());
+  const mcp = new McpClient({ endpoint: fake.endpoint, tokens: await signedIn(fake), version: "test", saved: () => {} });
+  fake.dropNext("send");
+  await assert.rejects(mcp.call("send", {}), Unknown);
+});
+
+// ---- Lovable ----
+
+const ws = { id: "ws1", name: "Jordan's Lovable" };
+/** A Lovable project's chat, newest first, as list_messages lists it, and its turns as get_message answers them. */
+function lovable(o: { awaiting?: any; running?: boolean } = {}) {
+  const at = (m: number) => new Date(Date.UTC(2026, 10, 29, 10, m)).toISOString().replace(".000", "");
+  const state = {
+    projects: [{ id: "p1", name: "Little List", created_at: at(52), last_edited_at: at(53), workspace_id: "ws1" }],
+    messages: [
+      { message_id: "main:agent#2", role: "assistant", status: "completed", created_at: at(53),
+        content: '\n<lov-tool-use id="t" name="lov-think" data="thinking">\n</lov-tool-use>\nWriting the page now.\n\n\n\nYour to-do list is ready.\n\n<lov-actions><lov-open-publish>Publish your app</lov-open-publish></lov-actions>' },
+      { message_id: "main:user#1", role: "user", status: "accepted", created_at: at(52), content: "A one-page to-do list." },
+    ] as any[],
+    turns: new Map<string, any>([["main:user#1", { status: "completed", completion_reason: "finished", message_id: "main:agent#2" }]]),
+  };
+  if (o.running) state.messages.unshift({ message_id: "main:user#3", role: "user", status: "accepted", created_at: at(55), content: "Add due dates." });
+  if (o.awaiting) {
+    state.messages.unshift({ message_id: "main:user#3", role: "user", status: "accepted", created_at: at(55), content: "Add due dates. Plan it first." });
+    state.turns.set("main:user#3", { status: "awaiting_input", commit_sha: "abc", awaiting_input: o.awaiting });
+  }
+  const tools: Tools = {
+    get_me: () => ({ workspaces: [ws], has_more: false }),
+    list_projects: (a) => ({ data: a.workspace_id === "ws1" ? state.projects : [], pagination: { has_more: false } }),
+    list_messages: () => ({ data: state.messages, thread_id: "main", pagination: { has_more: false } }),
+    get_message: (a) => ({ message_id: a.message_id, status: "running", ...(state.turns.has(a.message_id) ? { response: state.turns.get(a.message_id) } : {}) }),
+    read_file: (a) => (a.path === ".lovable/plan.md" && a.ref === "abc" ? "# Add due dates\n- A date picker." : ""),
+    send_message: (a) => ({ message_id: "umsg_new", thread_id: "main", status: "accepted", project: a.project_id }),
+    respond_to_approval: (a) => ({ status: "accepted", decision: a.decision }),
+    create_project: (a) => ({ projectId: "p2", creation_status: "in_progress", workspace: a.workspace_id }),
+  };
+  return { state, tools };
+}
+
+test("Lovable: a project is a thread, its reply read without Lovable's markup, its workspace a place", async (t) => {
+  const { tools } = lovable();
+  const { adapter } = await harness(t, "lovable", tools);
+  const [item] = await adapter.list();
+  assert.equal(item!.title, "Little List");
+  assert.equal(item!.group, "Lovable");
+  assert.equal(item!.status, "completed");
+  assert.equal(item!.pendingQuestion, false);
+  const report = await adapter.report("p1");
+  assert.equal(report.text, "Writing the page now.\n\nYour to-do list is ready.");
+  assert.equal(report.reply?.runId, "main:user#1");
+  assert.deepEqual((await adapter.firstAsk("p1"))?.text, "A one-page to-do list.");
+  assert.deepEqual(adapter.places().map((p) => p.name), ["Jordan's Lovable"]);
+  assert.equal(replyText('<lov-actions><lov-open-publish>x</lov-open-publish></lov-actions>Done.'), "Done.");
+  // Said through Lovable's messaging tool, as it said this one on 29 November; a ">" in another call's data is no end.
+  assert.equal(replyText([
+    '<lov-tool-use id="a" name="code--exec" data="{\\"command\\": \\"tail -6 log 2>/dev/null\\"}">\n</lov-tool-use>',
+    '<lov-tool-use id="b" name="lov-think" data="I should report &quot;10 &amp; 2&quot;.">\n</lov-tool-use>',
+    '<lov-tool-use id="c" name="user_messaging--message_user" integration-id="user_messaging" data="{\\"finished\\": true, \\"message\\": \\"The tab now reads \\\\\\"10 & 2 was here\\\\\\" > before.\\", \\"summary\\": \\"x\\"}">\n</lov-tool-use>',
+    "<lov-code></lov-code>",
+  ].join("\n\n")), 'The tab now reads "10 & 2 was here" > before.');
+});
+
+test("Lovable: a turn with no response yet is running, and a follow-up to it is queued by Lovable", async (t) => {
+  const { tools } = lovable({ running: true });
+  const { adapter, fake } = await harness(t, "lovable", tools);
+  assert.equal((await adapter.list())[0]!.status, "running");
+  const r = await adapter.execute({ kind: "follow_up", itemId: "p1", message: "And make it blue." }, "k1");
+  assert.deepEqual(r, { ok: true });
+  assert.deepEqual(fake.calls.find((c) => c.name === "send_message")?.args, { project_id: "p1", message: "And make it blue.", wait: false });
+});
+
+test("Lovable: a plan pause is a question 10 & 2 answers; yes approves it, other words reject it with them", async (t) => {
+  const { tools } = lovable({ awaiting: { event_id: "main:agent#86#tcb:G", tool_id: "plan--show", params: { path: ".lovable/plan.md" } } });
+  const { adapter, fake } = await harness(t, "lovable", tools);
+  const [item] = await adapter.list();
+  assert.equal(item!.status, "waiting");
+  assert.equal(item!.questionKind, "input");
+  assert.equal(item!.pendingQuestion, true);
+  const report = await adapter.report("p1");
+  assert.match(report.question!, /^Lovable has a plan ready and asks whether to go ahead with it: # Add due dates/);
+  assert.equal(report.choices, null);
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "p1", message: "Yes, go ahead", questionId: item!.questionId! }, "k1"), { ok: true });
+  assert.deepEqual(fake.calls.find((c) => c.name === "respond_to_approval")?.args,
+    { project_id: "p1", message_id: "main:user#3", event_id: "main:agent#86#tcb:G", decision: "approved", thread_id: "main", wait: false });
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "p1", message: "No dates in the past, please" }, "k2"), { ok: true });
+  assert.deepEqual(fake.calls.filter((c) => c.name === "respond_to_approval")[1]?.args.decision, "rejected");
+  assert.equal(fake.calls.filter((c) => c.name === "respond_to_approval")[1]?.args.user_input, "No dates in the past, please");
+  assert.equal(fake.calls.some((c) => c.name === "send_message"), false, "a plan is never answered with a new message, which would reject it");
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "p1", message: "Yes", questionId: "another" }, "k3"), { ok: false, error: "Already answered, so nothing was sent." });
+});
+
+test("Lovable: a tool's approval is answered only in Lovable, so a follow-up is refused and nothing is sent", async (t) => {
+  const { tools } = lovable({ awaiting: { event_id: "main:agent#90#tcb:H", tool_id: "secrets--add", requires_secure_form: true, user_notice: "Add your Stripe key" } });
+  const { adapter, fake } = await harness(t, "lovable", tools);
+  const [item] = await adapter.list();
+  assert.equal(item!.questionKind, "approval");
+  assert.match((await adapter.report("p1")).question!, /^Lovable wants your approval to run secrets add: Add your Stripe key\. It's answered in Lovable\.$/);
+  assert.match(adapter.refusals()["p1"]!.follow_up!, /answered in Lovable/);
+  const r = await adapter.execute({ kind: "follow_up", itemId: "p1", message: "Yes" }, "k1");
+  assert.equal(r.ok, false);
+  assert.equal(fake.calls.some((c) => c.name === "send_message" || c.name === "respond_to_approval"), false);
+});
+
+test("Lovable: new work makes a project in the workspace; a key used again gets its first receipt and sends nothing", async (t) => {
+  const { tools } = lovable();
+  const { adapter, fake } = await harness(t, "lovable", tools);
+  const start: Action = { kind: "start_work", placeId: "ws1", message: "A recipe box.", profile: build };
+  assert.deepEqual(await adapter.execute(start, "s1"), { ok: true, itemId: "p2" });
+  assert.deepEqual(await adapter.execute(start, "s1"), { ok: true, itemId: "p2" });
+  assert.equal(fake.calls.filter((c) => c.name === "create_project").length, 1);
+  assert.deepEqual(fake.calls.find((c) => c.name === "create_project")?.args, { workspace_id: "ws1", initial_message: "A recipe box.", wait: false });
+  assert.equal((await adapter.execute({ ...start, model: "x" } as Action, "s2")).ok, false, "no models to choose");
+  assert.equal((await adapter.execute({ ...start, placeId: "nope" }, "s3")).ok, false);
+});
+
+test("Lovable: a send that may have reached it is unknown and never sent again", async (t) => {
+  const { tools } = lovable();
+  const { adapter, fake } = await harness(t, "lovable", tools);
+  fake.dropNext("send_message");
+  const r = await adapter.execute({ kind: "follow_up", itemId: "p1", message: "Make it blue." }, "k1");
+  assert.equal(r.ok, false);
+  assert.equal(r.ok === false && r.unknown, true);
+  const again = await adapter.execute({ kind: "follow_up", itemId: "p1", message: "Make it blue." }, "k1");
+  assert.deepEqual(again, r);
+  assert.equal(fake.calls.filter((c) => c.name === "send_message").length, 1);
+});
+
+test("Lovable: settle, snooze and archive are kept on this computer", async (t) => {
+  const { tools } = lovable();
+  const { adapter } = await harness(t, "lovable", tools);
+  assert.deepEqual(await adapter.execute({ kind: "settle", itemId: "p1" }, "a"), { ok: true });
+  assert.equal((await adapter.list())[0]!.settled, true);
+  const until = new Date(Date.now() + 3_600_000).toISOString();
+  assert.deepEqual(await adapter.execute({ kind: "snooze", itemId: "p1", until }, "b"), { ok: true });
+  assert.equal((await adapter.list())[0]!.snoozedUntil, until);
+  assert.deepEqual(await adapter.execute({ kind: "archive", itemId: "p1" }, "c"), { ok: true });
+  assert.deepEqual(await adapter.list(), []);
+});
+
+test("Lovable: off in the policy, or not allowed to answer, it says so rather than send", async (t) => {
+  const { tools } = lovable({ awaiting: { event_id: "e", tool_id: "plan--show", params: {} } });
+  const { adapter, fake } = await harness(t, "lovable", tools, { policy: { answer: false } });
+  const r = await adapter.execute({ kind: "follow_up", itemId: "p1", message: "Yes" }, "k");
+  assert.equal(r.ok, false);
+  assert.match(r.ok === false ? r.error : "", /doesn't let 10 & 2 answer Lovable/);
+  assert.equal((await adapter.report("p1")).choices, null);
+  assert.equal(fake.calls.some((c) => c.name === "respond_to_approval"), false);
+});
+
+// ---- v0 ----
+
+function v0(last: any) {
+  const state = {
+    chats: [{ id: "c1", title: "10and2 spike to-do", createdAt: "2026-11-29T10:52:41.662Z", updatedAt: "2026-11-29T10:59:27.000Z" }],
+    messages: [
+      last,
+      { id: "u2", role: "user", content: "Add categories. Ask me first.", createdAt: "2026-11-29T10:55:01.845Z", finishReason: null },
+      { id: "a1", role: "assistant", content: "The to-do list is built as a single page.", createdAt: "2026-11-29T10:52:41.524Z", finishReason: "stop", parts: [] },
+      { id: "u1", role: "user", content: "A one-page to-do list.", createdAt: "2026-11-29T10:52:41.523Z", finishReason: null },
+    ].filter(Boolean),
+  };
+  const wrap = (data: unknown) => ({ success: true, data, message: "ok" });
+  const tools: Tools = {
+    "chats.list": () => wrap({ chats: state.chats, cursor: null }),
+    "messages.list": () => wrap({ messages: state.messages, cursor: null }),
+    "messages.sendAsync": (a) => wrap({ messageId: "a9", chat: a.chatId }),
+    "messages.resolveAsync": () => wrap({ messageId: "a10" }),
+    "chats.createAsync": () => wrap({ chatId: "c2", messageId: "a11" }),
+  };
+  return { state, tools };
+}
+const questions = {
+  id: "a2", role: "assistant", content: "", createdAt: "2026-11-29T10:55:01.846Z", finishReason: "tool-calls",
+  parts: [{ type: "agent-action", name: "ask_user_questions", data: { questions: [{ id: "q-0", question: "How should categories look?", multiSelect: false,
+    options: [{ id: "o0", label: "Filter tabs (Recommended)" }, { id: "o1", label: "Grouped sections" }] }] } }],
+};
+
+test("v0: a chat is a thread; a finished turn's reply is read", async (t) => {
+  const { tools } = v0(null);
+  const { adapter } = await harness(t, "v0", tools, { sse: true });
+  const [item] = await adapter.list();
+  assert.equal(item!.title, "10and2 spike to-do");
+  assert.equal(item!.group, "v0");
+  // The newest message is the user's, with no answer yet: v0 hasn't started it.
+  assert.equal(item!.status, "running");
+  assert.equal((await adapter.report("c1")).text, "The to-do list is built as a single page.");
+  assert.deepEqual(adapter.places().map((p) => p.name), ["v0"]);
+});
+
+test("v0: its question comes with its options; a tap on one answers it with that label", async (t) => {
+  const { tools } = v0(questions);
+  const { adapter, fake } = await harness(t, "v0", tools);
+  const [item] = await adapter.list();
+  assert.equal(item!.status, "waiting");
+  assert.equal(item!.questionKind, "input");
+  const report = await adapter.report("c1");
+  assert.deepEqual(report.choices, ["Filter tabs (Recommended)", "Grouped sections"]);
+  assert.equal(report.question, "v0 asks: How should categories look? (Filter tabs (Recommended), Grouped sections)");
+  assert.deepEqual(await adapter.execute({ kind: "follow_up", itemId: "c1", message: "Filter tabs (Recommended)", questionId: "a2" }, "k1"), { ok: true });
+  assert.deepEqual(fake.calls.find((c) => c.name === "messages.resolveAsync")?.args, { chatId: "c1", task: { type: "answered-questions",
+    answers: [{ questionId: "q-0", questionText: "How should categories look?", selectedLabels: ["Filter tabs (Recommended)"] }] } });
+  assert.deepEqual(answerTo({ id: "q", question: "?", options: ["Filter tabs (Recommended)", "Grouped sections"], multiSelect: false }, "grouped sections, I think"),
+    { questionId: "q", questionText: "?", selectedLabels: ["Grouped sections"] });
+  assert.deepEqual(answerTo({ id: "q", question: "?", options: ["A", "B"], multiSelect: false }, "neither, use colours"),
+    { questionId: "q", questionText: "?", selectedLabels: [], customText: "neither, use colours" });
+});
+
+test("v0: a plan goes ahead on a yes, and other words ask for changes", async (t) => {
+  const plan = { ...questions, parts: [{ type: "agent-action", name: "exit_plan_mode", data: { plan: "# Plan", summary: "- Add four fixed categories." } }] };
+  const { tools } = v0(plan);
+  const { adapter, fake } = await harness(t, "v0", tools);
+  assert.equal((await adapter.report("c1")).question, "v0 has a plan ready and asks whether to go ahead with it: - Add four fixed categories.");
+  await adapter.execute({ kind: "follow_up", itemId: "c1", message: "Sounds good" }, "k1");
+  await adapter.execute({ kind: "follow_up", itemId: "c1", message: "Make it five categories" }, "k2");
+  const tasks = fake.calls.filter((c) => c.name === "messages.resolveAsync").map((c) => c.args.task);
+  assert.deepEqual(tasks, [{ type: "plan-exit-response", status: "approved", content: "Sounds good" }, { type: "plan-exit-response", status: "request-changes", content: "Make it five categories" }]);
+});
+
+test("v0: a permission is answered only in v0, and a follow-up while it works is refused", async (t) => {
+  const permission = { ...questions, parts: [{ type: "tool-call", suggestedPermissions: [{ type: "ALLOW_DYNAMIC_TOOL_STRICT" }] }] };
+  for (const [last, why] of [[permission, /answered in v0/], [{ ...questions, finishReason: null, parts: [] }, /still working/]] as const) {
+    const { tools } = v0(last);
+    const { adapter, fake } = await harness(t, "v0", tools);
+    const r = await adapter.execute({ kind: "follow_up", itemId: "c1", message: "Go on" }, "k");
+    assert.equal(r.ok, false);
+    assert.match(r.ok === false ? r.error : "", why);
+    assert.equal(fake.calls.some((c) => c.name.startsWith("messages.send") || c.name.startsWith("messages.resolve")), false);
+  }
+});
+
+test("v0: new work is a private chat, titled as the brain titled it", async (t) => {
+  const { tools } = v0(null);
+  const { adapter, fake } = await harness(t, "v0", tools);
+  assert.deepEqual(await adapter.execute({ kind: "start_work", placeId: "v0", title: "Recipe box", message: "A recipe box.", profile: build }, "s"), { ok: true, itemId: "c2" });
+  assert.deepEqual(fake.calls.find((c) => c.name === "chats.createAsync")?.args, { message: "A recipe box.", privacy: "private", title: "Recipe box" });
+});
+
+test("signed out, a builder's threads stay as last read and each action says how to sign in again", async (t) => {
+  const { tools } = v0({ id: "a3", role: "assistant", content: "Done.", createdAt: "2026-11-29T11:00:00.000Z", finishReason: "stop", parts: [] });
+  const { adapter, fake } = await harness(t, "v0", tools);
+  fake.expireAll(); fake.refuseRefresh();
+  await adapter.poll();
+  assert.equal(adapter.connected(), false);
+  assert.equal((await adapter.list()).length, 1);
+  const r = await adapter.execute({ kind: "follow_up", itemId: "c1", message: "More." }, "k");
+  assert.match(r.ok === false ? r.error : "", /signed out of v0\. Run 10and2 v0 login/);
+});

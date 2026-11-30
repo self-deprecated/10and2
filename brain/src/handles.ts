@@ -210,15 +210,19 @@ export function keyWords(s: string, one = false): string[] {
 
 
 /**
- * Whether `said` names this thread rather than another whose name contains it: "Agent Reel Dashboard says…" mentions
- * "Agent Reel Dashboard", not "Agent Reel". When in doubt it says no, which only keeps a reply as news.
+ * Whether `said` names this thread rather than another whose name better explains the same words:
+ * "Agent Reel Dashboard says…" mentions "Agent Reel Dashboard", not "Agent Reel";
+ * "Debug flag 15:51 UTC" mentions "Debug flag 15:51 UTC", not "Debug flag 15:19 UTC".
+ * When in doubt it says no, which only keeps a reply as news.
  */
 export function mentionsThread(said: string, name: string, others: string[]): boolean {
   if (!mentions(said, name)) return false;
-  const mine = new Set(keyWords(name, true));
+  const heard = new Set(keyWords(said, true));
+  const mine = keyWords(name, true).filter((w) => heard.has(w));
   return !others.some((o) => {
-    const theirs = keyWords(o, true);
-    return theirs.length > mine.size && [...mine].every((w) => theirs.includes(w)) && mentions(said, o);
+    if (sayKey(o) === sayKey(name) || !mentions(said, o)) return false;
+    const theirs = new Set(keyWords(o, true).filter((w) => heard.has(w)));
+    return theirs.size > mine.length && mine.every((w) => theirs.has(w));
   });
 }
 
@@ -235,8 +239,17 @@ const STEERING = new Set(
  * the dock off" tells both, while "A, B and C finished." and "Next up is C." tell none. When in doubt it says no, which
  * only means the thread's summary may be told again.
  */
+/** A question sentence that reports what a thread is asking ("API asks: should it merge now?"), not a steering or first-person question. */
+const REPORTS_QUESTION = /\b(?:asks|asking|asked|wants to know|is wondering|waiting (?:on|for)|needs (?:a |your )?(?:decision|ok|okay|answer|input))\b/i;
+const STEERING_QUESTION = /^(?:(?:i|we)(?:(?:'|\u2019)(?:m|re|ve|d|ll)|\s+(?:am|was|were|want|wanna|wonder|have|need|think))|(?:should|shall|would|could|can|do|did|will|want)\s+(?:i|we|you|me))\b/i;
+
 export function tellsAbout(said: string, name: string, group: string, others: string[]): boolean {
-  if (said.trim().endsWith("?") || !mentionsThread(said, name, others)) return false;
+  const trimmed = said.trim();
+  if ((trimmed.endsWith("?") && (STEERING_QUESTION.test(trimmed) || !REPORTS_QUESTION.test(trimmed))) || !mentionsThread(said, name, others)) return false;
+  const project = new Set(keyWords(group, true));
+  // A thread named only by its project's words isn't said by "in <project>", which goes with another thread's name.
+  const place = norm(group.split(",")[0] ?? "");
+  if (place && keyWords(name, true).every((w) => project.has(w)) && !mentionsThread(` ${norm(said)} `.split(` in ${place} `).join(" "), name, others)) return false;
   const tokens = digits(norm(said).split(" ").filter(Boolean), true).filter((w) => (w.length > 1 || /^\d$/.test(w)) && !STOP.has(w)).map(stem);
   // Where a name is said: the start of the run of words that has most of it, so "Fix login redirect … Update login
   // screen" finds each name where it is, not at the first "login".
@@ -252,8 +265,11 @@ export function tellsAbout(said: string, name: string, group: string, others: st
     return best;
   };
   const from = at(name);
-  const named = others.filter((o) => sayKey(o) !== sayKey(name) && mentionsThread(said, o, others));
-  const known = new Set([...keyWords(name, true), ...keyWords(group, true)]);
+  const known = new Set([...keyWords(name, true), ...project]);
+  // A name whose every word is the project's isn't another thread said: on 25 November a thread named only by its
+  // project's word cut every "…, in <project> on Lattice, …" short, and no rundown slot was heard. One that has a word
+  // of its own is ("Onboarding Copy" after "Driver Onboarding", in driver), though this thread's name has that word too.
+  const named = others.filter((o) => sayKey(o) !== sayKey(name) && !keyWords(o, true).every((w) => project.has(w)) && mentionsThread(said, o, others));
   const about = tokens.slice(named.length ? from : 0, Math.min(tokens.length, ...named.map(at).filter((i) => i > from)));
   return new Set(about.filter((t) => !known.has(t) && !STEERING.has(t))).size >= 2;
 }

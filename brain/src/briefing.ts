@@ -100,6 +100,11 @@ export const LOOKING_MS = 10 * 60_000;
 export const STALE_MS = 2 * 86_400_000;
 /** States that wait on the user: what Home counts as needing them, and the only ones with a question (`ask`). */
 export const ASKS = new Set(["needs_decision", "blocked"]);
+/**
+ * Whether Home counts a card's thread as needing the user, by the phones' own rule (iOS `Display.badge`, Android
+ * `Display.kt`): not at work, and the work system holds a prompt open or the card waits on the user.
+ */
+export const homeNeedsYou = (c: Pick<BriefCard, "state" | "status">) => c.status !== "running" && (c.status === "waiting" || ASKS.has(c.state));
 /** States held for the user that never go stale by age: a result not yet applied, and work under way. */
 const HELD = new Set(["ready_to_apply", "running"]);
 

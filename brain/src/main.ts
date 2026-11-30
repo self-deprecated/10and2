@@ -3,16 +3,19 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { loadConfig } from "./config.ts";
-import { READINGS_KEPT_MS, Store } from "./store.ts";
+import { DICTATE_BATCH_KEPT_MS, READINGS_KEPT_MS, Store } from "./store.ts";
 import { RemoteAdapter } from "./connectors.ts";
 import { Machines } from "./machines.ts";
 import { makeLlm, type Llm, type Used } from "./llm.ts";
 import { COST_DAYS, dayOf, recorder, type Op } from "./spend.ts";
 import { syncVisits } from "./reads.ts";
 import { modelRewriter } from "./reading.ts";
-import { openAiSpeech, Speech } from "./voice/speech.ts";
+import { openAiSpeech, SESSION_MS, Speech, withElevenLabs, type SpeechUsed } from "./voice/speech.ts";
+import { elevenLabsHasCredits, elevenLabsSpeech } from "./voice/elevenlabs.ts";
+import { ELEVEN_READER } from "./models.ts";
 import { modelClassifier, modelOpener } from "./briefing.ts";
 import { modelBriefingWriter } from "./briefing-reading.ts";
+import { modelRouter, modelSplitter } from "./dictate-split.ts";
 import { modelTitler } from "./titles.ts";
 import { modelPurposer } from "./purposes.ts";
 import { modelJudge, modelReader, rulesAI } from "./reader.ts";
@@ -68,9 +71,21 @@ const recordings = new Recordings(files, { days: cfg.recordingDays, maxMb: cfg.r
 // Replies read aloud: their audio next to the database, and their prepared text for a month.
 // The engine is DRIVER_TTS_MODEL (Lattice reads no Ops settings); the Realtime one encodes with aac.wasm.
 const reader = { openSocket: nodeSocket, aac: new WebAssembly.Module(readFileSync(new URL("./voice/aac/aac.wasm", import.meta.url))) };
-const speech = new Speech(files, { synthesize: openAiSpeech(cfg.apiKey, (u) => spent({ op: "speech", ...u }), reader), engine: () => cfg.ttsModel, days: cfg.speechDays, maxMb: cfg.speechMaxMb, log });
+// With ELEVENLABS_API_KEY, ElevenLabs reads while its credits last, one engine a listening session (reading-engine.md, S1).
+const speechSpent = (u: SpeechUsed) => spent({ op: "speech", ...u });
+const speech = new Speech(files, {
+  synthesize: withElevenLabs(openAiSpeech(cfg.apiKey, speechSpent, reader), cfg.elevenLabsKey ? elevenLabsSpeech(cfg.elevenLabsKey, reader.aac, speechSpent) : null),
+  engine: () => cfg.ttsModel,
+  prefer: cfg.elevenLabsKey ? { engine: ELEVEN_READER, available: () => elevenLabsHasCredits(cfg.elevenLabsKey, log) } : undefined,
+  affinityMs: SESSION_MS,
+  days: cfg.speechDays, maxMb: cfg.speechMaxMb, log,
+});
 // Old recordings and audio go now and every hour, whatever else the brain is doing.
-const prune = () => void Promise.all([recordings.prune(), speech.prune(), Promise.resolve().then(() => store.pruneCosts(dayOf(Date.now() - COST_DAYS * 86_400_000)))]);
+// Dictated threads (dictate-split.ts) go after 14 days untouched, as reads already stop showing them.
+const prune = () => void Promise.all([recordings.prune(), speech.prune(), Promise.resolve().then(() => {
+  store.pruneCosts(dayOf(Date.now() - COST_DAYS * 86_400_000));
+  store.pruneDictateBatches(Date.now() - DICTATE_BATCH_KEPT_MS);
+})]);
 prune();
 setInterval(prune, 3600_000).unref();
 /** What the real brain and every demo world have in common. */
@@ -138,7 +153,8 @@ if (cfg.demo === "only") {
     void syncVisits({ adapter, briefing, store, log });
   }, 3600_000).unref();
   store.forgetReadings(Date.now() - READINGS_KEPT_MS);
-  deps = { ...common, connectors, adapter, briefing, proposals, store, conversations, waits, hangups, flags: flagsIn("flags", store), refresh: () => briefing.refresh(), ringer, engine };
+  deps = { ...common, connectors, adapter, briefing, proposals, store, conversations, waits, hangups, flags: flagsIn("flags", store), refresh: () => briefing.refresh(), ringer, engine,
+    dictate: { route: modelRouter(spending("dictate_route"), cfg.openerModel), split: modelSplitter(spending("dictate_split"), cfg.openerModel) } };
   closeWork = () => adapter.close();
 }
 const server = startServer(cfg, deps, demo);

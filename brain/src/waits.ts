@@ -49,6 +49,14 @@ export type Outcome = "finished" | "failed" | "question" | "never started" | "ti
  * Stage 3.8: `deadline`, the instant a deadline falls (with `only: "trouble"`, so 3.6's code reads it as a trouble watch
  * of that length); `checkIn`, the instant a check-in falls. Each is fixed when made: a flight moves the clock, not it.
  */
+/** Ping-Pong (`loop` archetype) playback preference persisted on a wait so Hold → Auto-Play survives restarts. */
+export type LoopMode = {
+  playback: "read" | "point_by_point" | "talk";
+  longFallback?: "read" | "point_by_point" | "talk";
+  longParagraphs?: number;
+  skillId?: string;
+};
+
 export type Mode = {
   until?: "all";
   only?: "failed" | "trouble";
@@ -68,6 +76,8 @@ export type Mode = {
    * code ignores it (it rings, having no hold-backs).
    */
   anyway?: true;
+  /** Ping-Pong single-thread loop: auto-play clean finishes/questions in Read or Point by Point, fall back to Talk on errors. */
+  loop?: LoopMode;
 };
 
 /** When a thread's watch ends: its deadline or check-in (stage 3.8), else its own start plus the rule's length. */
@@ -109,6 +119,12 @@ export type Watched = {
   sawRunning: boolean;
   /** It was idle with subagents working when the wait began: it replies once they report back, so no start grace. */
   patient?: boolean;
+  /**
+   * Armed by hand on a thread that wasn't working (the app's Watch Strip, `POST /api/rules` with `allowIdle`): it waits
+   * for the thread's next reply, from its last (`since`), so it never ends as "never started". Older code reads it as a
+   * plain watch, which may end so after 3 minutes.
+   */
+  preArmed?: true;
   /** The open question the user has already heard: still being open isn't news. */
   heardQuestion?: string | null;
   /**
@@ -225,7 +241,7 @@ export function settle(w: Watched, item: WorkItem | undefined, startedAt: number
   if (!running && (w.sawRunning || (item.lastRunAt != null && Date.parse(item.lastRunAt) > w.since))) return item.status === "failed" || item.status === "cancelled" ? "failed" : "finished";
   const elapsed = now - (w.startedAt ?? startedAt);
   if (elapsed > life.watchMs) return "timed out";
-  if (!running && !w.sawRunning && !w.patient && elapsed > life.graceMs) return "never started";
+  if (!running && !w.sawRunning && !w.patient && !w.preArmed && elapsed > life.graceMs) return "never started";
   return null;
 }
 
@@ -297,7 +313,7 @@ const thread = (i: unknown) => record(i) && typeof i.itemId === "string" && type
  */
 function unwatchable(w: Wait): string | null {
   const bad = w.items.findIndex((i) => !(thread(i) && finite(i.since) && typeof i.sawRunning === "boolean" && (i.startedAt === undefined || finite(i.startedAt))
-    && (i.patient === undefined || typeof i.patient === "boolean") && (i.heardQuestion === undefined || i.heardQuestion === null || typeof i.heardQuestion === "string")
+    && (i.patient === undefined || typeof i.patient === "boolean") && (i.preArmed === undefined || i.preArmed === true) && (i.heardQuestion === undefined || i.heardQuestion === null || typeof i.heardQuestion === "string")
     && (i.asked === undefined || typeof i.asked === "boolean") && (i.sentAt === undefined || finite(i.sentAt)) && (i.unreadSince === undefined || finite(i.unreadSince))
     && (i.read === undefined || (record(i.read) && finite(i.read.runAt) && typeof i.read.readable === "boolean" && (i.read.checks === null || record(i.read.checks))))));
   if (bad >= 0) return `its thread ${bad + 1} isn't one`;
@@ -313,6 +329,13 @@ function unwatchable(w: Wait): string | null {
 const clockTime = (x: unknown) => typeof x === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(x);
 const localDate = (x: unknown) => typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x);
 
+const LOOP_PLAYBACKS: unknown[] = ["read", "point_by_point", "talk"];
+const validLoop = (l: unknown): l is LoopMode =>
+  record(l) && LOOP_PLAYBACKS.includes(l.playback)
+  && (l.longFallback === undefined || LOOP_PLAYBACKS.includes(l.longFallback))
+  && (l.longParagraphs === undefined || (finite(l.longParagraphs) && (l.longParagraphs as number) >= 2 && (l.longParagraphs as number) <= 30))
+  && (l.skillId === undefined || typeof l.skillId === "string");
+
 /** A mode this version reads (stage 3.6). */
 function validMode(m: unknown): m is Mode {
   if (!record(m)) return false;
@@ -320,7 +343,8 @@ function validMode(m: unknown): m is Mode {
   return (m.until === undefined || m.until === "all") && (m.only === undefined || m.only === "failed" || m.only === "trouble")
     && (nb === undefined || (record(nb) && localDate(nb.date) && clockTime(nb.time))) && (m.hours === undefined || (finite(m.hours) && (m.hours as number) > 0))
     && (m.notify === undefined || m.notify === true) && (m.modal === undefined || m.modal === true) && (m.deadline === undefined || finite(m.deadline)) && (m.checkIn === undefined || finite(m.checkIn))
-    && (m.tests === undefined || m.tests === true);
+    && (m.tests === undefined || m.tests === true) && (m.anyway === undefined || m.anyway === true)
+    && (m.loop === undefined || validLoop(m.loop));
 }
 
 export class Waits {
@@ -395,12 +419,12 @@ export class Waits {
    */
   start(
     conversationId: string,
-    items: { item: WorkItem; handle: string; since?: number; patient?: boolean; heardQuestion?: string | null; asked?: boolean; sentAt?: number | null }[],
+    items: { item: WorkItem; handle: string; since?: number; patient?: boolean; heardQuestion?: string | null; asked?: boolean; sentAt?: number | null; preArmed?: boolean }[],
     opts: { label?: string; auto?: boolean; via?: Made["via"]; watchMs?: number; mode?: Mode } = {},
     now = this.clock.now(),
   ): Wait {
-    const watched = items.map(({ item, handle, since, patient, heardQuestion, asked, sentAt }) => ({
-      itemId: item.id, handle, since: since ?? now, sawRunning: item.status === "running", patient, heardQuestion, ...(asked !== undefined ? { asked } : {}),
+    const watched = items.map(({ item, handle, since, patient, heardQuestion, asked, sentAt, preArmed }) => ({
+      itemId: item.id, handle, since: since ?? now, sawRunning: item.status === "running", patient, heardQuestion, ...(asked !== undefined ? { asked } : {}), ...(preArmed ? { preArmed: true as const } : {}),
       ...(sentAt != null && opts.mode?.tests ? { sentAt } : {}),
     }));
     const handle = watched.length === 1 ? watched[0].handle : (opts.label ?? `${watched.length} threads`);
@@ -478,7 +502,7 @@ export class Waits {
       for (const i of w.items) {
         const start = i.startedAt ?? w.startedAt;
         // A check-in's threads aren't looked at before its time (stage 3.8): no start grace.
-        if (!i.sawRunning && !i.patient && w.mode?.checkIn === undefined) times.push(start + life.graceMs + 1);
+        if (!i.sawRunning && !i.patient && !i.preArmed && w.mode?.checkIn === undefined) times.push(start + life.graceMs + 1);
         times.push(endOf(w, i, life) + 1);
       }
       // A check-in still unlisted once its news would be stale is dropped then (`check`).

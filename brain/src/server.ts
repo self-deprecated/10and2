@@ -16,23 +16,25 @@ import { TAP, type KeptReply, type Proposal, type Seen, type Store } from "./sto
 import { markRead, newReplies, syncVisits } from "./reads.ts";
 import { WatchedReplies } from "./updates.ts";
 import { docIdOf, inRange, masked, pastReplies, prepare, prepareDocument, prepareReply, type DocumentsReading, type ReadingStyle } from "./reading.ts";
-import { BRIEFING_ITEM, briefingHeard, prepareBriefing, type BriefingWriter } from "./briefing-reading.ts";
+import { BRIEFING_ITEM, briefingHeard, prepareBriefing, prepareReplyWalkReading, replyWalkHeard, type BriefingWriter } from "./briefing-reading.ts";
+import { chunkReply } from "./walk.ts";
+import { accountLetThrough, accountScope, firewallOf, LET_THROUGH_KEY, loadModes, MODE_SCOPES, modesNow, openModes, popTo, saveModes, SCOPE_KEY } from "./modes.ts";
 import { briefingReadings } from "./brief-me.ts";
 import { REALTIME_READER } from "./models.ts";
 import { CONVERSATION_VOICES, READING_VOICES, REALTIME_READING_VOICES } from "./voice/voices.ts";
 import { isReadingOff, type Speech } from "./voice/speech.ts";
-import { awaitingSubagents, holdAfter, namedItems, recordNames, setNotify, setStar, type ToolDeps, type Watched } from "./voice/tools.ts";
+import { awaitingSubagents, holdAfter, keptListed, namedItems, recordNames, setNotify, setStar, type ToolDeps, type Watched } from "./voice/tools.ts";
 import { followNewFrom, followNewOf, isNotify, notifyOf, setFollowNew } from "./follow.ts";
 import { NOT_FROM_NOTE } from "./levels.ts";
 import { wakeWordOf } from "./voice/wakeWord.ts";
-import { newThreadPromptOf, threadNamesOf, type NewThreadPrompt, type ThreadNames } from "./voice/prompts.ts";
+import { callBackHangUpOf, newThreadPromptOf, threadNamesOf, type CallBackHangUp, type NewThreadPrompt, type ThreadNames } from "./voice/prompts.ts";
 import { attachSession, createWebRtcSession, type LiveConn, type OpenSocket } from "./voice/live.ts";
 import { ROLL_LATE } from "./voice/endPolicy.ts";
 import { endsCall, type EndReason } from "./voice/endReason.ts";
 import type { Hangups } from "./voice/hangups.ts";
 import type { Recordings } from "./voice/recording.ts";
 import type { Flags } from "./flags.ts";
-import { buildSessionConfig, heldTold, speaksFirst, VoiceSession, type Conversations, type Greeting, type KeptDraft, type Opening, type OpeningNews, type ReadOut } from "./voice/session.ts";
+import { buildSessionConfig, heldTold, resolveStartupPolicy, VoiceSession, type Conversations, type Greeting, type KeptDraft, type Opening, type OpeningNews, type ReadOut } from "./voice/session.ts";
 import { CallView, type CallRecord } from "./voice/callview.ts";
 import { describe, spokenHost } from "./util.ts";
 import { LET_RUN, NO_LONGER as HELD_NO_LONGER, toldNo } from "./held-lines.ts";
@@ -43,11 +45,11 @@ import { newThreadDefaultsOf, placeParts, spokenPlaces, type NewThreadDefaults }
 import { codingModels } from "./thread-models.ts";
 import type { ConsentHolder, Props } from "./analytics.ts";
 import { recentDrives, summarize, summaryText } from "./drives.ts";
-import { assemble, dictatedParts, DRAFT_MAX, draftStateOf, isNewThread, mentionedPlaces, newThreadName, parseDraft, parseNewThread, placedTarget, REPLY_PARTS_MAX, tappedReplies, tappedReply, tappedWords, wordCount, type Draft, type NewThread } from "./drafts.ts";
-import { ANSWERED as ANSWERED_NOTE, approvedOf, confirmOf, MOVED_ON, parseUntil, placeOptions, READBACK_ALL, tapVia, trackChange, WRITE_OFFLINE, type ConfirmLevels, type KeepReplies, type TapAction } from "./proposals.ts";
+import { assemble, dictatedParts, DRAFT_MAX, draftStateOf, isNewThread, mentionedPlaces, newThreadName, newThreadTarget, parseDraft, parseNewThread, placedTarget, REPLY_PARTS_MAX, tappedReplies, tappedReply, tappedWords, wordCount, type Draft, type NewThread } from "./drafts.ts";
+import { ANSWERED as ANSWERED_NOTE, approvedOf, confirmOf, MOVED_ON, parseUntil, placeOptions, READBACK_ALL, RETRY_MS, tapVia, trackChange, WRITE_OFFLINE, type ConfirmLevels, type KeepReplies, type TapAction } from "./proposals.ts";
 import { accessLine } from "./later-lines.ts";
 import { SHOWN, timeline, timelineQuery } from "./timeline.ts";
-import { merge, ownOf, parseOwn, STORE_KEY as VOCABULARY_KEY } from "./vocabulary.ts";
+import { vocabularyRoute } from "./vocabulary.ts";
 import type { RecordSpend } from "./spend.ts";
 import { keepsThroughStop, TEST_RING, TEST_RING_IN_MS, type PhoneInput, type Ringer } from "./ring.ts";
 import type { Choices, Engine } from "./engine.ts";
@@ -55,11 +57,17 @@ import type { Boards } from "./board.ts";
 import { armable, CARD, SHEET, SIRI_NOTES_OFF, WHENS } from "./watch-card.ts";
 import { helloNews, notWrittenLine, type ReachOut } from "./reach.ts";
 import { headOf } from "./rules.ts";
-import type { Wait } from "./waits.ts";
+import { AUTO_PREFIX, checkSpec, parseRule, RULE_OPTIONS, specFromSheet, type SpecContext } from "./automations.ts";
+import type { LoopMode, Wait } from "./waits.ts";
 import { spokenLength, validZone } from "./zone.ts";
 import { confirmUnder, privacyFrom, privacyOf, setPrivacy } from "./privacy.ts";
 import { isAt, NO_LONGER_WAITING, type At } from "./faceid.ts";
 import { rulesRoute } from "./rules-routes.ts";
+import { batchProject, DICTATE_AT_ONCE, DICTATION_MAX, routeDictation, selected as batchSelected, splitGishgallop, type BatchItem, type DictateBatch, type DictateModel, type RouteThread } from "./dictate-split.ts";
+import { claimItems, settleItem, stalled, type StartOutcome } from "./dictate-items.ts";
+import { cleanTitle } from "./titles.ts";
+import { skillsRoute } from "./skills-routes.ts";
+import { preferencesRoute } from "./preferences.ts";
 
 /**
  * What a 503 says while the reading voice is switched off (settings `readingEngine`): the phone reads it in its own
@@ -91,6 +99,11 @@ export type ServerDeps = ToolDeps & {
   keepCallAudio?: () => boolean;
   /** Writes the moments the user flags in a call ("debug this") for review. */
   flags?: Flags;
+  /**
+   * The models a dictation outside a call is routed and split with (dictate-split.ts): on Lattice the account's own
+   * key, in the cloud while it can pay and is within its budget. Without them, it's worked out in code.
+   */
+  dictate?: { route?: DictateModel; split?: DictateModel };
   /** Creates the GPT-Live session; tests swap in a fake. */
   createSession?: typeof createWebRtcSession;
   /** Attaches the sideband to a session that exists (after a restart, `reattach`); tests swap in a fake. */
@@ -163,6 +176,8 @@ type Api = {
   close(): Promise<void>;
 };
 
+/** A spec naming a thread that isn't one of the caller's open threads (automations.ts `checkSpec`). */
+const GONE = "That thread isn't open any more.";
 /** Room for a dictated reply (drafts.ts `DRAFT_MAX`) alongside the SDP offer. */
 const MAX_BODY = 128 * 1024;
 const CONVERSATION_ID = /^[\w-]{8,64}$/;
@@ -176,7 +191,7 @@ const USAGE_DAYS = 30;
  */
 const REJOIN_MS = 30 * 60_000;
 /** How long a refresh may hold the request before the caller gets the briefing as it stands. */
-const REFRESH_WAIT_MS = 20_000;
+const REFRESH_WAIT_MS = 10_000;
 /** How long bringing the briefing up to date (`Briefing.catchUp`, no model call) may hold a call's start. */
 const CATCH_UP_MS = 3_000;
 
@@ -329,8 +344,13 @@ function phoneInputOf(body: any, install: string | null, token: string | null): 
   };
 }
 
-/** How Driver opens a new call (the phone's setting, `Greeting`): "hello" unless the phone asks for "news" (21 November). */
-const greetingOf = (body: any): Greeting => (body.greeting === "news" ? "news" : "hello");
+/**
+ * How Driver opens a call the user started, new or rejoined (the phone's setting, `Greeting`): "hello" unless the phone
+ * asks for "news" (21 November) or "silent" (Tone only, 28 November); an older phone, or anything else, "hello".
+ */
+const greetingOf = (body: any): Greeting => (body.greeting === "news" || body.greeting === "silent" ? body.greeting : "hello");
+/** Whether a short hello says there's untold news (the phone's `announceNewsOnStart`); an older phone sends none: as before, it does. */
+const announceOf = (body: any): boolean => body.announceNewsOnStart !== false && body.announceNewsOnStart !== "false";
 
 /** The most kept replies one Send all sends. */
 const SEND_ALL_MAX = 50;
@@ -410,10 +430,12 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   // The engine tells a fact in the live call through its own arrival queue (engine.ts `LiveCall`).
   deps.engine?.useCall(() => {
     const a = active;
-    return a ? { conversationId: a.conversationId, tell: (f, said) => a.session.tellFact(f, said) } : null;
+    return a ? { conversationId: a.conversationId, tell: (f, said, back) => a.session.tellFact(f, said, back) } : null;
   });
   /** Threads watched during a call that rolled over, for its next session (only a `resume` takes them). */
   const carried = new Map<string, Watched[]>();
+  /** Conversations started waiting for the user (Tone only / speak-first off) where they haven't spoken yet: a reconnect (`resume`) keeps the gate. */
+  const awaitingUser = new Set<string>();
   let stops = 0;
 
   /**
@@ -442,6 +464,12 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   const fresh = (u: Untold | undefined) => !!u?.replies.length && Date.now() - u.at <= UNTOLD_MS;
   for (const [id, u] of untold) if (!fresh(u)) dropUntold(id);
 
+  /** An answer to the phone, with where the user is in the modes that nest when any is open (`modes`, contracts §3). */
+  const withModes = (body: object) => {
+    const v = modesNow(deps.store).view;
+    return v.frames.length ? { ...body, modes: v } : body;
+  };
+
   /**
    * A new conversation, a reconnect, a reopened one, or the call-back for a finished wait. A call-back's `created`
    * runs once its session exists: only then is the wait used up, so a call-back that fails to start loses nothing.
@@ -462,7 +490,9 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // engine: its call-back is stage 1's, its wait's own news, and nothing else's.
     let untoldNews: ReachOut[] = [];
     if (mode === "callback" && deps.engine) {
-      const news = await deps.engine.callBack(reachOut);
+      // While a mode is open (modes.ts), a call-back tells the news it was opened for and what's in the mode, not other
+      // threads': those stay untold, held by the call's firewall until the user leaves the mode.
+      const news = inMode(await deps.engine.callBack(reachOut), reachOut);
       // An offline call's missed-call Call back opens the conversation it rang (`rangFor`).
       const own = reachOut ? (news?.[0].rangFor ?? news?.[0].conversationId) : undefined;
       const ready = own ? deps.waits.get(own) : null;
@@ -486,7 +516,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       const told = w.replies;
       // A call-back's other untold news, each fact once: what isn't the wait's own.
       const mine = new Set(untoldNews.length ? (deps.engine?.factsOf(w) ?? []) : []);
-      const rest = untoldNews.filter((r) => !mine.has(r.key));
+      // While a mode is open (modes.ts), news about other threads isn't told with the call-back: it stays untold, so it
+      // reaches the call later, where the firewall holds it until the user leaves the mode.
+      const wall = firewallOf(deps.store);
+      const rest = untoldNews.filter((r) => !mine.has(r.key) && (!wall || wall.scope.has(r.news.itemId) || w.items.some((i) => i.itemId === r.news.itemId)));
       // How long it watched a thread still working, and how many of its threads are done when it waited for all (3.6).
       const waited = spokenLength(headOf(w).lifetime.watchMs);
       const all = w.mode?.until === "all" && !w.mode.only && w.items.length > 1 ? { done: told.filter((r) => r.outcome === "finished").length, total: w.items.length } : undefined;
@@ -547,29 +580,46 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       return { conversationId: recent, ...await withNews({ kind: "rejoin" }, recent) };
     }
     if (joined) return { conversationId: null, ...await withNews({ kind: "new" }) };
+    // A call-back with nothing left to tell, in a conversation with nothing said yet (a watch made by hand, `watch-…`):
+    // opened as a new call, Driver speaking first, not carried on in silence (22 November).
+    if (mode === "callback" && !deps.store.conversation(conversationId)) return { conversationId, ...await withNews({ kind: "new" }, conversationId) };
     return { conversationId, open: { kind: mode === "continue" || mode === "callback" ? "continue" : "resume" } };
   }
 
   /**
    * What hearing an opening's news marks, once the voice has said it in full (`VoiceSession.expect`), in the conversation
    * the call is in (a new call's is made after its opening). `quiet`: the quiet opening's, told only by what's said once
-   * the user has spoken.
+   * the user asks about it (`VoiceSession.armQuiet`); `held`, its holds' lines.
    */
-  type Heard = { handle: string; itemId?: string; at?: string; said: (conversationId: string) => void; quiet?: true };
+  type Heard = { handle: string; itemId?: string; at?: string; said: (conversationId: string) => void; quiet?: true; after?: true; held?: string[] };
 
   /**
    * The engine's untold news a call the voice opens tells first (stage 2b; Fable's 2b topic 3), read now: the first three
    * in full, the rest counted; each told only once it's said (`heard`, the voice's `expect` proof, as a call-back's), so
    * what's counted, or not said, opens the next call until its 24 hours. None without an engine.
    */
-  async function untoldNews(conversationId: string | null): Promise<{ news: OpeningNews; heard: Heard[] } | null> {
-    const all = await deps.engine?.openingNews().catch((e) => (deps.log(`engine: couldn't read the untold news (${describe(e)})`), [])) ?? [];
+  /**
+   * The news a call opens with while a mode is open and live (modes.ts): the reach-out it was opened for (`own`), and
+   * what's about the mode's threads; the rest stays untold for the firewall to hold.
+   */
+  function inMode<T extends ReachOut[] | null>(news: T, own: string | null = null): T {
+    const wall = firewallOf(deps.store);
+    if (!wall || !news) return news;
+    return news.filter((r) => r.key === own || wall.scope.has(r.news.itemId)) as T;
+  }
+
+  async function untoldNews(conversationId: string | null, scoped = false): Promise<{ news: OpeningNews; heard: Heard[] } | null> {
+    const read = await deps.engine?.openingNews().catch((e) => (deps.log(`engine: couldn't read the untold news (${describe(e)})`), [])) ?? [];
+    // A rejoined call carries on the modes as they were (a brand-new one parks them): its news is the mode's.
+    const all = scoped ? inMode(read) : read;
     if (!all.length) return null;
     const shown = all.slice(0, 3);
     const parts = await Promise.all(shown.map((r) => newsReplies(conversationId ?? "", r)));
     const items = shown.map((r, i) => ({ replies: parts[i].map((x) => x.reply), why: deps.engine!.whyOf(r), question: r.kind === "question", handle: r.news.handle }));
     const heard = shown.map((r, i): Heard => ({
       handle: r.news.handle,
+      // Its hold's lines, which a call that keeps the news says only once it's asked (`VoiceSession.armQuiet`).
+      held: items[i].replies.flatMap((x) => (x.held ? [x.held] : [])),
       ...(r.kind !== "offline" ? { itemId: r.news.itemId } : {}),
       ...(r.news.seen.runAt ? { at: new Date(r.news.seen.runAt).toISOString() } : {}),
       said: (heardIn) => {
@@ -590,7 +640,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
 
   /** A new or rejoined call's opening with the untold news it tells first, if there's any (`untoldNews`). */
   async function withNews(open: Extract<Opening, { kind: "new" | "rejoin" }>, conversationId: string | null = null): Promise<{ open: Opening; heard?: Heard[] }> {
-    const told = await untoldNews(conversationId);
+    const told = await untoldNews(conversationId, open.kind === "rejoin");
     return told ? { open: { ...open, news: told.news }, heard: told.heard } : { open };
   }
 
@@ -760,6 +810,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     return pending.replies.filter((r) => !r.reply.unread).map((r) => ({
       handle: r.handle,
       itemId: r.itemId,
+      ...(r.reply.held ? { held: [r.reply.held] } : {}),
       ...(r.seen.runAt ? { at: new Date(r.seen.runAt).toISOString() } : {}),
       said: () => {
         if (untold.get(conversationId) !== pending || !pending.replies.includes(r)) return;
@@ -914,10 +965,13 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // A project named before dictating but not settled ("driver", on two machines): which of its places; else one it mentions.
     const options = place || !start.named ? [] : placeOptions(start.named, deps.adapter.places?.() ?? []);
     const named = options.length ? start.named! : null;
-    const suggested = place ? [] : options.length ? options : mentionedPlaces(kept.text, places);
+    // On a computer they named before dictating, only its projects are offered.
+    const machine = place ? null : start.machine ?? null;
+    const there = machine ? places.filter((p) => placeParts(p).machine?.toLowerCase() === machine.toLowerCase()) : places;
+    const suggested = place ? [] : options.length ? options : mentionedPlaces(kept.text, there);
     return {
       kind: "draft",
-      draft: { handle: newThreadName(place?.name), proposalId: null, readback: "", newThread: { keptId: kept.id, words, place: place?.name ?? null, suggested, ...(named ? { named } : {}) } },
+      draft: { handle: newThreadName(place?.name), proposalId: null, readback: "", newThread: { keptId: kept.id, words, place: place?.name ?? null, suggested, ...(named ? { named } : {}), ...(machine ? { machine } : {}) } },
       read: reading.read,
       news: reading.news,
     };
@@ -943,7 +997,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
    * `memoryDays` 0 is memory off; otherwise notes older than that are wiped and the rest recalled. `settings`: the
    * snapshot the call started with (none in a session made before it was kept: the settings current then).
    */
-  type Made = { memoryDays: number; voice: string; readingStyle?: ReadingStyle; readingVoice?: string; fast: boolean; phoneBuild: string | null; settings?: Settings; keepReplies?: KeepReplies; confirm?: ConfirmLevels; wakeWord?: string; threadNames?: ThreadNames; promptsBack?: boolean; greeting?: Greeting; newThreadPrompt?: NewThreadPrompt; newThreadDefaults?: NewThreadDefaults };
+  type Made = { memoryDays: number; voice: string; readingStyle?: ReadingStyle; readingVoice?: string; fast: boolean; phoneBuild: string | null; settings?: Settings; keepReplies?: KeepReplies; confirm?: ConfirmLevels; wakeWord?: string; threadNames?: ThreadNames; promptsBack?: boolean; greeting?: Greeting; announceNewsOnStart?: boolean; newThreadPrompt?: NewThreadPrompt; newThreadDefaults?: NewThreadDefaults; callBackHangUp?: CallBackHangUp };
   const settingsOf = (made: Made) => made.settings ?? current();
 
   /**
@@ -971,6 +1025,13 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     return newThreadDefaultsOf((deps.store.lastResume(conversationId) as Made | null)?.newThreadDefaults);
   }
 
+  /** The call's `callBackHangUp` (Settings → Calls → Call-back hang-up), decided as `keepRepliesFor` is; else "hang_up". */
+  function callBackHangUpFor(body: any, conversationId: string): CallBackHangUp {
+    const carriesOn = typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) && body.mode !== "new";
+    if (body.callBackHangUp !== undefined || !carriesOn) return callBackHangUpOf(body.callBackHangUp);
+    return callBackHangUpOf((deps.store.lastResume(conversationId) as Made | null)?.callBackHangUp);
+  }
+
   /**
    * The call's `confirm` levels, decided as `keepRepliesFor` is: the phone's (each kind it doesn't say, its default), or
    * for a request carrying a conversation on that doesn't send any, the ones its last session had; else the defaults
@@ -995,7 +1056,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   }
 
   /** `voice`: the phone's choice, or null for the settings' default. */
-  async function startSession(sdp: string, conversationId: string, open: Opening, memoryDays: number, accepted: number, voice: string | null, created?: () => void, news = false, readingStyle?: ReadingStyle, readingVoice?: string, fast = false, phoneBuild: string | null = null, keepReplies: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wakeWord?: string, promptsBack = false, greeting: Greeting = "news", newThreadPrompt: NewThreadPrompt = "ask", newThreadDefaults?: NewThreadDefaults, threadNames: ThreadNames = "called", heard: Heard[] = []) {
+  async function startSession(sdp: string, conversationId: string, open: Opening, memoryDays: number, accepted: number, voice: string | null, created?: () => void, news = false, readingStyle?: ReadingStyle, readingVoice?: string, fast = false, phoneBuild: string | null = null, keepReplies: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wakeWord?: string, promptsBack = false, greeting: Greeting = "news", newThreadPrompt: NewThreadPrompt = "ask", newThreadDefaults?: NewThreadDefaults, threadNames: ThreadNames = "called", heard: Heard[] = [], announceNewsOnStart = true, callBackHangUp: CallBackHangUp = "hang_up") {
     // 7 November: a call started again after hanging up lost its agenda and receipts on the phone.
     const view = viewFor(conversationId, open.kind !== "new");
     // A dictated reply kept for later as the call opened is closed already: its receipt is still this call's.
@@ -1012,7 +1073,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       recordNames(deps, conversationId);
       // One snapshot of the settings for the whole call, taken in line with other starts.
       const snapshot = current();
-      const settings: Made = { memoryDays, voice: voice ?? snapshot.voice, readingStyle, readingVoice, fast, phoneBuild, settings: snapshot, keepReplies, confirm, wakeWord, threadNames, promptsBack, greeting, newThreadPrompt, newThreadDefaults };
+      const settings: Made = { memoryDays, voice: voice ?? snapshot.voice, readingStyle, readingVoice, fast, phoneBuild, settings: snapshot, keepReplies, confirm, wakeWord, threadNames, promptsBack, greeting, announceNewsOnStart, newThreadPrompt, newThreadDefaults, callBackHangUp };
+      // A dictation or a Ping-Pong loop that's over is left, a Brain Dump's threads back in the call are its level, and a
+      // brand-new call parks what's open, to offer it (modes.ts).
+      openModes(deps.store, open.kind, Date.now(), open.kind === "gishgallop" ? open.batch.id : undefined);
       const config = buildSessionConfig(sessionOptions(settings), deps, conversationId, new Date(), open);
       const createStart = Date.now();
       const { sessionId, answerSdp, conn: live } = await (deps.createSession ?? createWebRtcSession)(cfg.apiKey, config, sdp, deps.log, {
@@ -1020,12 +1084,14 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         close: (id) => deps.hangups.close(id),
       }, deps.openSocket!);
       const createMs = Date.now() - createStart;
-      // The untold news is told only through a note that carries it: none when the call waits for the user (speak-first
-      // off in Ops), whose note has none. The quiet opening's line names it without telling it, so it's told only by
-      // what's said once the user has spoken (`quiet`).
-      const speaks = speaksFirst(open.kind, snapshot.speakFirstNew);
-      const quiet = open.kind === "new" && greeting === "hello";
-      const told = !speaks ? [] : heard.map((h) => (quiet ? { ...h, quiet: true as const } : h));
+      // The untold news is told only through a note that carries it, by the rule its prompt follows
+      // (`resolveStartupPolicy`): none with speak-first off in Ops, new or rejoined. A call that doesn't tell it first (a
+      // short hello, its line naming it without telling it, or Tone only) keeps it for when the user asks (`quiet`).
+      const waitingForUser = open.kind === "resume" && awaitingUser.has(conversationId);
+      const { speaks, news: newsMode, waitForUser } = resolveStartupPolicy(open, { speakFirstNew: snapshot.speakFirstNew, greeting, waitingForUser });
+      if (waitForUser) awaitingUser.add(conversationId);
+      else awaitingUser.delete(conversationId);
+      const told = newsMode === "none" ? [] : heard.map((h) => (newsMode === "kept" ? { ...h, quiet: true as const } : newsMode === "after" ? { ...h, after: true as const } : h));
       const session = takeOn(live, sessionId, conversationId, open, settings, view, { created, news, heard: told });
       try {
         deps.store.saveResume(sessionId, settings);
@@ -1044,8 +1110,9 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       if (stops !== accepted) session.close({ kind: "stopped_before_start" });
       // A call-back speaks first: the user is waiting to hear what the thread said. So does coming back from a reading,
       // or with a dictated reply to send, and a call the user started, new or rejoined: one that waits for the user can
-      // seem dead (`speaksFirst`). Unless speak-first is switched off (Ops): those then wait, as before 3 November.
-      else if (speaksFirst(open.kind, snapshot.speakFirstNew)) session.speakFirst();
+      // seem dead (`speaksFirst`). Unless the user chose Tone only, or speak-first is switched off (Ops): those then wait,
+      // as before 3 November.
+      else if (speaks) session.speakFirst();
       return { sdp: answerSdp, sessionId, conversationId };
     } finally {
       if (starting === view) starting = null;
@@ -1054,7 +1121,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
 
   const sessionOptions = (s: Made) => {
     const { liveModel, backendModel, prompts, speakFirstNew } = settingsOf(s);
-    return { liveModel, backendModel, prompts, speakFirstNew, voice: s.voice, transport: "webrtc" as const, captions: true, memoryDays: s.memoryDays, fast: s.fast, keepReplies: s.keepReplies, confirm: s.confirm, wakeWord: s.wakeWord, greeting: s.greeting, newThreadPrompt: s.newThreadPrompt, newThreadDefaults: s.newThreadDefaults, threadNames: s.threadNames };
+    return { liveModel, backendModel, prompts, speakFirstNew, voice: s.voice, transport: "webrtc" as const, captions: true, memoryDays: s.memoryDays, fast: s.fast, keepReplies: s.keepReplies, confirm: s.confirm, wakeWord: s.wakeWord, greeting: s.greeting, announceNewsOnStart: s.announceNewsOnStart, newThreadPrompt: s.newThreadPrompt, newThreadDefaults: s.newThreadDefaults, threadNames: s.threadNames, callBackHangUp: s.callBackHangUp };
   };
   /** Usage analytics for a session (contracts §5), with its ids on every event. */
   const trackOf = (sessionId: string, conversationId: string) => (event: string, props: Props = {}) =>
@@ -1071,6 +1138,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // The backend's instructions, built again from the briefing as it is then, when a refresh mid-session changes the threads' replies.
     const backendInstructions = () => (buildSessionConfig(sessionOptions(settings), deps, conversationId, new Date(), open) as any).delegation.responses.instructions as string;
     const recordingId = opts.recordingId ?? sessionId;
+    const policy = resolveStartupPolicy(open, { speakFirstNew: snapshot.speakFirstNew, greeting: settings.greeting, waitingForUser: open.kind === "resume" && awaitingUser.has(conversationId) });
     const recording = record(recordingId, conversationId, open, phoneBuild, snapshot);
     const conn = recording?.wrap(live) ?? live;
     // Why it was closing, if it was: a rollover or a hand-off whose connection drops before OpenAI's word still carries
@@ -1100,9 +1168,15 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           if (reason.kind === "paused" && !deps.store.handoff(conversationId)) deps.store.saveHandoff(conversationId, { handle: "", hold: true });
           return holdAfter(deps, conversationId, reason, watched);
         },
-        news: [...(opts.news ? newsFor(conversationId) : []), ...(opts.heard ?? []).map((h) => ({ ...h, said: () => h.said(conversationId) }))],
-        read: open.kind === "reading" || open.kind === "draft" ? open.read : [],
-        held: heldTold(open),
+        news: [
+          ...(opts.news ? newsFor(conversationId).map((n) => (policy.news === "after" ? { ...n, after: true as const } : n)) : []),
+          ...(opts.heard ?? []).map((h) => ({ ...h, said: () => h.said(conversationId) })),
+        ],
+        read: open.kind === "reading" || open.kind === "draft" || open.kind === "gishgallop" ? open.read : [],
+        // Only an opening that tells its holds first says their lines; one that keeps its news has them heard with it.
+        held: policy.news === "first" ? heldTold(open) : [],
+        waitForUser: policy.waitForUser,
+        onUserSpoke: () => { awaitingUser.delete(conversationId); },
         record: recording?.note,
         // The recording is finished once stored (the session's hang-up starts closing it); 30 s at most, for a slow upload.
         recorded: recording ? () => Promise.race([recording.done, new Promise<void>((r) => setTimeout(r, 30_000))]) : undefined,
@@ -1115,6 +1189,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         promptsBack: settings.promptsBack,
         newThreadPrompt: settings.newThreadPrompt,
         newThreadDefaults: settings.newThreadDefaults,
+        callBackHangUp: settings.callBackHangUp,
         backendInstructions,
         said: open.kind === "reading" ? open.said : undefined,
         // The same reads as the phone's cue (`/api/updates`), shared: told during the call as soon as they're seen.
@@ -1123,6 +1198,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         liveNotices: snapshot.liveNotices,
         track: trackOf(sessionId, conversationId),
         opening: open.kind,
+        keptAsked: open.kind === "reading" ? open.kept?.keptId : open.kind === "draft" ? open.draft.newThread?.keptId : undefined,
         recordingRef: recording ? (deps.recordingRef?.(recordingId) ?? `lattice:sessions/${recordingId}.jsonl`) : undefined,
         usage: deps.meter ? (seconds) => deps.meter!.voice(sessionId, seconds, snapshot, fast) : undefined,
         liveModel: snapshot.liveModel,
@@ -1244,9 +1320,29 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
    * and kept for the timeline. An unsettle is of a settled thread; anything else of an open one. `fields`: a snooze's
    * `until`, a reply's `message` (and a kept reply's `keptId`, and its `draftId` if it was dictated).
    */
-  async function tapped(body: any, action: TapAction, fields: { until?: string; message?: string; keptId?: string; draftId?: string; questionId?: string; afterReply?: string } = {}): Promise<Response> {
+  /** Parses an optional Ping-Pong `watch` block on `POST /api/reply`, which arms a wait atomically before returning. */
+  function parseReplyWatch(raw: unknown): { conversationId: string; timeoutMinutes: number; loop: LoopMode } | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const w = raw as Record<string, unknown>;
+    if (typeof w.conversationId !== "string" || !CONVERSATION_ID.test(w.conversationId)) return null;
+    const isPb = (x: unknown): x is LoopMode["playback"] => x === "read" || x === "point_by_point" || x === "talk";
+    const playback: LoopMode["playback"] = isPb(w.playback) ? w.playback : "read";
+    const longFallback: LoopMode["playback"] | undefined = isPb(w.longFallback) ? w.longFallback : undefined;
+    const longParagraphs = typeof w.longParagraphs === "number" && Number.isInteger(w.longParagraphs) && w.longParagraphs >= 2 && w.longParagraphs <= 30 ? w.longParagraphs : undefined;
+    const timeoutMinutes = typeof w.timeoutMinutes === "number" && Number.isInteger(w.timeoutMinutes) && w.timeoutMinutes >= 5 && w.timeoutMinutes <= 60 ? w.timeoutMinutes : 30;
+    const skillId = typeof w.skillId === "string" && w.skillId.length <= 64 ? w.skillId : undefined;
+    return {
+      conversationId: w.conversationId,
+      timeoutMinutes,
+      loop: { playback, ...(longFallback ? { longFallback } : {}), ...(longParagraphs !== undefined ? { longParagraphs } : {}), ...(skillId ? { skillId } : {}) },
+    };
+  }
+
+  async function tapped(body: any, action: TapAction, fields: { until?: string; message?: string; keptId?: string; keptIds?: string[]; draftId?: string; questionId?: string; afterReply?: string } = {}): Promise<Response> {
     // From a notification: an answer to its question, or a write after its reply (a quick reply or Reply…, Fable's 4-K).
     const noted = !!(fields.questionId || fields.afterReply);
+    const watch = action === "follow_up" && body.watch !== undefined ? parseReplyWatch(body.watch) : null;
+    if (action === "follow_up" && body.watch !== undefined && !watch) return send(400, { error: "watch must include a valid conversationId" });
     const answer = noted ? (p: Proposal) => answerWithNote(p, body.typed === true) : tapAnswer;
     // A question's tap: whatever the brain answers, refusals included, the phone puts the line after the tap in its
     // notification's place, so from now on nothing is there for "Already answered." to replace (engine.ts `tapping`).
@@ -1270,9 +1366,21 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     }
     // How it was agreed to, kept with a send (the Timeline's "how each send was approved").
     const how = action === "follow_up" ? approvedOf(body) : {};
+    const sentAt = Date.now();
     const p = await deps.proposals.tap(action, { itemId: thread.id, handle: thread.handle, group: thread.group }, { ...fields, ...how }, body.requestId);
     deps.log(`tap ${p.id} ${action} ${thread.id} → ${p.state}`);
     if (deps.analytics) trackChange(deps.analytics.track, p, tapVia(body.via, !!fields.keptId), body.dictated === true);
+    // Ping-Pong (`loop` archetype): arm the wait BEFORE returning so fast replies aren't missed. Only on a clean send.
+    let watched = false;
+    if (watch && p.state === "executed") {
+      deps.waits.start(
+        watch.conversationId,
+        [{ item: thread.item, handle: thread.handle, since: sentAt }],
+        { via: "tap", watchMs: watch.timeoutMinutes * 60_000, mode: { loop: watch.loop } },
+        sentAt,
+      );
+      watched = true;
+    }
     // The user answered the question: its news was heard (engine.ts `tapped`).
     if (fields.questionId && (p.state === "executed" || p.state === "unknown")) deps.engine?.tapped(thread.id, fields.questionId);
     // Sent from a notification (Fable's 4-K), or it may have gone (its outcome not known: Fable, 4-K's review): its
@@ -1282,7 +1390,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     if (fields.afterReply && p.state === "cancelled" && (p.result === WRITE_OFFLINE || (p.result === MOVED_ON && body.typed === true))) keepWritten(body, thread);
     // Typed words answering a question, with its computer offline (Fable, 4-K's review): kept there too.
     if (typedOffline(p, body.typed === true)) keepWritten(body, thread);
-    return answer(p);
+    return watched ? tapAnswer(p, { watching: true, conversationId: watch!.conversationId }) : answer(p);
   }
 
   /**
@@ -1508,12 +1616,17 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   /**
    * Replies kept for later (contracts §3, "Kept replies"), newest first, as the phone's Drafts lists them: named as the
    * briefing names their threads now. One whose thread was settled since is listed, `settled`, for the user to decide;
-   * one whose thread the briefing doesn't know is left out (still kept).
+   * one whose thread the briefing doesn't know is left out (still kept). One a send carried out has sent already (the
+   * brain stopped before it was no longer kept: Drafts' several sent as one, say) is never listed, and no longer kept.
    */
   function keptRows() {
     const open = new Map(namedItems(deps.briefing).map((n) => [n.id, n]));
     const settled = new Map(namedItems(deps.briefing, true).map((n) => [n.id, n]));
-    return deps.store.keptReplies().flatMap((k) => {
+    const all = deps.store.keptReplies();
+    const sent = deps.store.sentKept(all.map((k) => k.id));
+    // Being sent now: that send drops it once it's done.
+    for (const id of sent) if (!sendingKept.has(id)) deps.store.dropKept(id);
+    return all.filter((k) => !sent.has(k.id)).flatMap((k) => {
       // A new thread's prompt: named by its project, if it has one yet ("" for none), with the access it starts with.
       // `waiting: "faceid"`: kept because it waited for Send with Face ID and wasn't tapped (Drafts: "Waiting for your Face ID").
       const waiting = k.waiting ? { waiting: k.waiting } : {};
@@ -1548,6 +1661,11 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     }
     const kept = deps.store.keptReply(body.keptId);
     if (!kept) return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
+    // Sent by an earlier tap before the brain could drop the kept row: drop it now and never send it again.
+    if (deps.store.sentKept([kept.id]).has(kept.id)) {
+      if (!sendingKept.has(kept.id)) deps.store.dropKept(kept.id);
+      return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
+    }
     if (typeof body.id === "string" && body.id !== kept.threadId) return send(400, { error: "That kept reply is for another thread." });
     if (sendingKept.has(kept.id)) return send(409, { error: "That reply is being sent right now." });
     if (namedItems(deps.briefing, true).some((n) => n.id === kept.threadId)) return send(409, { error: "That thread is done, so nothing was sent. Bring it back first, or discard the reply." });
@@ -1593,23 +1711,31 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     }
     const message = tappedReplies(parts);
     if (message.length > DRAFT_MAX) return send(400, { error: "That reply is too long to send in one go." });
-    // The same words to the same thread: a kept reply's first line is on the message that went, and gone with the reply.
-    const again = earlierTap(body, (p) => p.action === "follow_up" && p.targets[0]?.itemId === body.id && tappedWords(p.fields.message ?? "") === tappedWords(message));
+    // The same words to the same thread, carrying the same kept replies: a kept reply's first line is on the message
+    // that went, and gone with the reply. Other kept replies with the same words are another send (409), never dropped.
+    const sameKept = (p: Proposal) => JSON.stringify([...(p.fields.keptIds ?? [])].sort()) === JSON.stringify([...keptIds].sort());
+    const again = earlierTap(body, (p) => p.action === "follow_up" && p.targets[0]?.itemId === body.id && tappedWords(p.fields.message ?? "") === tappedWords(message) && sameKept(p));
     if (again) {
       const answer = await again;
-      // Sent, but still kept only if the brain stopped in between: not any more.
+      // Sent, but still kept only if the brain stopped in between: not any more (the very ones the send that went carried).
       if (answer.status === 200) for (const id of keptIds) if (!sendingKept.has(id)) deps.store.dropKept(id);
       return answer;
     }
     const kept = keptIds.map((id) => deps.store.keptReply(id));
     if (kept.some((k) => !k)) return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
+    const alreadySent = keptIds.length ? deps.store.sentKept(keptIds) : new Set<string>();
+    if (alreadySent.size) {
+      for (const id of alreadySent) if (!sendingKept.has(id)) deps.store.dropKept(id);
+      return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
+    }
     if (kept.some((k) => k!.threadId !== body.id)) return send(400, { error: "That kept reply is for another thread." });
     if (keptIds.some((id) => sendingKept.has(id))) return send(409, { error: "That reply is being sent right now." });
     if (namedItems(deps.briefing, true).some((n) => n.id === body.id)) return send(409, { error: "That thread is done, so nothing was sent. Bring it back first, or discard the reply." });
     for (const id of keptIds) sendingKept.add(id);
     try {
       const note = kept.find((k) => k!.note)?.note;
-      const res = await tapped(body, "follow_up", { message: note ? `${note}\n\n${message}` : message });
+      // Each kept reply goes with it, so one that is a dictated batch's item is claimed there before anything is sent.
+      const res = await tapped(body, "follow_up", { message: note ? `${note}\n\n${message}` : message, ...(keptIds.length ? { keptIds } : {}) });
       if (res.status === 200) {
         for (const id of keptIds) deps.store.dropKept(id);
         if (keptIds.length) deps.analytics?.track("reply_kept", { action: "sent", count: keptIds.length });
@@ -1639,6 +1765,9 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   }
 
   /** The machines whose threads are in the briefing: this one, and every other one with threads ("…, on Quartz"). */
+  /** What an automation's spec is checked against: the caller's open threads and projects, and now. */
+  const specContext = (): SpecContext => ({ threads: namedItems(deps.briefing).map((n) => ({ id: n.id, handle: n.handle })), projects: deps.engine?.projectNames() ?? [], now: Date.now() });
+
   /** `POST /api/rules`' answers that set a watch, by request id, the latest few: the same tap sent again gets the same. */
   type Ruled = { requestId: string; target: string; status: number; answer: Record<string, unknown>; at: number };
   const RULED_KEY = "rule_requests";
@@ -1662,7 +1791,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   async function setRule(body: any): Promise<Response> {
     const requestId = body.requestId;
     if (!(typeof requestId === "string" && CONVERSATION_ID.test(requestId))) return send(400, { error: "requestId must be 8 to 64 letters, digits, - or _" });
-    const target = typeof body.card === "string" ? `card:${body.card}` : `thread:${String(body.id)}`;
+    const unified = body.spec !== undefined || specFromSheet(body) !== null;
+    const target = typeof body.card === "string" ? `card:${body.card}` : unified ? `spec:${createHash("sha256").update(JSON.stringify(body.spec ?? specFromSheet(body))).digest("hex").slice(0, 24)}` : `thread:${String(body.id)}`;
     const taken = { error: "That tap was already used for another change. Try again." };
     const earlier = ruledBefore().find((a) => a.requestId === requestId);
     if (earlier) return earlier.target === target ? send(earlier.status, earlier.answer) : send(409, taken);
@@ -1689,6 +1819,17 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     }
     const engine = deps.engine;
     const siri = body.via === "siri";
+    // The unified rule (automations.ts): a spec from the Rule Builder, or the sheet's several threads or standing watch.
+    if (body.spec !== undefined || specFromSheet(body) !== null) {
+      if (!engine) return { status: 404, answer: { error: "not found" } };
+      const checked = checkSpec(body.spec ?? specFromSheet(body), specContext());
+      if ("error" in checked) return { status: checked.error === GONE ? 404 : 400, answer: { error: checked.error } };
+      const made = engine.addAutomation(checked.spec, { via: siri ? "siri" : "app", profile: deps.profiles?.[0] });
+      if ("line" in made) return { status: 409, answer: { error: made.line } };
+      engine.changed();
+      deps.log(`watch: ${made.rule.id} set by ${siri ? "Siri" : "the app"} (${made.row.shortLabel})`);
+      return { status: 200, answer: { ok: true, id: made.rule.id, line: `${made.row.said}`, rule: made.row } };
+    }
     const thread = typeof body.id === "string" ? namedItems(deps.briefing).find((n) => n.id === body.id) : undefined;
     if (!thread) return { status: 404, answer: { error: "That thread isn't open any more." } };
     // Every world has an engine, a demo's too (stage 5); a brain built without one has no watches to make.
@@ -1714,14 +1855,524 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     const patient = awaitingSubagents(item, live ?? []);
     const now = Date.now();
     const can = armable({ item, handle: thread.handle, connected, patient }, now);
-    if ("refused" in can) return { status: 409, answer: { error: can.refused } };
+    // The app's Watch Strip arms a thread that isn't working too (`allowIdle`, or `via: "app"`): for its next reply,
+    // from its last, never ending as "never started"; a question it has open now isn't news. Siri, and a phone that
+    // doesn't ask, keep the refusal.
+    const idle = "refused" in can && connected && !siri && (body.allowIdle === true || body.via === "app");
+    if ("refused" in can && !idle) return { status: 409, answer: { error: can.refused } };
+    const since = "since" in can ? can.since : item.lastRunAt ? Date.parse(item.lastRunAt) || now : now;
     // Looked at again after the computers answered: another for the thread may have got in meanwhile.
     const meanwhile = engine.watchOn(thread.id);
     if (meanwhile) return already(meanwhile);
-    const made = engine.watchOne(`watch-${randomUUID()}`, { item, handle: thread.handle, since: can.since, patient }, choices, siri ? "siri" : "app", now);
+    const made = engine.watchOne(`watch-${randomUUID()}`, { item, handle: thread.handle, since, patient, ...(idle ? { preArmed: true, heardQuestion: item.pendingQuestion ? (item.questionId ?? null) : undefined } : {}) }, choices, siri ? "siri" : "app", now);
     if ("line" in made) return { status: 409, answer: { error: made.line } };
     deps.log(`watch: ${headOf(made).id} set by ${siri ? "Siri" : "the app"} on ${thread.id}`);
     return answer(made);
+  }
+
+  // --- Dictation outside a call (dictate-split.ts, docs/launch/dictate-split.md) ---
+
+  /** Where a new thread can start: each place whose computer lets 10 & 2 start one, as `GET /api/places` lists them. */
+  const startable = () => (deps.adapter.actions.includes("start_work") ? deps.adapter.places?.() ?? [] : [])
+    .filter((p) => (deps.adapter.actionsFor?.(p.id) ?? deps.adapter.actions).includes("start_work"));
+
+  /** The open threads a dictation may be for, with each one's purpose and last summary. */
+  function routeThreads(): RouteThread[] {
+    const purposes = deps.store.purposeLines();
+    const cards = new Map(deps.store.cards().map((c) => [c.itemId, c.summary]));
+    return namedItems(deps.briefing).map((n) => ({ itemId: n.id, handle: n.handle, group: n.group, purpose: purposes.get(n.id) ?? null, summary: cards.get(n.id) ?? null }));
+  }
+
+  /** A dictation's words from the phone, or why they can't be taken. */
+  function dictationOf(text: unknown): string | { error: string } {
+    const t = typeof text === "string" ? text.trim() : "";
+    if (!t) return { error: "Nothing was dictated." };
+    if (t.length > DICTATION_MAX) return { error: "That dictation is too long to take in one go." };
+    return t;
+  }
+
+  /**
+   * The dictation models, at most `DICTATE_AT_ONCE` asked at a time for this account: past that, a dictation is worked
+   * out in code (the fallback `routeDictation` and `splitGishgallop` have), so a burst of them can't run up model calls
+   * the day's background safety limit only counts once they're answered. Each is gated on that limit as it's asked.
+   */
+  let dictating = 0;
+  const bounded = (m?: DictateModel): DictateModel | undefined => m && (async (instructions, input) => {
+    if (dictating >= DICTATE_AT_ONCE) throw new Error("other dictations are being worked out now");
+    dictating++;
+    try {
+      return await m(instructions, input);
+    } finally {
+      dictating--;
+    }
+  });
+  const dictateModels = { route: bounded(deps.dictate?.route), split: bounded(deps.dictate?.split) };
+
+  /** A batch made from `text` and kept: split by the model when there is one, else one thread of every word said. */
+  async function makeBatch(text: string, defaults: NewThreadDefaults, conversationId: string | null): Promise<DictateBatch> {
+    const { sharedContext, items } = await splitGishgallop(dictateModels.split, text, startable(), routeThreads(), defaults, deps.log);
+    const now = Date.now();
+    const b: DictateBatch = { id: `G-${randomUUID().replaceAll("-", "").slice(0, 16)}`, rawText: text, sharedContext, items, createdAt: now, updatedAt: now, conversationId };
+    deps.store.saveDictateBatch(b, now);
+    deps.log(`dictate: ${b.id} split into ${items.length} ${items.length === 1 ? "thread" : "threads"}${conversationId ? ` for ${conversationId}` : ""}`);
+    return b;
+  }
+
+  /** A stable key for item `i` of batch `b`: its kept reply's id and its new thread's target are made from it. */
+  const itemKey = (batchId: string, i: BatchItem) => createHash("sha256").update(`${batchId}:${i.index}`).digest("hex");
+  /** A start from the batch: its tap's key, made once and kept with the item (dictate-items.ts), and the tap it makes. */
+  const freshKey = () => `D${randomUUID().replaceAll("-", "").slice(0, 24)}`;
+  const tapOf = (key: string) => `T-${key}`;
+  /** The batch's claims being carried out now, by owner (`tapOf`): one not here, or in Proposals, the brain stopped. */
+  const batchRunning = deps.proposals.batchClaims;
+  /** What may still be kept in Drafts, edited or saved: not started, not being started, not perhaps started. */
+  const undecided = (i: BatchItem) => i.status === "pending" || i.status === "saved" || i.status === "failed";
+
+  /**
+   * Whether Start N threads can try item `i` of batch `b` again: one whose outcome isn't known, started by the batch's
+   * own tap (its key, `requestKey`) and, if that tap is unknown, still within the time it may safely be tried again
+   * (`RETRY_MS`), from when it went: its tap's, or with none kept (the brain stopped before it was), from when the item
+   * was claimed for it (`claimedAt`, else the batch's last change). Not one a call or Drafts started (Start can't try
+   * their start again: it's busy), nor one past that time. Start itself holds to the same (`runBatch`).
+   */
+  function retryable(i: BatchItem, b: DictateBatch, now = Date.now()): boolean {
+    if (i.status !== "unknown" || !i.requestKey || i.startedBy !== tapOf(i.requestKey)) return false;
+    const tap = deps.store.proposal(tapOf(i.requestKey));
+    if (tap && tap.state !== "unknown") return true;
+    return now <= (tap?.createdAt ?? i.claimedAt ?? b.createdAt) + RETRY_MS;
+  }
+  /** Batch `b` as the phone is sent it: each item with whether Start can try it again (`retryable`). */
+  const shown = (b: DictateBatch) => ({ ...b, items: b.items.map((i) => ({ ...i, retryable: retryable(i, b) })) });
+
+  /**
+   * Item `i` as it is now, in Drafts (Not sent): a reply to its thread, or a new thread's prompt in its project (none
+   * yet: Not sent asks which), under one id however often it's kept, so an edit replaces what's there. Its id, or why
+   * not: a reply to a thread that's gone.
+   */
+  function keepCopy(b: DictateBatch, i: BatchItem, now = Date.now()): { keptId: string } | { error: string } {
+    const key = itemKey(b.id, i);
+    const id = `K-${key.slice(0, 8)}`;
+    const conversationId = b.conversationId ?? TAP;
+    if (i.kind === "reply") {
+      const thread = namedItems(deps.briefing).find((n) => n.id === i.threadId);
+      if (!thread) return { error: "That thread isn't open any more." };
+      deps.store.keepReply({ id, threadId: thread.id, threadName: thread.handle, project: thread.group, text: i.prompt, note: null, draftId: null, conversationId, keptAt: now });
+    } else {
+      const place = spokenPlaces(startable()).find((p) => p.id === i.placeId) ?? null;
+      deps.store.keepReply({ id, threadId: newThreadTarget({ placeId: place?.id ?? null, profile: null }, key.slice(8, 16)), threadName: place?.name ?? "", project: place?.name ?? "", text: i.prompt, note: null, draftId: null, conversationId, keptAt: now });
+    }
+    return { keptId: id };
+  }
+
+  /**
+   * Item `i` kept in Drafts. `mark`: the user chose to save it; else (back in a call) it's only kept safe, still to be
+   * decided. One started, being started or perhaps started is left as it is.
+   */
+  function keepItem(b: DictateBatch, i: BatchItem, mark: boolean, now = Date.now()): BatchItem {
+    if (!undecided(i)) return i;
+    // Only kept safe (back in a call): one that failed is still to be decided.
+    const status = mark ? "saved" as const : i.status === "failed" ? "pending" as const : i.status;
+    if (i.keptId && deps.store.keptReply(i.keptId)) {
+      if (status === i.status) return i;
+      const { error: _, ...rest } = i;
+      return { ...rest, status };
+    }
+    const k = keepCopy(b, i, now);
+    if ("error" in k) return unkept(i, k.error);
+    const { error: _, ...rest } = i;
+    return { ...rest, status, keptId: k.keptId };
+  }
+
+  /** Items `next` written over batch `id`'s, each only while it's still as `before` was (not claimed or started since). */
+  function putItems(id: string, next: BatchItem[], before: BatchItem[]): DictateBatch | null {
+    return deps.store.changeDictateBatch(id, (cur) => {
+      let changed = false;
+      const items = cur.items.map((x) => {
+        const n = next.find((y) => y.index === x.index);
+        const was = before.find((y) => y.index === x.index);
+        if (!n || !was || x.status !== was.status || x.keptId !== was.keptId || JSON.stringify(n) === JSON.stringify(x)) return x;
+        changed = true;
+        return n;
+      });
+      return changed ? { ...cur, items, updatedAt: Date.now() } : cur;
+    });
+  }
+
+  /**
+   * Items kept and since started or sent from Drafts or a call (`send_kept`), and starts from the batch whose outcome
+   * wasn't known and have since been found to have gone, are started.
+   */
+  function refreshed(found: DictateBatch): DictateBatch {
+    // A claim no start is carrying out now (the brain stopped in the middle of it): it may have gone.
+    const running = (by: string) => deps.proposals.isRunning(by);
+    const b = found.items.some((i) => i.status === "starting" && !running(i.claim!.by)) ? deps.store.changeDictateBatch(found.id, (cur) => stalled(cur, running, Date.now())) ?? found : found;
+    const went = (i: BatchItem): Proposal | null => {
+      if (i.status === "started") return null;
+      const kept = i.keptId ? deps.store.keptProposals(i.keptId).find((p) => p.state === "executed" || p.state === "partial") : undefined;
+      if (kept) return kept;
+      const tap = i.requestKey && i.status === "unknown" ? deps.store.proposal(tapOf(i.requestKey)) : null;
+      return tap && (tap.state === "executed" || tap.state === "partial") ? tap : null;
+    };
+    if (!b.items.some((i) => went(i))) return b;
+    return deps.store.changeDictateBatch(b.id, (cur) => ({
+      ...cur,
+      updatedAt: Date.now(),
+      items: cur.items.map((i) => {
+        const p = went(i);
+        if (!p) return i;
+        // Every reply that send carried (several sent as one: `keptIds`) went with it, so none is in Drafts any more.
+        for (const k of new Set([...(p.fields.keptId ? [p.fields.keptId] : []), ...(p.fields.keptIds ?? [])])) if (!sendingKept.has(k)) deps.store.dropKept(k);
+        const { claim: _c, error: _e, startedBy: _s, claimedAt: _a, ...rest } = i;
+        return { ...rest, status: "started" as const, ...(p.action === "start_work" && p.fields.itemId ? { createdThreadId: p.fields.itemId } : {}) };
+      }),
+    })) ?? b;
+  }
+
+  /**
+   * The phone's changes to items (`overrides`, by item number from 0: a title, a prompt, a project or a thread), every
+   * one checked against this account's places and threads before any is used: the items with them, which changed, and
+   * those kept in Drafts whose copy there is then out of date. One no longer undecided is checked, and left as it is.
+   * Why not, for any that can't be used: nothing is changed then.
+   */
+  function overridden(b: DictateBatch, overrides: unknown): { items: BatchItem[]; changed: boolean; recopy: number[] } | string {
+    if (overrides === undefined || overrides === null) return { items: b.items, changed: false, recopy: [] };
+    if (typeof overrides !== "object" || Array.isArray(overrides)) return "overrides must be an object of item numbers";
+    const places = spokenPlaces(startable());
+    const threads = namedItems(deps.briefing);
+    const items = [...b.items];
+    const recopy: number[] = [];
+    let changed = false;
+    for (const [k, v] of Object.entries(overrides as Record<string, unknown>)) {
+      const at = items.findIndex((i) => String(i.index) === k);
+      if (at < 0) return "That batch has no such item.";
+      if (!v || typeof v !== "object" || Array.isArray(v)) return "Each override must be an object.";
+      const o = v as Record<string, unknown>;
+      const other = Object.keys(o).find((x) => !["title", "prompt", "placeId", "threadId"].includes(x));
+      if (other) return `An override can't change ${other}.`;
+      if (o.placeId != null && o.threadId != null) return "An item goes to a project or a thread, not both.";
+      let i = items[at];
+      if (o.title !== undefined) {
+        const t = typeof o.title === "string" ? cleanTitle(o.title) : null;
+        if (!t) return "A title can't be empty.";
+        i = t === i.title ? i : { ...i, title: t };
+      }
+      if (o.prompt !== undefined) {
+        const t = typeof o.prompt === "string" ? o.prompt.trim() : "";
+        if (!t) return "A prompt can't be empty.";
+        if (t.length > DICTATION_MAX) return "That prompt is too long to send in one go.";
+        i = t === i.prompt ? i : { ...i, prompt: t };
+      }
+      if (o.placeId != null) {
+        if (typeof o.placeId !== "string") return "That project isn't one 10 & 2 can start threads in now.";
+        const place = places.find((p) => p.id === o.placeId);
+        if (!place) return "That project isn't one 10 & 2 can start threads in now.";
+        if (i.kind !== "new_thread" || i.placeId !== place.id) i = { ...i, kind: "new_thread", placeId: place.id, placeName: place.name, threadId: null, threadName: null };
+      }
+      if (o.threadId != null) {
+        if (typeof o.threadId !== "string") return "That thread isn't open any more.";
+        const thread = threads.find((n) => n.id === o.threadId);
+        if (!thread) return "That thread isn't open any more.";
+        if (i.kind !== "reply" || i.threadId !== thread.id) i = { ...i, kind: "reply", threadId: thread.id, threadName: thread.handle, placeId: null, placeName: null };
+      }
+      if (i === items[at] || !undecided(items[at])) continue;
+      changed = true;
+      // Kept before it changed: Drafts' copy is kept again as it is now, under the same id.
+      if (i.keptId) recopy.push(i.index);
+      items[at] = i;
+    }
+    return { items, changed, recopy };
+  }
+
+  /**
+   * Item `i` no longer in Drafts, and why: its copy there can't be made as it is now (a reply whose thread is gone), so
+   * the one there, out of date, goes too, and the batch alone has it, as edited. Never kept: Close keeps it on the phone.
+   */
+  function unkept(i: BatchItem, error: string): BatchItem {
+    if (i.keptId) deps.store.dropKept(i.keptId);
+    const { keptId: _k, ...rest } = i;
+    return { ...rest, status: "failed", error };
+  }
+
+  /**
+   * Batch `cur` with the phone's checked edits (`overridden`), and the copies in Drafts of those kept there made as they
+   * are now, in the same transaction as the batch's change (`changeDictateBatch`), so the batch and Drafts never say
+   * two things. An edit to a reply whose thread is gone fails it, and its copy in Drafts goes (`unkept`).
+   */
+  function withEdits(cur: DictateBatch, e: { items: BatchItem[]; changed: boolean; recopy: number[] }, now: number): DictateBatch {
+    if (!e.changed) return cur;
+    const edited: DictateBatch = { ...cur, items: e.items, updatedAt: now };
+    return {
+      ...edited,
+      items: edited.items.map((i) => {
+        if (!e.recopy.includes(i.index) || !undecided(i) || !i.keptId) return i;
+        const k = keepCopy(edited, i, now);
+        return "error" in k ? unkept(i, k.error) : i;
+      }),
+    };
+  }
+
+  /**
+   * Batch `id` with the phone's edits (`overrides`), all checked before any is kept: nothing changes when one can't be
+   * used (400). Once kept, an item in Drafts is kept there as edited.
+   */
+  function editBatch(id: string, overrides: unknown): { batch: DictateBatch } | { status: number; error: string } {
+    const found = deps.store.dictateBatch(id);
+    if (!found) return { status: 404, error: "That dictation isn't kept any more." };
+    // Checked whole before anything is looked at again or changed: a request that can't be used changes nothing.
+    const checked = overridden(found, overrides);
+    if (typeof checked === "string") return { status: 400, error: checked };
+    refreshed(found);
+    const out = { refused: null as string | null };
+    const b = deps.store.changeDictateBatch(id, (cur) => {
+      const e = overridden(cur, overrides);
+      if (typeof e === "string") return (out.refused = e), cur;
+      return withEdits(cur, e, Date.now());
+    });
+    if (!b) return { status: 404, error: "That dictation isn't kept any more." };
+    if (out.refused) return { status: 400, error: out.refused };
+    return { batch: b };
+  }
+
+  /**
+   * One item started (a new thread, starred, as a tap starts one) or sent (a reply), claimed already, as a tap of its
+   * own under its key (`requestKey`): the same key again is answered as it went, so nothing is ever sent twice.
+   */
+  async function startItem(batchId: string, i: BatchItem, body: any): Promise<StartOutcome> {
+    const rid = i.requestKey!;
+    const failed = (result: string): StartOutcome => ({ state: "failed", result });
+    const how = approvedOf(body);
+    const kept = i.keptId ? { keptId: i.keptId } : {};
+    let p: Proposal | { error: string };
+    const found = deps.proposals.earlierTap(rid);
+    // Gone before with this key and not known to have gone through: tried again under the same key, which the connector
+    // answers as it went (`retryTap`), so it's found out rather than left unknown, and never sent twice.
+    const earlier = found && { done: found.done.then(async (e) => (e.state === "unknown" ? (await deps.proposals.retryTap(e.id)) ?? e : e)) };
+    if (i.kind === "reply") {
+      const thread = namedItems(deps.briefing).find((n) => n.id === i.threadId);
+      if (!earlier && !thread) return failed("That thread isn't open any more.");
+      if (!earlier && !(deps.adapter.actionsFor?.(thread!.id) ?? deps.adapter.actions).includes("follow_up")) return failed("Your computer only lets 10 & 2 listen in, so nothing was sent.");
+      p = earlier ? await earlier.done : await deps.proposals.tap("follow_up", { itemId: thread!.id, handle: thread!.handle, group: thread!.group }, { message: i.prompt, ...kept, ...how }, rid);
+    } else {
+      if (!earlier && !i.placeId) return failed("Choose a project for it first.");
+      if (!earlier && !(deps.adapter.actionsFor?.(i.placeId!) ?? deps.adapter.actions).includes("start_work")) return failed("Your computer only lets 10 & 2 listen in, so nothing was started.");
+      const target = newThreadTarget({ placeId: i.placeId, profile: null }, itemKey(batchId, i).slice(8, 16));
+      p = earlier ? await earlier.done : await deps.proposals.tapStart(target, i.prompt, rid, i.keptId, how, i.title);
+    }
+    if ("error" in p) return failed(p.error);
+    deps.log(`dictate: ${batchId} item ${i.index} ${p.action} → ${p.state}`);
+    if (!earlier && deps.analytics) trackChange(deps.analytics.track, p, tapVia(body.via), true);
+    if ((p.state === "executed" || p.state === "partial") && i.keptId) deps.store.dropKept(i.keptId);
+    return { state: p.state, result: p.result, createdThreadId: p.action === "start_work" ? p.fields.itemId ?? null : null };
+  }
+
+  /**
+   * `POST /api/dictate/batches/:id/start`'s requests that went through, by request id, the latest 50: the same tap again
+   * is answered with its counts and the batch as it is now.
+   */
+  type BatchStart = { requestId: string; batchId: string; started: number; saved: number; failed: number; unknown?: number; busy?: number };
+  const BATCH_STARTS = "dictate_starts";
+  const batchStartsBefore = (): BatchStart[] => {
+    try {
+      const a = JSON.parse(deps.store.get(BATCH_STARTS) ?? "[]");
+      return Array.isArray(a) ? a : [];
+    } catch {
+      return [];
+    }
+  };
+  const batchStarting = new Map<string, { batchId: string; run: Promise<{ status: number; answer: Record<string, unknown> }> }>();
+
+  /**
+   * Starts the items picked (`indices`, else every one not started yet), each as a tap of its own, one after another, so
+   * one that fails doesn't stop the rest; with `saveRest`, the others are kept in Drafts. `requestId` makes it safe to
+   * send again: the same id for the same batch is answered as it was, for another 409. Each item is claimed in the batch
+   * before it goes (dictate-items.ts), so another phone's Start, Drafts' Send or a call can't start it too (`busy`).
+   */
+  async function startBatch(id: string, body: any): Promise<Response> {
+    const requestId = body.requestId;
+    if (!(typeof requestId === "string" && CONVERSATION_ID.test(requestId))) return send(400, { error: "requestId must be 8 to 64 letters, digits, - or _" });
+    const taken = { error: "That tap was already used for another change. Try again." };
+    const earlier = batchStartsBefore().find((x) => x.requestId === requestId);
+    if (earlier) {
+      if (earlier.batchId !== id) return send(409, taken);
+      const b = deps.store.dictateBatch(id);
+      const { requestId: _r, batchId: _b, ...counts } = earlier;
+      return b ? send(200, { batch: shown(refreshed(b)), unknown: 0, busy: 0, ...counts }) : send(404, { error: "That dictation isn't kept any more." });
+    }
+    const going = batchStarting.get(requestId);
+    if (going && going.batchId !== id) return send(409, taken);
+    const run = going?.run ?? runBatch(id, body).then((r) => {
+      if (r.status === 200) {
+        const { started, saved, failed, unknown, busy } = r.answer as { started: number; saved: number; failed: number; unknown: number; busy: number };
+        deps.store.set(BATCH_STARTS, JSON.stringify([...batchStartsBefore(), { requestId, batchId: id, started, saved, failed, unknown, busy }].slice(-50)));
+      }
+      return r;
+    }).finally(() => batchStarting.delete(requestId));
+    if (!going) batchStarting.set(requestId, { batchId: id, run });
+    const r = await run;
+    return send(r.status, r.answer);
+  }
+
+  async function runBatch(id: string, body: any): Promise<{ status: number; answer: Record<string, unknown> }> {
+    const found = deps.store.dictateBatch(id);
+    if (!found) return { status: 404, answer: { error: "That dictation isn't kept any more." } };
+    // Every field checked before anything is looked at again or changed: a request that can't be used changes nothing.
+    if (body.saveRest !== undefined && typeof body.saveRest !== "boolean") return { status: 400, answer: { error: "saveRest must be true or false" } };
+    const checked = overridden(found, body.overrides);
+    if (typeof checked === "string") return { status: 400, answer: { error: checked } };
+    const chosen = batchSelected(checked.items, body.indices);
+    if ("error" in chosen) return { status: 400, answer: { error: chosen.error } };
+    refreshed(found);
+    const now = Date.now();
+    // Nothing changes until the whole request is checked, its edits and its items; then they're kept, and the items
+    // claimed, together.
+    const out = { refused: null as string | null, claimed: [] as BatchItem[], busy: [] as BatchItem[], want: new Set<number>() };
+    const at = deps.store.changeDictateBatch(id, (cur) => {
+      const e = overridden(cur, body.overrides);
+      if (typeof e === "string") return (out.refused = e), cur;
+      const picked = batchSelected(e.items, body.indices);
+      if ("error" in picked) return (out.refused = picked.error), cur;
+      // One that may have gone and can't safely be tried again (`retryable`: another's start, or past `RETRY_MS`, a tap
+      // kept or not) is never claimed: trying it again could start it twice. Counted as busy.
+      const late = picked.filter((i) => i.status === "unknown" && !retryable(i, cur, now));
+      out.want = new Set(picked.filter((i) => i.status !== "started" && !late.includes(i)).map((i) => i.index));
+      // Edited, Drafts' copies with them (those picked too: one that doesn't start stays in Drafts as edited), then claimed.
+      const edited = withEdits(cur, e, now);
+      const c = claimItems(edited, out.want, now, freshKey, tapOf);
+      [out.claimed, out.busy] = [c.claimed, [...c.busy, ...late]];
+      for (const i of c.claimed) batchRunning.add(tapOf(i.requestKey!));
+      return c.batch;
+    }, now);
+    if (!at) {
+      for (const i of out.claimed) batchRunning.delete(tapOf(i.requestKey!));
+      return { status: 404, answer: { error: "That dictation isn't kept any more." } };
+    }
+    if (out.refused) return { status: 400, answer: { error: out.refused } };
+    let [started, failed, unknown] = [0, 0, 0];
+    for (const i of out.claimed) {
+      let o: StartOutcome;
+      try {
+        o = await startItem(id, i, body);
+      } catch (e) {
+        deps.log(`dictate: ${id} item ${i.index}: starting it failed (${describe(e)})`);
+        o = { state: "unknown" };
+      }
+      const settled = deps.store.changeDictateBatch(id, (cur) => settleItem(cur, i.index, tapOf(i.requestKey!), o, Date.now()));
+      batchRunning.delete(tapOf(i.requestKey!));
+      const status = settled?.items.find((x) => x.index === i.index)?.status;
+      if (status === "started") started++;
+      else if (status === "unknown") unknown++;
+      else failed++;
+    }
+    let saved = 0;
+    if (body.saveRest === true) {
+      const b = deps.store.dictateBatch(id);
+      const before = (b?.items ?? []).filter((i) => !out.want.has(i.index) && (i.status === "pending" || i.status === "failed"));
+      const next = before.map((i) => keepItem(b!, i, true));
+      saved = next.filter((i) => i.status === "saved").length;
+      putItems(id, next, before);
+    }
+    const next = deps.store.dictateBatch(id) ?? at;
+    return { status: 200, answer: { batch: shown(next), started, saved, failed, unknown, busy: out.busy.length } };
+  }
+
+  /**
+   * `POST /api/dictate/batches/:id/save`'s answers, by request id, the latest 50: the same Save again changes nothing
+   * more, and says what that Save did, the items it couldn't keep (`failedIndices`) included, whatever happened since.
+   */
+  type BatchSave = { requestId: string; batchId: string; saved: number; failed: number; failedIndices?: number[] };
+  const BATCH_SAVES = "dictate_saves";
+  const batchSavesBefore = (): BatchSave[] => {
+    try {
+      const a = JSON.parse(deps.store.get(BATCH_SAVES) ?? "[]");
+      return Array.isArray(a) ? a : [];
+    } catch {
+      return [];
+    }
+  };
+
+  /**
+   * Save all to Drafts, with the phone's edits (`overrides`, checked whole first: nothing changes when one can't be
+   * used): every item still to decide kept in Not sent. Each item's outcome is in the batch (`failed`, with why), and
+   * those this Save couldn't keep are `failedIndices`. `requestId` (Close's, sent again while its answer hasn't come):
+   * the same Save again is answered as it went, its counts and `failedIndices` as they were then (an item that failed
+   * a later Start isn't one this Save couldn't keep), with the batch as it is now, keeping nothing again (one discarded
+   * from Drafts since stays discarded); another batch's is 409. What it keeps and the record of it are kept in one
+   * transaction, so a Save is never kept without its answer, nor kept again.
+   */
+  function saveBatch(id: string, body: any): { status: number; answer: Record<string, unknown> } {
+    const requestId = body.requestId;
+    if (requestId !== undefined && !(typeof requestId === "string" && CONVERSATION_ID.test(requestId))) return { status: 400, answer: { error: "requestId must be 8 to 64 letters, digits, - or _" } };
+    return deps.store.db.transaction(() => {
+      const earlier = requestId ? batchSavesBefore().find((x) => x.requestId === requestId) : undefined;
+      if (earlier) {
+        if (earlier.batchId !== id) return { status: 409, answer: { error: "That tap was already used for another change. Try again." } };
+        const found = deps.store.dictateBatch(id);
+        if (!found) return { status: 404, answer: { error: "That dictation isn't kept any more." } };
+        const b = refreshed(found);
+        const failedIndices = (earlier.failedIndices ?? []).filter((idx) => {
+          const it = b.items.find((x) => x.index === idx);
+          return !!it && undecided(it) && !it.keptId;
+        });
+        return { status: 200, answer: { batch: shown(b), saved: earlier.saved, failed: failedIndices.length, failedIndices } };
+      }
+      const e = editBatch(id, body.overrides);
+      if (!("batch" in e)) return { status: e.status, answer: { error: e.error } };
+      const b = e.batch;
+      const before = b.items.filter(undecided);
+      const next = before.map((i) => keepItem(b, i, true));
+      putItems(id, next, before);
+      const after = deps.store.dictateBatch(id) ?? b;
+      const failedIndices = after.items.filter((i) => before.some((x) => x.index === i.index) && i.status === "failed").map((i) => i.index);
+      const failed = failedIndices.length;
+      const saved = after.items.filter((i) => i.status === "saved").length;
+      if (requestId) deps.store.set(BATCH_SAVES, JSON.stringify([...batchSavesBefore(), { requestId, batchId: id, saved, failed, failedIndices }].slice(-50)));
+      return { status: 200, answer: { batch: shown(after), saved, failed, failedIndices } };
+    });
+  }
+
+  /**
+   * Back in a call from dictating several threads (`batchId`, split already on the phone's word, or `gishgallopText`,
+   * split here): every item still to decide is kept in Drafts at once, as a new thread's prompt is, so nothing is lost
+   * whatever happens in the call, and Driver opens by naming them by their own numbers and asking what to do with them
+   * (`dictate_batch` does it); with none left to decide, it says they've all started.
+   */
+  async function gishgallopOpening(conversationId: string, body: any, reading: Extract<Opening, { kind: "reading" }>, defaults: NewThreadDefaults): Promise<Opening> {
+    let b: DictateBatch | null = null;
+    if (body.batchId !== undefined) {
+      b = typeof body.batchId === "string" && CONVERSATION_ID.test(body.batchId) ? deps.store.dictateBatch(body.batchId) : null;
+      if (!b) throw new Refused("That dictation isn't kept any more.");
+    } else {
+      const text = dictationOf(body.gishgallopText);
+      if (typeof text !== "string") throw new Refused(text.error);
+      b = await makeBatch(text, defaults, conversationId);
+    }
+    const now = Date.now();
+    refreshed(b);
+    // This call's now: what it's going through starts again from the opening.
+    const at = deps.store.changeDictateBatch(b.id, (cur) => ({ ...cur, conversationId, queue: [], focus: null, updatedAt: now }), now) ?? b;
+    const before = at.items.filter((i) => i.status === "pending" || i.status === "failed");
+    putItems(at.id, before.map((i) => keepItem(at, i, false, now)), before);
+    const next = deps.store.dictateBatch(at.id) ?? at;
+    // Listed, as kept in Drafts, only those Drafts lists (`keptListed`, as `GET /api/kept` does): one that couldn't be
+    // kept, or was kept before its thread went (a reply Drafts no longer shows), is said apart, never called kept.
+    const listed = (i: BatchItem) => {
+      const k = i.keptId ? deps.store.keptReply(i.keptId) : null;
+      return !!k && keptListed(deps.briefing, k.threadId);
+    };
+    const open = next.items.filter((i) => undecided(i) && listed(i));
+    const unkept = next.items.filter(undecided).length - open.length;
+    // Being started now, or perhaps started (its outcome not known): neither to offer nor to say has started.
+    const uncertain = next.items.filter((i) => i.status === "starting" || i.status === "unknown").length;
+    deps.log(`voice ${conversationId}: back with ${next.id}, ${open.length} of ${next.items.length} to start, each kept${uncertain ? `, ${uncertain} not known yet` : ""}${unkept ? `, ${unkept} not kept` : ""}`);
+    return {
+      kind: "gishgallop",
+      batch: {
+        id: next.id, items: open.map((i) => ({ number: i.index + 1, title: i.title, where: i.kind === "reply" ? (i.threadName ?? "a thread") : i.placeName })), project: batchProject(open),
+        started: next.items.filter((i) => i.status === "started").length, uncertain, ...(unkept ? { unkept } : {}),
+      },
+      read: reading.read,
+      news: reading.news,
+    };
   }
 
   function machines(): string[] {
@@ -1775,8 +2426,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           // At Face ID every time (Privacy) a reply and a start go only with Send on the phone, whatever it sent.
           const confirm = confirmUnder(confirmFor(body, id), privacyOf(own));
           if (draft && first.kind === "reading") first = await dictatedOpening(id, draft, first, keepRepliesOf(body), confirm);
+          // Back from dictating several threads (Gishgallop): they're kept, and Driver asks what to do with them.
+          if (!draft && first.kind === "reading" && (body.batchId !== undefined || body.gishgallopText !== undefined)) first = await gishgallopOpening(id, body, first, newThreadDefaultsFor(body, id));
           // The news must be in place before the session's first words, so `created` runs as the session is made.
-          const started = await startSession(body.sdp, id, first, memoryDays, accepted, voice, created, news, readingStyle, readingVoice, fastOf(body, fastAllowed()).conversations, phoneBuildOf(headed(req)), keepRepliesFor(body, id), confirm, wakeWordOf(body), body.newThreads === "talk", greetingOf(body), newThreadPromptFor(body, id), newThreadDefaultsFor(body, id), threadNamesOf(body), told);
+          const started = await startSession(body.sdp, id, first, memoryDays, accepted, voice, created, news, readingStyle, readingVoice, fastOf(body, fastAllowed()).conversations, phoneBuildOf(headed(req)), keepRepliesFor(body, id), confirm, wakeWordOf(body), body.newThreads === "talk", greetingOf(body), newThreadPromptFor(body, id), newThreadDefaultsFor(body, id), threadNamesOf(body), told, announceOf(body), callBackHangUpFor(body, id));
           // What was read to the end counts as heard once there's a session to tell about it.
           reading?.heard();
           // The reply left unsent is kept here now: the phone drops its own copy.
@@ -1820,6 +2473,18 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (user) dropUntold();
         return send(200, { ok: true });
       }
+      // The call screen's Quiet: the live session's Driver stops talking, the call goes on (`VoiceSession.interrupt`).
+      // `sessionId`, the call the tap was on: a tap that arrives once another call has started stops nothing in it.
+      if (req.method === "POST" && url.pathname === "/api/call/interrupt") {
+        const body = await readJson(req);
+        const hasSessionId = !!body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "sessionId");
+        if (hasSessionId && (typeof body.sessionId !== "string" || !body.sessionId.trim())) {
+          return send(400, { error: "invalid sessionId" });
+        }
+        const named = hasSessionId ? (body.sessionId as string) : null;
+        const live = active && !starting && (named === null || named === active.id) ? active.session : null;
+        return send(200, { ok: true, interrupted: live?.interrupt() ?? false });
+      }
       // The phone asks for this when it opens and when a session starts, so the briefing is current by the time it's
       // needed. It answers once the refresh is done, or after REFRESH_WAIT_MS with the briefing as it stands.
       if (req.method === "POST" && url.pathname === "/api/refresh") {
@@ -1843,7 +2508,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         // the phone ends its hold "Still watching API. 10 & 2 will call when there's news." (or, for "notify", "Still
         // watching API. You'll get a notification when there's news.", Fable's topic 7; an older phone reads a hold
         // with nothing to call back about, which its own limit ends); `none` to a phone that doesn't hold.
-        const answerOf = (w: Wait, holds: boolean) => {
+        const answerOf = async (w: Wait, holds: boolean) => {
           // Its threads' computer gone offline while it watches (stage 3.7; Fable, topic 11): the holding phone takes it
           // as it takes a reply, and calls back with its opening; the wait goes on.
           const offline = !w.ready ? deps.engine?.offlineFor(w.conversationId) : null;
@@ -1852,15 +2517,90 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           const held = !w.ready ? deps.engine?.heldFor(w.conversationId) : null;
           if (held) return { state: "ready", handle: held.news.handle, outcome: "held" };
           const early = deps.waits.early(w);
-          if (w.ready && !early) return { state: "ready", handle: w.handle, outcome: w.ready };
+          if (w.ready && !early) {
+            const loop = w.mode?.loop;
+            const r = w.replies.length === 1 ? w.replies[0] : null;
+            // Ping-Pong auto-play ONLY on clean `finished` or `question` (never failed, offline, held, gone, or timed out).
+            if (loop && loop.playback !== "talk" && r && (r.outcome === "finished" || r.outcome === "question") && !r.gone && !r.held && !r.offline) {
+              const replies = (await deps.adapter.replies?.(r.itemId).catch(() => null)) ?? null;
+              const latest = replies?.[0] ?? null;
+              const rep = latest ? null : await deps.adapter.report(r.itemId).catch(() => null);
+              const text = latest?.text ?? rep?.text ?? "";
+              const latestMessageId = latest?.messageId ?? rep?.reply?.messageId ?? null;
+              if (text.trim()) {
+                const chunks = chunkReply(masked(text));
+                const threshold = loop.longParagraphs ?? 8;
+                const effective = chunks.length >= threshold ? (loop.longFallback ?? "point_by_point") : loop.playback;
+                const timeoutMinutes = Math.max(1, Math.round(headOf(w).lifetime.watchMs / 60_000));
+                const loopMeta = {
+                  ...(loop.longFallback ? { longFallback: loop.longFallback } : {}),
+                  ...(loop.longParagraphs !== undefined ? { longParagraphs: loop.longParagraphs } : {}),
+                  timeoutMinutes,
+                  ...(loop.skillId ? { skillId: loop.skillId } : {}),
+                  ...(effective !== loop.playback ? { skillPlayback: loop.playback } : {}),
+                };
+                if (effective === "point_by_point" && chunks.length) {
+                  const namedItem = namedItems(deps.briefing).find((n) => n.id === r.itemId);
+                  const made = prepareReplyWalkReading(
+                    deps.store,
+                    {
+                      walkId: `loop-${w.conversationId}`,
+                      itemId: r.itemId,
+                      name: r.handle,
+                      group: namedItem?.group ?? "",
+                      messageId: latestMessageId ?? `loop-${w.readyAt ?? Date.now()}`,
+                      intro: `${r.handle}, ${chunks.length} ${chunks.length === 1 ? "point" : "points"}.`,
+                      chunks: chunks.map((c) => ({ n: c.n, text: `Point ${c.n}. ${c.text}` })),
+                      pauseAfterParagraph: true,
+                      skipCode: true,
+                    },
+                    new Date(w.readyAt ?? Date.now()),
+                  );
+                  return {
+                    state: "ready",
+                    handle: w.handle,
+                    outcome: w.ready,
+                    reply: { itemId: BRIEFING_ITEM, messageId: made.reading.id },
+                    loop: {
+                      itemId: r.itemId,
+                      handle: r.handle,
+                      playback: "point_by_point",
+                      ...loopMeta,
+                      ...(latestMessageId ? { replyMessageId: latestMessageId } : {}),
+                    },
+                  };
+                }
+                if (effective === "read" && latestMessageId) {
+                  return {
+                    state: "ready",
+                    handle: w.handle,
+                    outcome: w.ready,
+                    reply: { itemId: r.itemId, messageId: latestMessageId },
+                    loop: { itemId: r.itemId, handle: r.handle, playback: "read", ...loopMeta, replyMessageId: latestMessageId },
+                  };
+                }
+              }
+            }
+            return { state: "ready", handle: w.handle, outcome: w.ready };
+          }
           if (deps.waits.heldAnHour(w) || early) {
             const letGo = deps.engine ? deps.engine.letGo(w) : deps.ringer?.canRing() ? "call" : null;
             if (letGo) return holds ? { state: "hold", handle: w.handle, letGo } : { state: "none" };
           }
-          return { state: "waiting", handle: w.handle, outcome: null };
+          const waitingLoop = w.mode?.loop && w.items.length === 1
+            ? {
+                itemId: w.items[0]!.itemId,
+                handle: w.items[0]!.handle,
+                ...w.mode.loop,
+                timeoutMinutes: Math.max(1, Math.round(headOf(w).lifetime.watchMs / 60_000)),
+              }
+            : undefined;
+          return { state: "waiting", handle: w.handle, outcome: null, ...(waitingLoop ? { loop: waitingLoop } : {}) };
         };
         const id = url.searchParams.get("conversation") ?? "";
         const seconds = Math.min(Math.max(Number(url.searchParams.get("wait")) || 0, 0), 25);
+        // Every answer says where the user is in the modes that nest (modes.ts), so a hold, a reading or a dictation shows it too.
+        const sendWait = (body: object) => send(200, withModes(body));
         // Hung up for the phone to read a reply out, or to record one in the user's words: which, unless the
         // conversation's wait is newer. (Every new session drops the hand-off, so one that's left is from the session that
         // just hung up; a wait may be older, kept through an interruption.) The phone asks for its reading
@@ -1873,13 +2613,13 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (url.searchParams.get("handoff") === "1") {
           const handedOff = () => {
             const h = deps.store.handoff(id);
-            if (h && "hold" in h) return holds ? { state: "hold" } : null;
-            if (h && "dictate" in h) return { state: "dictating", handle: h.handle, itemId: h.dictate.itemId };
-            if (h && "reply" in h) return { state: "reading", handle: h.handle, reply: h.reply };
+            if (h && "hold" in h) return holds ? { state: "hold", ...(h.handle ? { handle: h.handle } : {}), ...(h.loop ? { loop: h.loop } : {}) } : null;
+            if (h && "dictate" in h) return { state: "dictating", handle: h.handle, itemId: h.dictate.itemId, ...(h.dictate.gishgallop ? { gishgallop: true } : {}), ...(h.loop ? { loop: h.loop } : {}) };
+            if (h && "reply" in h) return { state: "reading", handle: h.handle, reply: h.reply, ...(h.loop ? { loop: h.loop } : {}) };
             return null;
           };
           const now = handedOff();
-          if (now || !seconds) return send(200, now ?? { state: "none" });
+          if (now || !seconds) return sendWait(now ?? { state: "none" });
           let stop = () => {};
           const told = await new Promise<object | null>((resolve) => {
             const timer = setTimeout(() => resolve(null), seconds * 1000);
@@ -1891,7 +2631,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
             stop = () => (clearTimeout(timer), off());
           });
           stop();
-          return send(200, told ?? { state: "none" });
+          return sendWait(told ?? { state: "none" });
         }
         // `onhold=1`: the phone is on hold (confirmed). Whatever it was handed (a reading, a dictation) is over, and the
         // hold lasts while it asks. Without a hand-off the brain has let go (a Stop, a new call): the answer says so.
@@ -1903,17 +2643,17 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           if (handoff && handoff.at >= (deps.waits.get(id)?.startedAt ?? 0)) {
             const h = handoff.handoff;
             // Only a phone that asks (`rollover=1`) knows "continue"; an older one hears the call ended, as it did before.
-            if ("rollover" in h) return send(200, url.searchParams.get("rollover") === "1" ? { state: "continue" } : { state: "none" });
+            if ("rollover" in h) return sendWait(url.searchParams.get("rollover") === "1" ? { state: "continue" } : { state: "none" });
             // On hold: a wait (a call-back armed, whenever it began) says what's watched, and ends the long poll when it's
             // ready; without one, the hold goes on.
             if ("hold" in h) {
               const w = deps.waits.get(id) ? await deps.waits.until(id, seconds * 1000) : await deps.waits.started(id, seconds * 1000);
-              return send(200, w ? answerOf(w, holds) : { state: holds ? "hold" : "none" });
+              return sendWait(w ? await answerOf(w, holds) : { state: holds ? "hold" : "none" });
             }
-            return send(200, "dictate" in h ? { state: "dictating", handle: h.handle, itemId: h.dictate.itemId } : { state: "reading", handle: h.handle, reply: h.reply });
+            return sendWait("dictate" in h ? { state: "dictating", handle: h.handle, itemId: h.dictate.itemId, ...(h.dictate.gishgallop ? { gishgallop: true } : {}), ...(h.loop ? { loop: h.loop } : {}) } : { state: "reading", handle: h.handle, reply: h.reply, ...(h.loop ? { loop: h.loop } : {}) });
           }
           const w = await deps.waits.until(id, seconds * 1000);
-          return send(200, w ? answerOf(w, holds) : { state: "none" });
+          return sendWait(w ? await answerOf(w, holds) : { state: "none" });
         } finally {
           asked?.();
         }
@@ -1953,7 +2693,17 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       // Watching (docs/launch/engine.md §2; stage 2a item 9): each call-back still watching, as a sentence and the time
       // left, and Stop, which also drops what it queued and hasn't sent.
       // Stage 5 (Fable's topics 3, 5 and 6): `form`, the sheet for a new watch on a thread, its name the phone's.
-      if (req.method === "GET" && url.pathname === "/api/rules") return send(200, { rules: deps.engine?.watching() ?? [], ...(deps.engine ? { form: deps.engine.newForm() } : {}) });
+      if (req.method === "GET" && url.pathname === "/api/rules") {
+        return send(200, { rules: deps.engine?.watching() ?? [], ...(deps.engine ? { form: deps.engine.newForm(), projects: deps.engine.projectNames(), ruleOptions: RULE_OPTIONS } : {}) });
+      }
+      // Plain English read into a spec, in code (no model call): the Rule Builder's sentence and its readback.
+      if (req.method === "POST" && url.pathname === "/api/rules/parse") {
+        const body = await readJson(req);
+        if (typeof body.text !== "string" || !body.text.trim() || body.text.length > 500) return send(400, { error: "text must be 1 to 500 characters" });
+        if (!deps.engine) return send(404, { error: "not found" });
+        const parsed = parseRule(body.text, { ...specContext(), zone: deps.engine.phoneZone() });
+        return parsed.ok ? send(200, parsed) : send(400, parsed);
+      }
       // A watch made by hand, by Siri, or the call's card's OK (stage 5): `setRule`.
       if (req.method === "POST" && url.pathname === "/api/rules") return setRule(await readJson(req));
       const ruleOne = req.method === "DELETE" && url.pathname.match(/^\/api\/rules\/([\w-]{1,120})$/);
@@ -1963,6 +2713,15 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       }
       // The sheet's OK on a watch that's set (stage 5; Fable's topics 3 and 5): Watching's Change, the hold's card.
       const ruleChange = req.method === "PUT" && url.pathname.match(/^\/api\/rules\/([\w-]{1,120})$/);
+      if (ruleChange && ruleChange[1].startsWith(AUTO_PREFIX)) {
+        const body = await readJson(req);
+        if (!deps.engine) return send(404, { error: SHEET.gone });
+        if (body.spec === undefined) return send(400, { error: "spec required" });
+        const checked = checkSpec(body.spec, specContext());
+        if ("error" in checked) return send(checked.error === GONE ? 404 : 400, { error: checked.error });
+        const r = deps.engine.changeAutomation(ruleChange[1], checked.spec);
+        return "row" in r ? send(200, { ok: true, rule: r.row }) : send(r.status, { error: r.line });
+      }
       if (ruleChange) {
         const choices = choicesOf(await readJson(req));
         if (typeof choices === "string") return send(400, { error: choices });
@@ -2164,6 +2923,39 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const page = await timeline(deps, q);
         return page ? send(200, page) : send(404, { error: "no such thread" });
       }
+      // Dictation outside a call (dictate-split.ts): where one goes, a long one split into threads, and those started or saved.
+      if (req.method === "POST" && url.pathname === "/api/dictate/route") {
+        const body = await readJson(req);
+        const text = dictationOf(body.text);
+        if (typeof text !== "string") return send(400, text);
+        return send(200, await routeDictation(dictateModels.route, text, routeThreads(), startable(), newThreadDefaultsOf(body.newThreadDefaults), deps.log));
+      }
+      if (req.method === "POST" && url.pathname === "/api/dictate/split") {
+        const body = await readJson(req);
+        const text = dictationOf(body.text);
+        if (typeof text !== "string") return send(400, text);
+        const conversationId = body.conversationId === undefined || body.conversationId === null ? null : String(body.conversationId);
+        if (conversationId !== null && !(CONVERSATION_ID.test(conversationId) && deps.store.conversation(conversationId))) return send(404, { error: "No such conversation." });
+        return send(200, { batch: shown(await makeBatch(text, newThreadDefaultsOf(body.newThreadDefaults), conversationId)) });
+      }
+      const batchOne = req.method === "GET" && url.pathname.match(/^\/api\/dictate\/batches\/([\w-]{8,64})$/);
+      if (batchOne) {
+        const b = deps.store.dictateBatch(batchOne[1]);
+        return b ? send(200, { batch: shown(refreshed(b)) }) : send(404, { error: "That dictation isn't kept any more." });
+      }
+      const batchStart = req.method === "POST" && url.pathname.match(/^\/api\/dictate\/batches\/([\w-]{8,64})\/start$/);
+      if (batchStart) return startBatch(batchStart[1], await readJson(req));
+      const batchSave = req.method === "POST" && url.pathname.match(/^\/api\/dictate\/batches\/([\w-]{8,64})\/save$/);
+      if (batchSave) {
+        const r = saveBatch(batchSave[1], await readJson(req));
+        return send(r.status, r.answer);
+      }
+      // The phone's edits to items still to decide (titles, prompts, where they go), kept before Back to the call.
+      const batchEdit = req.method === "POST" && url.pathname.match(/^\/api\/dictate\/batches\/([\w-]{8,64})\/edit$/);
+      if (batchEdit) {
+        const r = editBatch(batchEdit[1], (await readJson(req)).overrides);
+        return "batch" in r ? send(200, { batch: shown(r.batch) }) : send(r.status, { error: r.error });
+      }
       // The live call as the phone shows it (polled about every second): its agenda, receipts and the change waiting
       // for a yes. Receipts only new or changed since `since`, an earlier answer's `next`.
       if (req.method === "GET" && url.pathname === "/api/calls/current") {
@@ -2174,7 +2966,35 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const at = url.searchParams.get("at");
         if (at !== null) phoneAt = isAt(at) ? at : null;
         const state = !starting && active ? active.session.liveState() : undefined;
-        return send(200, view.snapshot(url.searchParams.get("since"), state));
+        // `speaking`: Driver's voice is coming, whatever `state` says (a readback, "Okay." while it thinks): Quiet's cue.
+        const speaking = !starting && active ? active.session.speaking() : undefined;
+        return send(200, withModes(view.snapshot(url.searchParams.get("since"), state, speaking)));
+      }
+      // Where the user is in the modes, and Settings → Calls: In a rundown, let through, and In a mode, news from (modes.ts).
+      const modesSettings = () => ({ modes: modesNow(deps.store).view, letThrough: accountLetThrough(deps.store), scope: accountScope(deps.store) });
+      if (req.method === "GET" && url.pathname === "/api/modes") return send(200, modesSettings());
+      if (req.method === "PUT" && url.pathname === "/api/modes") {
+        const body = await readJson(req);
+        const l = body?.letThrough;
+        const scope = body?.scope;
+        if (l === undefined && scope === undefined) return send(400, { error: "letThrough or scope is needed" });
+        if (l !== undefined && l !== "nothing" && l !== "questions" && l !== "problems") return send(400, { error: "letThrough is nothing, questions or problems" });
+        if (scope !== undefined && !MODE_SCOPES.includes(scope)) return send(400, { error: "scope is thread, acted or rundown" });
+        if (l !== undefined) deps.store.set(LET_THROUGH_KEY, l);
+        if (scope !== undefined) deps.store.set(SCOPE_KEY, scope);
+        return send(200, modesSettings());
+      }
+      // The phone's level sheet (Call mode): go back to a level of the modes, or leave them all. The live call is told.
+      if (req.method === "POST" && url.pathname === "/api/modes") {
+        const body = await readJson(req);
+        const depth = body?.go === "exit" ? 0 : body?.go === "to" && Number.isInteger(body.depth) && body.depth >= 0 ? body.depth : null;
+        if (depth === null) return send(400, { error: "go is to (with depth) or exit" });
+        const r = popTo(loadModes(deps.store), depth, Date.now());
+        if (r.left.length) {
+          saveModes(deps.store, { ...r.stack, parked: false });
+          active?.session.modesTapped();
+        }
+        return send(200, { modes: modesNow(deps.store).view });
       }
       // The change waiting for the user's yes in the live call, answered with a tap: Send (confirm) or Don't (cancel).
       const answered = req.method === "POST" && url.pathname.match(/^\/api\/proposals\/([\w-]{1,64})\/(confirm|cancel)$/);
@@ -2197,7 +3017,9 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       // Local cues during a call use this read-only path, with no GPT-Live events or classification work.
       if (req.method === "GET" && url.pathname === "/api/updates") {
         // `done`: changes carried out in the last 30 s, so the phone plays its tone once for each, and only for those.
-        return send(200, { ...(await updates.snapshot()), done: deps.proposals.recentlyDone() });
+        // `scope`: while a mode is open (modes.ts), the only threads whose replies get the phone's tone; the rest are held.
+        const wall = firewallOf(deps.store);
+        return send(200, { ...(await updates.snapshot()), done: deps.proposals.recentlyDone(), ...(wall ? { scope: [...wall.scope] } : {}) });
       }
       // The replies new to the user: each thread's latest, until it's read out in full or opened in T3.
       if (req.method === "GET" && url.pathname === "/api/inbox") {
@@ -2243,11 +3065,18 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const body = await readJson(req);
         const ids = typeof body.ids === "string" && body.ids.trim() ? body.ids.split(",").map((s: string) => s.trim()).filter(Boolean) : null;
         const style = styleOf(body, body.style, fastAllowed());
+        // Consume any ready Ping-Pong loop wait for `itemId` once the phone begins reading its reply aloud.
+        const markLoopWaitTold = (itemId: string) => {
+          for (const w of deps.waits.all()) {
+            if (w.ready && w.mode?.loop && w.replies.some((r) => r.itemId === itemId)) deps.waits.told(w.conversationId, w);
+          }
+        };
         // A briefing (stage 4; Fable's 4-I): one made ahead (a notification's Hear it, fetched `ahead` in the background
         // too), one a call made to read in full, or the latest (Hear my briefing), one reading per thread.
         if (typeof body.messageId === "string" && ids?.length === 1 && ids[0] === BRIEFING_ITEM) {
           const ahead = body.ahead === true || body.ahead === "true";
           const readings = await briefingReadings(deps, body.messageId, { ahead, skipCode: style.skipCode, fast: style.fast });
+          if (readings?.length === 1 && readings[0]!.pauseAfterParagraph) markLoopWaitTold(readings[0]!.itemId);
           return readings ? send(200, { readings }) : send(404, { error: "That briefing isn't kept any more." });
         }
         // One thread's linked document, asked for directly by `docId`.
@@ -2261,6 +3090,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           if (!namedItems(deps.briefing).some((n) => n.id === ids[0])) return send(404, { error: "no such open thread" });
           const reading = await prepareReply(deps, ids[0], body.messageId, style);
           if (!reading) return send(404, { error: docIdOf(body.messageId) ? "no such document" : "no such reply" });
+          markLoopWaitTold(ids[0]);
           const list = [reading];
           if (style.documents === "after" && !docIdOf(body.messageId)) {
             const primary = reading.docs?.find((d) => d.offer === "primary");
@@ -2346,6 +3176,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         }
         // Finishing a linked document never marks the thread's reply read.
         if (docIdOf(body.messageId)) return send(200, { ok: true, skipped: true });
+        // Ping-Pong's Point by Point reading of a reply whose message id wasn't known (`loop-<readyAt>`, `/api/wait`):
+        // there's no reply of that id to mark read.
+        if (body.messageId.startsWith("loop-")) return send(200, { ok: true, skipped: true });
+        replyWalkHeard(deps.store, body.id, body.messageId);
         const conversationId = typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) ? body.conversationId : null;
         const r = await markRead(deps, body.id, body.messageId, conversationId);
         return send("error" in r ? 409 : 200, r);
@@ -2525,14 +3359,12 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       }
       // Who usage analytics are about (contracts §5): one person, demo or not.
       deps.analytics?.heard(h.headers["x-driver-analytics"], phoneBuildOf(h));
-      // The user's vocabulary (vocabulary.ts): theirs whether or not the phone is in demo mode, so always the real store.
-      if (req.method === "GET" && url.pathname === "/api/vocabulary") return send(200, { words: merge(ownOf(deps.store)) });
-      if (req.method === "PUT" && url.pathname === "/api/vocabulary") {
-        const own = parseOwn(await readJson(req));
-        if (typeof own === "string") return send(400, { error: own });
-        deps.store.set(VOCABULARY_KEY, JSON.stringify(own));
-        return send(200, { words: merge(own) });
-      }
+      // The user's vocabulary (vocabulary.ts) and the settings that follow the account (preferences.ts): theirs whether
+      // or not the phone is in demo mode, so always the real store.
+      const worded = await vocabularyRoute(deps.store, req, url.pathname, () => readJson(req));
+      if (worded) return send(worded.status, worded.body);
+      const preferred = await preferencesRoute(deps.store, req, url.pathname, () => readJson(req));
+      if (preferred) return send(preferred.status, preferred.body);
       // How long a question may wait on the user before its thread is stale (briefing.ts `aged`): the user's own setting,
       // demo mode or not, so always the real store. It shows at once in what the briefing gives.
       if (req.method === "PUT" && url.pathname === "/api/account/stale-after") {
@@ -2555,6 +3387,8 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       // mode or not, so always the real engine.
       const ruled = await rulesRoute(deps.engine, req, url.pathname, () => readJson(req));
       if (ruled) return send(ruled.status, ruled.body);
+      const skilled = await skillsRoute(deps.store, req, url.pathname, () => readJson(req));
+      if (skilled) return send(skilled.status, skilled.body);
       // Settings → Notifications → Follow new threads (docs/launch/engine.md §11, 3.1): which new threads are followed.
       // The account's own, demo mode or not, so always the real store.
       if (req.method === "PUT" && url.pathname === "/api/account/follow-new") {

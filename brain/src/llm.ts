@@ -8,7 +8,7 @@ export type Used = Pick<Spent, "model" | "tier" | "input" | "cached" | "cacheWri
 /**
  * `fast`: someone is waiting on it, so it goes through Fast mode (the priority tier), at a higher price. `timeoutMs`:
  * fail after this long, with no retry, instead of the client's two minutes and one retry. `spent`: given what the call
- * used once it's answered (spend.ts records it); a failed call reports nothing.
+ * used once it's answered (spend.ts records it); a failed call reports nothing, unless it may have run (`ambiguousUse`).
  */
 export type LlmCall = { model: string; effort: "none" | "low" | "medium" | "high"; instructions: string; input: string; fast?: boolean; timeoutMs?: number; spent?: (u: Used) => void };
 
@@ -39,6 +39,18 @@ export function retryCounter() {
   };
 }
 
+/** What a call that may have run, with nothing reported, is counted as for its output (`ambiguousUse`). */
+export const AMBIGUOUS_OUTPUT_TOKENS = 1000;
+
+/**
+ * A call that timed out or lost its connection may still have run, and been billed, with no usage reported: it's
+ * counted as its input at three characters a token (more tokens than it is) and `AMBIGUOUS_OUTPUT_TOKENS` of output, so
+ * the day's background safety limit (cloud/src/brain.ts `withinBudget`) sees repeated timeouts too.
+ */
+export function ambiguousUse(call: LlmCall, retries = 0): Used {
+  return { model: call.model, tier: call.fast ? "fast" : "standard", input: Math.ceil((call.instructions.length + call.input.length) / 3), cached: 0, cacheWrite: 0, output: AMBIGUOUS_OUTPUT_TOKENS, reasoning: 0, retries };
+}
+
 export function makeLlm(apiKey: string) {
   // One retry at most in the SDK: a retried request is never worth a duplicated bill here. Each is counted.
   const counter = retryCounter();
@@ -61,6 +73,16 @@ export function makeLlm(apiKey: string) {
         // Recording never fails the call.
       }
       return res;
+    } catch (e) {
+      // It may still have reached the provider and run: a timeout, or a connection lost on the way.
+      if (e instanceof OpenAI.APIConnectionError) {
+        try {
+          call.spent?.(ambiguousUse(call, tag.retries()));
+        } catch {
+          // Recording never fails the call.
+        }
+      }
+      throw e;
     } finally {
       tag.done();
     }

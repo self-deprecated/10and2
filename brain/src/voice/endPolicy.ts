@@ -1,5 +1,6 @@
 // The voice session’s end decisions, with an explicit clock and no transport or tool effects.
 import { handsOff, type EndReason } from "./endReason.ts";
+import type { CallBackHangUp } from "./prompts.ts";
 import { STANDARD_WAKE_WORD, withoutWakeWord } from "./wakeWord.ts";
 
 /** "Bye", "goodbye", "bye-bye", "bye bye then". */
@@ -32,11 +33,16 @@ const lastSentence = (said: string) => said.split(/[.!?;]+/).map((s) => s.trim()
 /** Filler before a command: "okay, pause", "well. pause". */
 const LEAD = /^(?:(?:ok(?:ay)?|alright|all right|right|so|well|yes|yeah|yep|please|then|and|now|just|you can|can you|could you)\b[\s,.!]*)*/i;
 /**
- * A command to hang up and hear back: it must start the sentence, so "don't pause" or "explain pause" never count. "Go on
+ * A command to pause / go on hold: it must start the sentence, so "don't pause" or "explain pause" never count. "Go on
  * hold" is one (3 November: Driver refused it twice, "I can't pause the call"); "hold on" is not: it's an objection.
  */
-const PAUSE_COMMAND =
-  /^(?:pause|hold$|(?:go|put (?:me|it|this|the call|us)) on hold|hold (?:the call|mode)|call me back|ring me back|get back to me|keep me (?:posted|updated|in the loop)|(?:let me know|tell me|ping me) (?:when|once|if|as soon as) (?:it|they|that|this)(?: one| thread)?(?:(?:'s|’s) (?:done|finished)| (?:comes? back|repl(?:y|ies)|responds?|answers?|finish(?:es)?|is done|is finished|gets back|writes back|updates?|says? something|has (?:news|an update|something)|changes?)))\b/i;
+const HOLD_COMMAND = /^(?:pause|hold$|(?:go|put (?:me|it|this|the call|us)) on hold|hold (?:the call|mode))\b/i;
+/**
+ * A callback ask that also hangs up when the user's setting `callBackHangUp` is "hang_up". Under "ask" or "stay",
+ * asking to be called back sets up the watch without hanging up unless the user also asked to hang up or pause.
+ */
+const CALLBACK_PAUSE_COMMAND =
+  /^(?:call me back|ring me back|get back to me|keep me (?:posted|updated|in the loop)|(?:let me know|tell me|ping me) (?:when|once|if|as soon as) (?:it|they|that|this)(?: one| thread)?(?:(?:'s|’s) (?:done|finished)| (?:comes? back|repl(?:y|ies)|responds?|answers?|finish(?:es)?|is done|is finished|gets back|writes back|updates?|says? something|has (?:news|an update|something)|changes?)))\b/i;
 /**
  * "Hang up and call me back", "hang up, let me know when it replies": a hang-up that asks to hear back is a pause. Its
  * "hang up" is taken off the front, so a bare "hang up" is not one (`asksToHangUp`).
@@ -48,36 +54,64 @@ const HANG_UP_THEN = /^hang up(?: now)?(?:,|\s+and)?\s+/i;
  * good. Hang up" got `hold` from the backend, and the call went on hold.
  */
 const HANG_UP_COMMAND = /^(?:hang up(?: the (?:call|phone))?|end (?:the |this )?call)(?:\s+(?:now|please|then|for now|on me))*$/i;
+/** Explicit end/hold words combined with a call-back request ("Call me back and hang up", "I'm done, call me back"). */
+const AND_END_CALL = /\band\s+(?:(?:you can|go ahead and)\s+)?(?:hang up|end (?:the |this )?call|pause|go on hold|put (?:me|it|this|the call|us) on hold)\b/i;
+const DONE_FOR_NOW = /^(?:i(?:'m|’m| am) done|we(?:'re|’re| are) done|that(?:'s|’s| is) (?:all|it))(?:\s+for now)?(?:\s*[,]|$|\s+(?:call|ring|hang|pause|go on hold|let me|tell me))/i;
 /** "Keep me posted, but don't hang up": staying on the line wins over anything else in the turn. */
 const STAY_ON = /\b(?:don'?t|don’t|do not|never|no need to)\s+(?:\w+\s+){0,2}(?:hang(?:ing)? up|pause|go\b|leave)|\bstay (?:on|connected)\b/i;
 /**
  * Driver itself saying, in its own words, that it will hang up or call back: "Sure, I'll hang up and call back when it
  * replies." The sentence must open with it (so not "It says I'll call you back", nor a quoted message in a readback), be
  * finished, and be unconditional: offers ("Want me to call you back?", "I'll call back if you like") don't count.
+ * Under `callBackHangUp` "ask" or "stay", "I'll call you back…" confirms the watch without hanging up, so only an
+ * explicit "I'll hang up…" counts there.
  */
 const PROMISE_SENTENCE =
   /^(?:(?:sure|okay|ok|alright|all right|right|got it|will do|no problem|of course|understood)[\s,.!]+)*I(?:'ll|’ll| will) (?:now )?(?:hang up|call (?:you )?back)\b(?![^.!]*\b(?:if|unless)\b)[^.?!]*[.!]$/i;
-const promisesCallback = (reply: string) =>
-  reply
+const PROMISE_HANG_UP =
+  /^(?:(?:sure|okay|ok|alright|all right|right|got it|will do|no problem|of course|understood)[\s,.!]+)*I(?:'ll|’ll| will) (?:now )?hang up\b(?![^.!]*\b(?:if|unless)\b)[^.?!]*[.!]$/i;
+const promisesCallback = (reply: string, callBackHangUp: CallBackHangUp = "hang_up") => {
+  const re = callBackHangUp === "hang_up" ? PROMISE_SENTENCE : PROMISE_HANG_UP;
+  return reply
     .replace(/"[^"]*"?|“[^”]*”?/g, "") // quoted words are someone else's: a message being read back
     // Utterances run together unspaced ("One moment.Sure, I'll hang up."), but "3.30" is one number.
     .split(/(?<=[.?!])(?:\s+|(?=[A-Z]))/)
-    .some((sentence) => PROMISE_SENTENCE.test(sentence.trim()));
+    .some((sentence) => re.test(sentence.trim()));
+};
 /** Dictating a message for a thread: "send it a message saying I asked you to pause". */
 const DICTATING = /\b(send|message|saying|say that|tell (it|them|the))\b/i;
 /**
  * "Okay, pause and let me know when it comes back" yes; "don't pause", "can you explain pause?", "send it: I asked you
  * to pause" no. Only short turns count, so the word inside something longer the user is saying never hangs up. The
- * user's wake word in front counts as nothing ("10 & 2, hold").
+ * user's wake word in front counts as nothing ("10 & 2, hold"). Under `callBackHangUp` "ask" or "stay", asking to be
+ * called back without saying hang up, pause or hold does not hang up.
  */
-export const asksToPause = (said: string, wake = STANDARD_WAKE_WORD) =>
+export const asksToPause = (said: string, wake = STANDARD_WAKE_WORD, callBackHangUp: CallBackHangUp = "hang_up") =>
   said.trim().split(/\s+/).length <= 12 &&
   !/\?\s*$/.test(said) &&
   !DICTATING.test(said) &&
   !STAY_ON.test(said) &&
-  said.split(/[.!?;]+/).some((sentence) =>
-    PAUSE_COMMAND.test(withoutWakeWord(sentence.trim(), wake).replace(LEAD, "").replace(HANG_UP_THEN, "")),
-  );
+  said.split(/[.!?;]+/).some((sentence) => {
+    const clean = withoutWakeWord(sentence.trim(), wake).replace(LEAD, "");
+    const hadHangUp = HANG_UP_THEN.test(clean);
+    const body = hadHangUp ? clean.replace(HANG_UP_THEN, "") : clean;
+    return HOLD_COMMAND.test(body) || ((callBackHangUp === "hang_up" || hadHangUp) && CALLBACK_PAUSE_COMMAND.test(body));
+  });
+
+/**
+ * The user explicitly asked to end or pause the call alongside a call-back request ("Hang up and call me back",
+ * "Pause and call me back", "I'm done for now, call me back when it's done"): even under `callBackHangUp` "ask" or
+ * "stay", the call hangs up right away. Saying "Call me back when it's done" alone is false.
+ */
+export const asksToEndForCallBack = (said: string, wake = STANDARD_WAKE_WORD): boolean => {
+  if (!said.trim() || STAY_ON.test(said)) return false;
+  if (endsWithGoodbye(said) || asksToHangUp(said, wake)) return true;
+  return said.split(/[.!?;]+/).some((sentence) => {
+    const clean = withoutWakeWord(sentence.trim(), wake).replace(LEAD, "").replace(/[\s,]+$/, "");
+    if (!clean) return false;
+    return HOLD_COMMAND.test(clean) || HANG_UP_THEN.test(clean) || HANG_UP_COMMAND.test(clean) || AND_END_CALL.test(clean) || DONE_FOR_NOW.test(clean) || /^(?:good ?)?bye\b/i.test(clean);
+  });
+};
 
 /**
  * The user asks to end the call ("Nah, it's all good. Hang up", "10 & 2, end the call"), not to hold it or hear back.
@@ -206,6 +240,8 @@ export type EndState = {
   closing: EndReason | null;
   /** The user's wake word, which the phrase checks take off the front of what they say. */
   wake: string;
+  /** Whether asking for a call-back hangs up right away, offers to, or stays on the call. */
+  callBackHangUp: CallBackHangUp;
 };
 
 export type EndInput =
@@ -223,8 +259,11 @@ export type EndInput =
   | { type: "already_replied" }
   | { type: "activity" }
   | { type: "closing"; reason: EndReason }
-  /** `holding`: the backend is answering or a change awaits the user's yes, so a rollover waits (up to `ROLL_LATE` past the cap). */
-  | { type: "tick"; busy: boolean; idleMs: number; maxMs: number; stallMs?: number; holding?: boolean };
+  /**
+   * `holding`: the backend is answering or a change awaits the user's yes, so a rollover waits (up to `ROLL_LATE` past the
+   * cap). `busy` (a tool at work) and `answering` (the backend answering) hold off the idle close.
+   */
+  | { type: "tick"; busy: boolean; idleMs: number; maxMs: number; stallMs?: number; holding?: boolean; answering?: boolean };
 
 export type EndStep = {
   state: EndState;
@@ -239,11 +278,11 @@ export type EndStep = {
  * `said`: what the user said to open this session, if anything (their words after the wake word to come back from a
  * reading); `wake`: their wake word.
  */
-export function initialEndState(now: number, said = "", wake = STANDARD_WAKE_WORD): EndState {
+export function initialEndState(now: number, said = "", wake = STANDARD_WAKE_WORD, callBackHangUp: CallBackHangUp = "hang_up"): EndState {
   return {
     startedAt: now, lastActivity: now, lastAssistantDelta: 0, lastUserDelta: 0,
     userTurn: "", userWords: said.trim().slice(-USER_WORDS), reply: "", pauseAnswered: false, filler: null, awaitingReply: false,
-    endRequestedAt: 0, endReason: { kind: "goodbye" }, goodbyeUnasked: false, told: false, closing: null, wake,
+    endRequestedAt: 0, endReason: { kind: "goodbye" }, goodbyeUnasked: false, told: false, closing: null, wake, callBackHangUp,
   };
 }
 
@@ -289,7 +328,7 @@ export function step(previous: EndState, input: EndInput, now: number, correct: 
         request({ kind: "goodbye" }, "user said goodbye");
       } else if (state.userTurn && !state.endRequestedAt && asksToHangUp(correct(state.userTurn), state.wake)) {
         request({ kind: "goodbye" }, "user asked to hang up");
-      } else if (state.userTurn && !state.endRequestedAt && !state.pauseAnswered && asksToPause(correct(state.userTurn), state.wake)) {
+      } else if (state.userTurn && !state.endRequestedAt && !state.pauseAnswered && asksToPause(correct(state.userTurn), state.wake, state.callBackHangUp)) {
         request({ kind: "paused" }, "user asked to pause");
       }
       if (state.awaitingReply) state.filler = { at: now, text: "" };
@@ -297,7 +336,7 @@ export function step(previous: EndState, input: EndInput, now: number, correct: 
       if (state.filler) state.filler.text += input.delta;
       state.reply += input.delta;
       // Never on a call the user hasn't spoken in: a call-back or a return from a reading opens with Driver talking.
-      if (!state.endRequestedAt && !state.pauseAnswered && state.userWords.trim() && promisesCallback(state.reply)) {
+      if (!state.endRequestedAt && !state.pauseAnswered && state.userWords.trim() && promisesCallback(state.reply, state.callBackHangUp)) {
         request({ kind: "paused" }, "the voice said it would hang up");
       }
       state.userTurn = "";
@@ -358,8 +397,7 @@ export function step(previous: EndState, input: EndInput, now: number, correct: 
         result.decision = { closeNow: { kind: "max_duration" } };
         break;
       }
-      // Tool work holds off the idle close, but never for more than a minute.
-      const busy = input.busy && now - state.lastActivity < 60_000;
+      const { busy } = input;
       if (state.endRequestedAt) {
         // Time for the voice model's closing line to start and play out. A hand-off prompts no closing line (the phone
         // reads or records from here; `tool_answered` hangs up first), so only what it was already saying needs to finish.
@@ -382,7 +420,9 @@ export function step(previous: EndState, input: EndInput, now: number, correct: 
         }
         state.filler = null;
       }
-      if (!busy && now - state.lastActivity > input.idleMs) result.decision = { closeNow: { kind: "idle" } };
+      // A tool at work or the backend answering is never idle, however long it takes with nothing said (a tool that ran
+      // past a minute was hung up on as idle); one that never finishes is ended by the session's cap above.
+      if (!busy && !input.answering && now - state.lastActivity > input.idleMs) result.decision = { closeNow: { kind: "idle" } };
       break;
     }
   }

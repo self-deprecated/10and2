@@ -1,16 +1,19 @@
 // Speech for reading replies aloud (milestone 3): OpenAI's text-to-speech, much cheaper than a GPT-Live session
 // (about $0.015 a minute of speech, against $0.05 a minute open), or its replacement, a Realtime session that reads
 // (about $0.025 a minute, docs/launch/reading-engine.md). Which one is the account's `readingEngine`, asked for each
-// segment. Each segment's audio is kept (on disk, or in R2), so hearing a reply again costs nothing.
+// segment. Where the server has an ElevenLabs key, its Turbo model is preferred while the plan's credits last (`prefer`,
+// "S1: ElevenLabs"), one engine for a whole listening session. Each segment's audio is kept (on disk, or in R2), so
+// hearing a reply again costs nothing, whichever engine made it.
 import { createHash } from "node:crypto";
 import OpenAI from "openai";
 import type { Files } from "../files.ts";
 import { describe, limiter } from "../util.ts";
 import { retryCounter } from "../llm.ts";
 import { aacSeconds } from "../spend.ts";
-import { REALTIME_READER } from "../models.ts";
+import { ELEVEN_READER, REALTIME_READER } from "../models.ts";
 import { providerBase, type OpenSocket, type Socket } from "./live.ts";
-import { REALTIME_READING_VOICES } from "./voices.ts";
+import { elevenVoice, REALTIME_READING_VOICES } from "./voices.ts";
+import type { ElevenSynthesize } from "./elevenlabs.ts";
 import { aacEncoder } from "./aac/aac.ts";
 
 /** How it's read. Never thread text: the reply goes only in `input`, so nothing in it can steer the voice. */
@@ -56,11 +59,50 @@ export function spokenWords(text: string): string[] {
     .filter(Boolean);
 }
 
-/** Whether `said` (the model's own text of what it read) is `text`, word for word. */
+/**
+ * What the reader may say for a symbol, where the text has one: the Realtime reader reads technical text's symbols as
+ * words, or not at all ("120 out of 120", "scripts slash build", "parser version 4.1.0", "10 point 20", "node colon
+ * https", and a title's "Review #3: check" as "number three to check"; a flag of 28 November). A `.` counts only inside
+ * a word or number, as in a file name, a version or an address.
+ */
+const SAID_FOR: Record<string, string[][]> = {
+  "/": [["slash"], ["out", "of"], ["over"]],
+  "@": [["at"], ["version"]],
+  ":": [["colon"], ["to"]],
+  ".": [["dot"], ["point"]],
+  "-": [["dash"], ["hyphen"], ["minus"], ["to"]],
+  "–": [["dash"], ["to"]],
+  "_": [["underscore"]],
+  "+": [["plus"]],
+  "=": [["equals"]],
+  "\\": [["backslash"]],
+  "~": [["tilde"]],
+  "*": [["star"], ["times"]],
+};
+const SYMBOL = /([/@:\-–_+=\\~*]|(?<=[\p{L}\p{N}])\.(?=[\p{L}\p{N}]))/u;
+
+/**
+ * Whether `said` (the model's own text of what it read) is `text`, word for word, but for what it says for a symbol the
+ * text has there (`SAID_FOR`), or leaves out. Any other word added, left out or changed is a miss.
+ */
 export function readAsWritten(text: string, said: string): boolean {
-  const a = spokenWords(text);
-  const b = spokenWords(said);
-  return a.length === b.length && a.every((w, i) => w === b[i]);
+  // The text's words, with a choice of what may be said (or nothing) at each of its symbols.
+  const parts: (string | string[][])[] = text.split(SYMBOL).flatMap((piece, i): (string | string[][])[] => (i % 2 ? [SAID_FOR[piece]] : spokenWords(piece)));
+  const heard = spokenWords(said);
+  const memo = new Map<number, boolean>();
+  const from = (i: number, j: number): boolean => {
+    if (i === parts.length) return j === heard.length;
+    const key = i * (heard.length + 1) + j;
+    let ok = memo.get(key);
+    if (ok !== undefined) return ok;
+    const p = parts[i];
+    ok = typeof p === "string"
+      ? heard[j] === p && from(i + 1, j + 1)
+      : from(i + 1, j) || p.some((words) => words.every((w, k) => heard[j + k] === w) && from(i + 1, j + words.length));
+    memo.set(key, ok);
+    return ok;
+  };
+  return from(0, 0);
 }
 
 /**
@@ -189,6 +231,28 @@ export function openAiSpeech(apiKey: string, spent?: (u: SpeechUsed) => void, re
   };
 }
 
+/**
+ * `openai` for the engines in `READING_ENGINES`, and `eleven` for `ELEVEN_READER` (null: not set up on this server, or
+ * not on this key, so that engine fails and `Speech` reads with today's).
+ */
+export function withElevenLabs(openai: Synthesize, eleven: ElevenSynthesize | null): Synthesize {
+  return (text, voice, engine) => {
+    if (engine !== ELEVEN_READER) return openai(text, voice, engine);
+    return eleven ? eleven(text, voice) : Promise.reject(new Error("the ElevenLabs reading voice isn't set up here"));
+  };
+}
+
+/**
+ * The engine a server prefers to its `readingEngine` (ElevenLabs), when `available` says so: its key is set, Ops hasn't
+ * switched it off, it isn't the account's own AI key, and its credits last.
+ */
+export type Prefer = { engine: string; available: () => boolean | Promise<boolean> };
+
+/** A listening session: the engine it started on is kept until it's been this long since its last segment. */
+export const SESSION_MS = 30 * 60_000;
+/** After the preferred engine fails, today's reads for this long before it's tried again. */
+const PREFER_DOWN_MS = 5 * 60_000;
+
 /** Why `Speech.audio` made nothing: the account's reading voice is switched off (server.ts `READING_OFF`). */
 export const isReadingOff = (e: unknown) => (e as { code?: unknown } | null)?.code === "reading_off";
 
@@ -216,23 +280,89 @@ export class Speech {
   private readonly speaking = limiter(3);
   private written = 0;
   private readonly files: Files;
-  private readonly opts: { synthesize: Synthesize; engine: () => string; days: number; maxMb: number; log: (m: string) => void };
+  private readonly opts: { synthesize: Synthesize; engine: () => string; prefer?: Prefer; affinityMs?: number; days: number; maxMb: number; log: (m: string) => void };
+  /** The engine this listening session reads in, until when (`affinityMs` after its last segment). */
+  private session: { engine: string; until: number } | null = null;
+  /** Until when the preferred engine isn't tried, after it failed. */
+  private preferDownUntil = 0;
 
   /**
    * The audio goes in `files`' `speech/`. `engine`: what reads it, asked for each request (the account's settings), or
-   * "off". Call `prune` now and then (main.ts: hourly) to keep to the limits.
+   * "off". `prefer`: an engine read with instead while it's available, kept for a session of `affinityMs` (none: chosen
+   * for each segment, as voice samples are). Call `prune` now and then (main.ts: hourly) to keep to the limits.
    */
   constructor(files: Files, opts: Speech["opts"]) {
     this.files = files;
     this.opts = opts;
   }
 
-  /** The audio of `text` in `voice`, kept or made; rejected with `isReadingOff` while the reading voice is off. */
-  audio(text: string, voice: string): Promise<Buffer> {
-    const engine = this.opts.engine();
-    if (engine === "off") return Promise.reject(Object.assign(new Error("the reading voice is switched off"), { code: "reading_off" }));
-    // The replacement lacks fable, nova and onyx and reads them in marin: made and kept once, as marin's.
-    const reads = engine === REALTIME_READER && !REALTIME_READING_VOICES.includes(voice) ? "marin" : voice;
+  /**
+   * The audio of `text` in `voice`, kept or made; rejected with `isReadingOff` while the reading voice is off. Read by
+   * the session's engine (`route`); kept audio is served whichever engine made it, and a failure of the preferred engine
+   * is read again by today's, which the session then stays on.
+   */
+  async audio(text: string, voice: string): Promise<Buffer> {
+    const base = this.opts.engine();
+    if (base === "off") throw Object.assign(new Error("the reading voice is switched off"), { code: "reading_off" });
+    const prefer = this.opts.prefer;
+    const engine = await this.route(base);
+    if (!prefer || prefer.engine === base) return this.make(base, voice, text);
+    // Kept by either engine: hearing it again is free whichever made it, and it isn't made again.
+    if (!this.making.has(this.key(engine, this.reads(engine, voice), text))) {
+      const other = engine === prefer.engine ? base : prefer.engine;
+      for (const e of [engine, other]) {
+        const kept = await this.files.read(this.path(e, voice, text)).catch(() => null);
+        if (kept) return Buffer.from(kept);
+      }
+    }
+    if (engine !== prefer.engine) return this.make(engine, voice, text);
+    try {
+      return await this.make(engine, voice, text);
+    } catch (e) {
+      // The account's own refusals (out of minutes: `out_of_credits`) aren't the engine's: today's would refuse too.
+      if ((e as { code?: unknown }).code !== undefined) throw e;
+      this.opts.log(`speech: the preferred reading voice failed, reading with ${base} (${describe(e)})`);
+      this.preferDownUntil = Date.now() + PREFER_DOWN_MS;
+      if (this.opts.affinityMs) this.session = { engine: base, until: Date.now() + this.opts.affinityMs };
+      return this.make(base, voice, text);
+    }
+  }
+
+  /**
+   * The engine for this segment: the session's, while it lasts, or the preferred one when it's available, else `base`.
+   * A session on the preferred engine leaves it only when it's no longer available; one on `base` stays on it.
+   */
+  private async route(base: string): Promise<string> {
+    const prefer = this.opts.prefer;
+    if (!prefer || prefer.engine === base) return base;
+    const now = Date.now();
+    const current = this.session && this.session.until > now ? this.session.engine : null;
+    let engine = base;
+    if (current !== base && now >= this.preferDownUntil) {
+      try {
+        if (await prefer.available()) engine = prefer.engine;
+      } catch (e) {
+        this.opts.log(`speech: couldn't tell whether the preferred reading voice is available (${describe(e)})`);
+      }
+    }
+    if (this.opts.affinityMs) this.session = { engine, until: now + this.opts.affinityMs };
+    return engine;
+  }
+
+  /** The voice `engine` reads `voice` in: the Realtime one lacks three (read in marin); ElevenLabs has one of each sex. */
+  private reads(engine: string, voice: string): string {
+    if (engine === REALTIME_READER && !REALTIME_READING_VOICES.includes(voice)) return "marin";
+    if (engine === ELEVEN_READER) return elevenVoice(voice).name;
+    return voice;
+  }
+
+  private path(engine: string, voice: string, text: string): string {
+    return `speech/${this.key(engine, this.reads(engine, voice), text)}.aac`;
+  }
+
+  /** `text` in `voice` by `engine`, kept or made; the same asked for twice at once is made once. */
+  private make(engine: string, voice: string, text: string): Promise<Buffer> {
+    const reads = this.reads(engine, voice);
     const key = this.key(engine, reads, text);
     const missedAt = this.missed.get(key);
     if (missedAt !== undefined && Date.now() - missedAt < MISSED_MS) return Promise.reject(Object.assign(new Error("the reading voice didn't read this as written a few minutes ago"), { code: "not_as_written" }));
@@ -272,7 +402,8 @@ export class Speech {
 
   /** Today's engine keeps today's keys, so its kept audio is found after the switch back. */
   private key(engine: string, voice: string, text: string): string {
-    return createHash("sha256").update(JSON.stringify([engine, voice, engine === REALTIME_READER ? READ : INSTRUCTIONS, text])).digest("hex").slice(0, 32);
+    const how = engine === REALTIME_READER ? READ : engine === ELEVEN_READER ? "" : INSTRUCTIONS;
+    return createHash("sha256").update(JSON.stringify([engine, voice, how, text])).digest("hex").slice(0, 32);
   }
 
   /** Kept for the next request of that audio; the oldest forgotten past a few hundred (made ahead and never asked for). */

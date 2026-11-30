@@ -163,3 +163,18 @@ export function correctArgs(value: unknown, vocabulary: Vocabulary, key = ""): u
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, correctArgs(v, vocabulary, k)]));
   return value;
 }
+
+/**
+ * `GET /api/vocabulary` and `PUT /api/vocabulary`, for the brain's server and the cloud's object alike: the user's own
+ * list whether or not the phone is in demo mode, so each answers it before a demo request goes to the demo.
+ */
+export async function vocabularyRoute(store: { get(key: string): string | null; set(key: string, value: string): void }, req: Request, path: string, body: () => Promise<unknown>): Promise<{ status: number; body: unknown } | null> {
+  if (req.method === "GET" && path === "/api/vocabulary") return { status: 200, body: { words: merge(ownOf(store)) } };
+  if (req.method === "PUT" && path === "/api/vocabulary") {
+    const own = parseOwn(await body().catch(() => null));
+    if (typeof own === "string") return { status: 400, body: { error: own, code: "bad_request" } };
+    store.set(STORE_KEY, JSON.stringify(own));
+    return { status: 200, body: { words: merge(own) } };
+  }
+  return null;
+}

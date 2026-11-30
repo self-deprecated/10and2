@@ -2,7 +2,7 @@
 // 10and2: the connector. Credentials and backend code live here, on the machine doing the work; the brain holds only
 // a hash of this machine's credential.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,7 +14,7 @@ import { Local } from "./local.ts";
 import { Expired, linkUrl, originOf, pair } from "./pair.ts";
 import { configDirectory, databasePath, hookSocket, stateDirectory } from "./paths.ts";
 import { addMachine, brainDb, brainEnvPath, brainOrigin, brainPort, DEFAULT_PORT, machines, readBrainEnv, removeMachine, validName, writeBrainEnv } from "./brain.ts";
-import { AGENTS, type Agent, defaultPolicyPath, DOCUMENT_MODES, type DocumentAccess, loadPolicy, parsePolicy, readGuard, readSettings, rulesOf, validBase, visible } from "./policy.ts";
+import { AGENTS, type Agent, BUILDERS, type BuilderAgent, defaultPolicyPath, DOCUMENT_MODES, type DocumentAccess, loadPolicy, parsePolicy, readGuard, readSettings, rulesOf, validBase, visible } from "./policy.ts";
 import type { HeldSummary } from "./gate.ts";
 import { describeFound, detect, NAMES, ORDER, type Found } from "./agents.ts";
 import { versionWarning } from "./versions.ts";
@@ -29,6 +29,9 @@ import { ClaudeAdapter, hooksStatus, hooksUnavailable, installHooks, refreshGate
 import { CodexAdapter, defaultCodexHome } from "./codex/adapter.ts";
 import { PiAdapter } from "./pi/adapter.ts";
 import { CursorAdapter } from "./cursor/adapter.ts";
+import { BuilderAdapter } from "./builders/adapter.ts";
+import { builderFor, SERVERS } from "./builders/index.ts";
+import { login as builderLogin, revoke as builderRevoke, TokenStore } from "./builders/oauth.ts";
 import { installPiExtension, piAgentDir, piExtensionStatus, uninstallPiExtension } from "./pi/extension.ts";
 import { runPiTurn } from "./pi/turn.ts";
 import { AcpAdapter } from "./acp/adapter.ts";
@@ -37,7 +40,7 @@ import { GeminiSource } from "./gemini/source.ts";
 import { CopilotSource, copilotDir } from "./copilot/source.ts";
 import { copilotExtensionStatus, installCopilotExtension, uninstallCopilotExtension, updateCopilotExtension } from "./copilot/extension.ts";
 import { installOpenCodePlugin, OpenCodeAdapter, openCodePluginStatus, uninstallOpenCodePlugin } from "./opencode/index.ts";
-import { describe, replaceFile } from "./util.ts";
+import { describe, maskedEmail, replaceFile } from "./util.ts";
 import { openBrowser, opener } from "./browser.ts";
 import { cancelWaiting, deviceOf, Schedules } from "./schedules.ts";
 import { shownClock } from "../brain/src/zone.ts";
@@ -54,6 +57,7 @@ const usage = () => `${bold("10and2")} ${VERSION} ${dim("·")} connects this com
 
   ${cmd("10and2 setup")}     connect this computer (opens your browser to approve it)
   ${cmd("10and2 status")}    whether it's connected, and what 10 & 2 can see and do here
+  ${cmd("10and2 whoami")}    which 10 & 2 account it's signed in to
   ${cmd("10and2 agents")}    choose which coding agents to connect, and what 10 & 2 may do
   ${cmd("10and2 features")}  turn opt-in features on or off (e.g. ${cmd("10and2 features documents on")})
   ${cmd("10and2 revoke")}    disconnect this computer
@@ -65,6 +69,8 @@ More
   ${cmd("10and2 pi install|uninstall|status")}     10 & 2 reaches the Pi sessions you have open
   ${cmd("10and2 opencode install|uninstall|status")}  10 & 2 reaches the OpenCode sessions you have open
   ${cmd("10and2 copilot install|uninstall|status")}   10 & 2 reaches the Copilot CLI sessions you have open
+  ${cmd("10and2 lovable login|logout|status")}      10 & 2 reaches your Lovable projects (signs in through your browser)
+  ${cmd("10and2 v0 login|logout|status")}           10 & 2 reaches your v0 chats (signs in through your browser)
   ${cmd("10and2 run")}                         run in this terminal instead of at login
   ${cmd("10and2 token")}                       a token, for a brain you configure by hand
 
@@ -110,6 +116,7 @@ const TAKES: Record<string, { words: number; flags: string[] }> = {
   features: { words: 2, flags: ["yes"] },
   run: { words: 0, flags: ["wait-for-credential", "fatal-exit"] },
   status: { words: 0, flags: ["verbose"] },
+  whoami: { words: 0, flags: [] },
   revoke: { words: 0, flags: ["yes"] },
   uninstall: { words: 0, flags: ["yes"] },
   autostart: { words: 1, flags: [] },
@@ -117,6 +124,8 @@ const TAKES: Record<string, { words: number; flags: string[] }> = {
   pi: { words: 1, flags: [] },
   opencode: { words: 1, flags: [] },
   copilot: { words: 1, flags: [] },
+  lovable: { words: 1, flags: ["yes"] },
+  v0: { words: 1, flags: ["yes"] },
   "pi-turn": { words: 0, flags: [] },
   "acp-turn": { words: 0, flags: [] },
   "login-service": { words: 1, flags: [] },
@@ -152,6 +161,7 @@ try {
     case "features": await featuresCommand(); break;
     case "run": await runConnector(); break;
     case "status": await status(); break;
+    case "whoami": await whoami(); break;
     case "revoke": await revoke(); break;
     case "uninstall": await uninstall(); break;
     case "autostart": await autostart(); break;
@@ -160,6 +170,7 @@ try {
     case "pi": piCommand(); break;
     case "opencode": await openCodeCommand(); break;
     case "copilot": copilotCommand(); break;
+    case "lovable": case "v0": await builderCommand(command as BuilderAgent); break;
     case "pi-turn": process.exitCode = await runPiTurn(); break; // the connector runs this; it must stay silent
     case "acp-turn": process.exitCode = await runAcpTurn(); break; // the connector runs this; it must stay silent
     // Windows runs this at login (service.ts runEntry); it must stay silent.
@@ -193,7 +204,9 @@ function readPolicyFile(): any | null {
   try { return JSON.parse(readSettings(path)); } catch { throw new Error(`${path} isn't JSON; fix or remove it, then run setup again.`); }
 }
 function writePrivate(path: string, text: string) {
+  // The mode is only a new folder's: one already there keeps its own until it's set.
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+  chmodSync(join(path, ".."), 0o700);
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, text, { mode: 0o600 });
   replaceFile(tmp, path);
@@ -536,6 +549,7 @@ async function approve(origin: string, name: string): Promise<string> {
     const onSigint = () => controller.abort();
     process.once("SIGINT", onSigint);
     let wait: ReturnType<typeof spinner> | undefined;
+    let waiting = "";
     try {
       return await pair(origin, { name, platform: process.platform }, {
         signal: controller.signal,
@@ -545,8 +559,10 @@ async function approve(origin: string, name: string): Promise<string> {
           say(`    ${accent(p.verificationUrl)}`);
           say(`    The page should show the code ${bold(p.userCode)}.\n`);
           openBrowser(p.verificationUrl);
-          wait = spinner(`Waiting for you to approve it ${dim(!process.stdin.isTTY ? "" : opener(p.verificationUrl) ? "· Enter opens the page again · Ctrl-C cancels" : "· Ctrl-C cancels")}`);
+          waiting = `Waiting for you to approve it ${dim(!process.stdin.isTTY ? "" : opener(p.verificationUrl) ? "· Enter opens the page again · Ctrl-C cancels" : "· Ctrl-C cancels")}`;
+          wait = spinner(waiting);
         },
+        unreachable: () => { wait?.clear(); warn("Can't reach 10 & 2. Still trying…"); wait = spinner(waiting); },
       });
     } catch (e) {
       wait?.clear();
@@ -702,6 +718,15 @@ async function runConnector() {
   // Gemini CLI and Copilot CLI, through their ACP mode: neither dedupes a prompt, so a lost outcome is never sent again.
   const acp = (source: GeminiSource | CopilotSource) => new AcpAdapter({ policy, source, db: join(stateDirectory(), `${source.agent}.db`), stateDir: join(stateDirectory(), source.agent), log });
   const gemini = policy.gemini ? acp(new GeminiSource()) : null;
+  // Lovable and v0, through their own servers with this computer's sign-in: on in the policy and signed in.
+  const builders: BuilderAdapter[] = [];
+  for (const agent of BUILDERS) {
+    if (!policy[agent]) continue;
+    const store = new TokenStore(agent);
+    const tokens = await store.load().catch(() => null);
+    if (!tokens) { log(`${agent}: not signed in; \`10and2 ${agent} login\` signs in`); continue; }
+    builders.push(new BuilderAdapter({ policy, builder: builderFor(agent, tokens, VERSION, store), db: join(stateDirectory(), `${agent}.db`), log }));
+  }
   const copilot = policy.copilot ? acp(new CopilotSource()) : null;
   const adapter = new Local([
     ...(t3 ? [{ prefix: "", adapter: t3, retrySafe: true }] : []),
@@ -712,6 +737,7 @@ async function runConnector() {
     ...(gemini ? [{ prefix: "gemini", adapter: gemini }] : []),
     ...(copilot ? [{ prefix: "copilot", adapter: copilot }] : []),
     ...(cursor ? [{ prefix: "cursor", adapter: cursor }] : []),
+    ...builders.map((b) => ({ prefix: b.name, adapter: b })),
   ], policy, () => ledger.sends(), (key, found) => { try { ledger.claim(key, found); } catch (e) { log(`ledger: couldn't keep a send's message (${describe(e)})`); } });
   let privacyAsking = false;
   // Sends and starts set up for later, held here and run at their time while the link says nothing was stopped since.
@@ -752,6 +778,7 @@ async function runConnector() {
   void pi?.start().then(() => log("pi: reading sessions"), (e) => log(`pi: ${describe(e)}`));
   for (const a of [gemini, copilot]) void a?.start().then(() => log(`${a.name}: reading sessions`), (e) => log(`${a.name}: ${describe(e)}`));
   void cursor?.start().then(() => log("cursor: reading chats"), (e) => log(`cursor: ${describe(e)}`));
+  for (const b of builders) void b.start().catch(() => { /* said by the adapter, which keeps trying */ });
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
@@ -776,11 +803,17 @@ async function status() {
   const cred = await new Credentials().load(origin).catch((e) => { bad(describe(e)); return null; });
   const token = !cred && process.env.TENANDTWO_TOKEN;
   const key = cred?.secret ?? (token || undefined);
+  // Asked while the rest is read; a slow or unreachable 10 & 2 just leaves the email out.
+  const who = cred && paired(origin, cred.secret) ? whoIs(origin, cred.secret, 3_000) : null;
   const service = new Service();
   await repairService(service);
   const s = await service.state();
   const st = readStatus();
   const alive = st?.pid ? connectorRunning(st.pid) : false;
+  const asked = await who;
+  const email = asked && asked !== "refused" && "email" in asked ? asked.email : null;
+  // Mostly hidden: status is what gets pasted and screenshotted; whoami says it in full.
+  const named = `${account(origin, key)}${email ? ` as ${maskedEmail(email)}` : ""}`;
 
   // A brain of your own has no website to approve this computer on, so plain setup can't connect it again.
   if (!cred && !token) bad(`Not connected to ${account(origin, key)}: ${cmd(paired(origin) ? "10and2 setup" : `10and2 setup --brain=${origin} --token`)} connects it.`);
@@ -791,8 +824,8 @@ async function status() {
     say(`  To connect it again: ${cmd("10and2 revoke")}, then ${cmd("10and2 setup")}.`);
   }
   else if (!alive) bad(`Not running. ${!s.installed ? `${cmd("10and2 autostart on")} keeps it running.` : isAbsolute(s.logs) && !existsSync(s.logs) ? "It starts at your next sign-in." : `It should start at login; see ${s.logs}`}${st?.error ? ` ${dim(`(last: ${st.error})`)}` : ""}`);
-  else if (st.linked) ok(`Connected to ${account(origin, key)} ${dim(`· ${Date.now() - Date.parse(st.since) < 10_000 ? "just now" : `for ${ago(st.since)}`}`)}${st.threads !== undefined ? ` ${dim("·")} ${sizeText(st)}` : ""}`);
-  else warn(`Connecting to ${account(origin, key)}${st.error ? `: ${st.error}` : ""}`);
+  else if (st.linked) ok(`Connected to ${named} ${dim(`· ${Date.now() - Date.parse(st.since) < 10_000 ? "just now" : `for ${ago(st.since)}`}`)}${st.threads !== undefined ? ` ${dim("·")} ${sizeText(st)}` : ""}`);
+  else warn(`Connecting to ${named}${st.error ? `: ${st.error}` : ""}`);
   // What macOS keeps from the running connector (privacy.ts), as it last found.
   if (alive) for (const why of Array.isArray(st.privacy) ? st.privacy : []) warn(why);
   // T3 Code stopped on its own; the other agents are still connected.
@@ -854,6 +887,52 @@ async function status() {
     const device = cred ? parseCredential(cred.secret) : null;
     note(dim(!cred && !token ? "No key it can read" : `Key in ${cred ? where(cred.store) : "TENANDTWO_TOKEN"}${device ? `, device ${device.deviceId} of ${device.userId}` : ""}`));
     note(dim(`Link ${policy.brain}${st?.pid ? `, pid ${st.pid}, version ${st.version}` : ""}`));
+  }
+}
+
+/**
+ * Whose 10 & 2 account this computer's key is in, as 10 & 2 says (`GET /connector/me`): its email (null when 10 & 2
+ * can't say right now) and what it calls this computer; "refused" when it doesn't know the key; `{ error }` for any other
+ * error answer (404 from a 10 & 2 older than the question); null when it can't be reached, or what answered isn't
+ * 10 & 2 (a Wi-Fi sign-in page's 200).
+ */
+async function whoIs(origin: string, secret: string, ms: number): Promise<{ email: string | null; machine: string | null } | { error: number } | "refused" | null> {
+  try {
+    const res = await fetch(`${origin}/connector/me`, { headers: { authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(ms) });
+    if (res.status === 401) return "refused";
+    if (!res.ok) return { error: res.status };
+    const body: any = await res.json().catch(() => null);
+    if (!body || typeof body !== "object") return null;
+    return { email: typeof body.email === "string" ? body.email : null, machine: typeof body.machine === "string" ? body.machine : null };
+  } catch { return null; }
+}
+
+/** `10and2 whoami`: which 10 & 2 account this computer is signed in to. */
+async function whoami() {
+  const policy = readPolicyFile();
+  if (!policy) { bad(`Not connected yet. ${cmd("10and2 setup")} connects this computer.`); process.exitCode = 1; return; }
+  const origin = policy.brain ? originOf(policy.brain) : DEFAULT_ORIGIN;
+  const cred = await new Credentials().load(origin).catch((e) => { bad(describe(e)); return null; });
+  if (!cred) { bad(`Not connected to ${account(origin)}: ${cmd(paired(origin) ? "10and2 setup" : `10and2 setup --brain=${origin} --token`)} connects it.`); process.exitCode = 1; return; }
+  // A brain of your own takes a token, not a sign-in: there's no account to name.
+  if (!paired(origin, cred.secret)) { say(`Connected to ${account(origin, cred.secret)} with a token: it has no account to sign in to.`); return; }
+  const spin = spinner("Asking 10 & 2");
+  const who = await whoIs(origin, cred.secret, 10_000);
+  if (who === "refused") {
+    spin.bad(`${account(origin, cred.secret)} doesn't know this computer any more (removed on the website, or set up again elsewhere).`);
+    say(`  To connect it again: ${cmd("10and2 revoke")}, then ${cmd("10and2 setup")}.`);
+    process.exitCode = 1;
+  } else if (!who) {
+    spin.bad(`Couldn't reach ${hostOf(origin)} to ask. Check your internet connection and try again.`);
+    process.exitCode = 1;
+  } else if ("error" in who) {
+    spin.bad(`10 & 2 couldn't say which account this is (error ${who.error}). Try again later.`);
+    process.exitCode = 1;
+  } else {
+    const where = origin === DEFAULT_ORIGIN ? "" : ` ${dim(`· ${hostOf(origin)}`)}`;
+    if (who.email) spin.ok(`Signed in as ${bold(who.email)}${where}`);
+    else spin.warn(`Signed in to ${account(origin, cred.secret)}, but it couldn't say which email right now. Try again in a minute.`);
+    if (who.machine) note(`This computer is ${who.machine} in 10 & 2.`);
   }
 }
 
@@ -984,6 +1063,61 @@ function piCommand() {
     missing: `10and2's Pi extension isn't installed${sub === "uninstall" ? " anymore" : ""}. ${cmd("10and2 pi install")} adds it.`,
     foreign: `${s.path} is another extension, not 10and2's, so it's left as it is.`,
   }[s.state]);
+}
+
+/**
+ * `10and2 lovable|v0 login|logout|status`: this computer signed in to an app builder through the browser, as its own
+ * client (builders/oauth.ts), its tokens kept in the secret store, and the builder turned on (or off) in the policy.
+ */
+async function builderCommand(agent: BuilderAgent) {
+  const server = SERVERS[agent];
+  const store = new TokenStore(agent);
+  const raw = readPolicyFile();
+  const turn = async (on: boolean) => {
+    if (!raw) return;
+    // Off is left out rather than written, as setup does (choose.ts `policyFields`), so an older 10and2 reads the file.
+    const next = { ...raw };
+    if (next.agents && typeof next.agents === "object") { next.agents = { ...next.agents, [agent]: on }; if (!on) delete next.agents[agent]; }
+    else if (on) next[agent] = true;
+    else delete next[agent];
+    parsePolicy(JSON.stringify(next));
+    writePrivate(defaultPolicyPath(), JSON.stringify(next, null, 2) + "\n");
+    const service = new Service();
+    if (service.supported && (await service.state()).running) { await service.restart(); ok("The connector restarted with it"); }
+    else note(dim(`It applies when the connector next starts (${cmd("10and2 run")}, or ${cmd("10and2 autostart on")}).`));
+  };
+  const reach = async (tokens: Awaited<ReturnType<TokenStore["load"]>>) => {
+    const b = builderFor(agent, tokens!, VERSION, store);
+    const places = await b.places();
+    const threads = await b.threads(places);
+    return `${threads.length} ${agent === "lovable" ? `project${threads.length === 1 ? "" : "s"}` : `chat${threads.length === 1 ? "" : "s"}`}`;
+  };
+  if (sub === "login") {
+    if (!raw) throw new Error(`This computer isn't set up yet: ${cmd("10and2 setup")} connects it first.`);
+    say(`Signing in to ${server.name}. Approve 10 & 2 in the page that opens in your browser.`);
+    const tokens = await builderLogin({ endpoint: server.endpoint, scope: server.scope, open: (url) => { note(dim(url)); openBrowser(url); } });
+    await store.save(tokens);
+    let seen = "";
+    try { seen = ` · ${await reach(tokens)}`; } catch { /* signed in; read once the connector runs */ }
+    ok(`Signed in to ${server.name}${seen}`);
+    note(dim(`Each message 10 & 2 sends there uses your ${server.name} credits, as if you'd typed it.`));
+    await turn(true);
+    return;
+  }
+  if (sub === "logout") {
+    const tokens = await store.load();
+    if (tokens) await builderRevoke(tokens);
+    await store.delete();
+    ok(`Signed out of ${server.name} on this computer`);
+    if (raw && (raw.agents?.[agent] || raw[agent])) await turn(false);
+    return;
+  }
+  if (sub !== "status") throw new Error(`${cmd(`10and2 ${agent}`)} takes login, logout or status.`);
+  const tokens = await store.load();
+  if (!tokens) { say(`Not signed in to ${server.name}. ${cmd(`10and2 ${agent} login`)} signs in.`); return; }
+  try { ok(`Signed in to ${server.name} · ${await reach(tokens)}`); }
+  catch (e) { bad(`Signed in to ${server.name}, but it couldn't be reached (${describe(e)}). ${cmd(`10and2 ${agent} login`)} signs in again.`); }
+  if (raw && !parsePolicy(JSON.stringify(raw))[agent]) note(dim(`It's off in this computer's settings: ${cmd("10and2 agents")} turns it on.`));
 }
 
 /** `10and2 copilot …`: 10and2's extension in Copilot's own extensions folder, with Copilot's experimental features on. */
@@ -1163,6 +1297,8 @@ async function brainRun(path: string) {
   delete process.env.T3_CLI;
   process.env.DRIVER_DB ||= brainDb();
   mkdirSync(dirname(process.env.DRIVER_DB), { recursive: true, mode: 0o700 });
+  // Its own folder kept private even if it was made before; one set by hand is the user's to keep.
+  if (process.env.DRIVER_DB === brainDb()) chmodSync(dirname(process.env.DRIVER_DB), 0o700);
   // Next to this file both in the package (dist/10and2.js) and in a checkout (src/main.ts, after `npm run build`).
   const bundle = new URL("../dist/brain/main.js", import.meta.url);
   if (!existsSync(bundle)) throw new Error("This copy of 10and2 was built without the brain: `npm run build` builds it.");

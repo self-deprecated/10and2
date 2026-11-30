@@ -11,7 +11,11 @@ import type { CheckKind, OwnChecks } from "./checks.ts";
 export type RuntimeMode = LaunchProfile["runtimeMode"];
 
 /** The coding agents a connector can read, each with its own adapter. */
-export const AGENTS = ["t3", "claude", "codex", "opencode", "pi", "gemini", "copilot", "cursor"] as const;
+export const AGENTS = ["t3", "claude", "codex", "opencode", "pi", "gemini", "copilot", "cursor", "lovable", "v0"] as const;
+/** The app builders among them: hosted, reached through their own servers with the person's sign-in, not through folders here. */
+export const BUILDERS = ["lovable", "v0"] as const;
+export type BuilderAgent = (typeof BUILDERS)[number];
+export const isBuilder = (a: string): a is BuilderAgent => (BUILDERS as readonly string[]).includes(a);
 export type Agent = (typeof AGENTS)[number];
 /**
  * Whether this connector may read prose documents linked by an agent's reply (opt-in, off by default):
@@ -57,6 +61,10 @@ export type Policy = {
   copilot?: boolean;
   /** Whether Cursor's CLI agent (`cursor-agent`) chats are read here (absent: off). */
   cursor?: boolean;
+  /** Whether Lovable's projects are read here, through its server with this computer's sign-in (absent: off). */
+  lovable?: boolean;
+  /** Whether v0's chats are read here, through its server with this computer's sign-in (absent: off). */
+  v0?: boolean;
   /** Whether a follow-up may reach a session that's open (in a terminal, a background session, still running). On by default. */
   steer: boolean;
   /** Whether Driver may answer an agent's questions and plans. On by default. */
@@ -135,14 +143,20 @@ export function defaultPolicyPath(env: NodeJS.ProcessEnv = process.env): string 
   return join(configDirectory(env), "connector.json");
 }
 
-const expand = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\")) ? join(homedir(), p.slice(2)) : p);
+const expand = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\")) ? `${homedir()}${sep}${p.slice(2)}` : p);
 
-/** Resolve missing tails through the nearest existing ancestor, without hiding symlinks or access errors. */
+/**
+ * Resolve missing tails through the nearest existing ancestor, without hiding symlinks or access errors. A `..` is left
+ * for the system to follow, as it does after a link (`/proj/link/../x` is next to the link's target, not `/proj/x`), so
+ * it's never collapsed first; one in a missing tail isn't followed at all.
+ */
 function real(p: string): string | null {
-  let ancestor = resolve(expand(p));
+  const full = expand(p);
+  let ancestor = isAbsolute(full) ? full : resolve(full);
   const tail: string[] = [];
   for (;;) {
-    try { return join(realpathSync(ancestor), ...tail); }
+    // Node's own realpath collapses a `..` before it looks; the system's follows the links first.
+    try { return tail.includes("..") ? null : join((/(^|[\\/])\.\.([\\/]|$)/.test(ancestor) ? realpathSync.native : realpathSync)(ancestor), ...tail); }
     catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") return null;
       // A dangling symlink exists but cannot be resolved; walking past it would grant its lexical path.
@@ -193,7 +207,7 @@ export function parsePolicy(text: string): Policy {
   if (raw.claude !== undefined && typeof raw.claude !== "boolean") throw bad("claude must be true or false");
   if (raw.t3 !== undefined && typeof raw.t3 !== "boolean") throw bad("t3 must be true or false");
   // Which agents are on: `agents` (true, false, or an object narrowing that agent), or the older top-level booleans.
-  const on: Record<Agent, boolean> = { t3: true, claude: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false };
+  const on: Record<Agent, boolean> = { t3: true, claude: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false };
   const limits: Partial<Record<Agent, Limit>> = {};
   if (raw.agents !== undefined) {
     if (typeof raw.agents !== "object" || raw.agents === null || Array.isArray(raw.agents)) throw bad("agents must be an object");
@@ -220,7 +234,7 @@ export function parsePolicy(text: string): Policy {
   } else {
     for (const k of AGENTS) if (raw[k] !== undefined && typeof raw[k] !== "boolean") throw bad(`${k} must be true or false`);
     on.t3 = raw.t3 ?? true;
-    for (const k of ["claude", "codex", "opencode", "pi", "cursor"] as const) on[k] = raw[k] ?? false;
+    for (const k of AGENTS) if (k !== "t3") on[k] = raw[k] ?? false;
   }
   if (!AGENTS.some((k) => on[k])) throw bad("every coding agent is off, so there's nothing to connect");
   for (const k of ["steer", "answer"]) if (raw[k] !== undefined && typeof raw[k] !== "boolean") throw bad(`${k} must be true or false`);

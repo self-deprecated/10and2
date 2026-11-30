@@ -13,9 +13,9 @@ const parts = (name: string) => {
 const renamed = (p: Place, extra: string) => ({ ...p, name: `${parts(p.name).base} (${extra})${parts(p.name).on}` });
 
 /** The coding apps a new thread can start in, as said. A connector names each by a prefix (after the machine's own); T3 Code's places have none. */
-export const APPS = { t3: "T3 Code", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor" } as const;
+export const APPS = { t3: "T3 Code", claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", lovable: "Lovable", v0: "v0" } as const;
 export type App = keyof typeof APPS;
-const appOf = (p: Place): App => (/(?:^|\|)(claude|codex|pi|opencode|gemini|copilot|cursor):/.exec(p.id)?.[1] as App | undefined) ?? "t3";
+const appOf = (p: Place): App => (/(?:^|\|)(claude|codex|pi|opencode|gemini|copilot|cursor|lovable|v0):/.exec(p.id)?.[1] as App | undefined) ?? "t3";
 /** The agent a place belongs to, said ("Claude Code"), or null for T3 Code's. */
 const agentOf = (p: Place) => (appOf(p) === "t3" ? null : APPS[appOf(p)]);
 
@@ -97,15 +97,43 @@ export function newThreadDefaultsOf(v: unknown): NewThreadDefaults {
 const names = (said: string, names: string[]) => names.some((n) => new RegExp(`(?<![\\p{L}\\p{N}])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "iu").test(said));
 
 /**
+ * The one of `machines` that `said` names as where to start ("… on Fenestra", "… in Fenestra", "driver, on Quartz"), as
+ * given in `machines`; null for none, or more than one. Not a machine's name alone ("the lattice project"). Pure.
+ */
+export function machineSaid(said: string, machines: string[]): string | null {
+  const hit = [...new Set(machines)].filter((m) => names(said, [`on ${m}`, `in ${m}`]));
+  return hit.length === 1 ? hit[0] : null;
+}
+
+/**
+ * The machines a new thread could start on: those with places, as said in their names, and any other the brain knows
+ * of, connected or not (`connectionStatus`, by its configured name: "fenestra" is said "Fenestra"). One of each.
+ */
+export function knownMachines(places: Place[], status: { name: string }[] = []): string[] {
+  const all = [...places.map((p) => placeParts(p).machine), ...status.map((s) => s.name && s.name[0].toUpperCase() + s.name.slice(1))];
+  const seen = new Map<string, string>();
+  for (const m of all) if (m && !seen.has(m.toLowerCase())) seen.set(m.toLowerCase(), m);
+  return [...seen.values()];
+}
+
+/**
+ * T3's project for threads in no project is called "No project", so "no project" said for a new thread is that project,
+ * not a project left out (29 November: "Start it, no project" came as no project at all, and Driver asked which).
+ */
+export const NO_PROJECT = "No project";
+export const saysNoProject = (said: string) => /(?<![\p{L}\p{N}])no project(?![\p{L}\p{N}])/iu.test(said);
+
+/**
  * `places` with the user's defaults applied, for picking where a new thread starts: a project on several machines keeps
  * only those on the default machine, then only those in the default coding app, when it has any there. The user's own
- * words win: what they said (`said`) naming a machine ("… on Quartz") or a coding app ("… in Claude Code") leaves that
- * choice to them, and a project the prompt was dictated for (`placeId`) keeps all of its places. Order kept. Pure.
+ * words win: what they said (`said`) naming a machine ("… on Quartz", "… in Quartz") or a coding app ("… in Claude
+ * Code") leaves that choice to them, and a project the prompt was dictated for (`placeId`) keeps all of its places.
+ * Order kept. Pure.
  */
 export function preferred(places: Place[], d: NewThreadDefaults, said = "", placeId: string | null = null): Place[] {
   if (d.machine === null && d.app === null) return places;
   const machines = [...new Set(places.map((p) => placeParts(p).machine).filter((m): m is string => m !== null))];
-  const machineSaid = names(said, machines.map((m) => `on ${m}`));
+  const onMachine = names(said, machines.flatMap((m) => [`on ${m}`, `in ${m}`]));
   const appSaid = names(said, [...Object.values(APPS), "open code", "gemini", "copilot"]);
   const groups = new Map<string, Place[]>();
   for (const p of places) groups.set(sayKey(placeParts(p).project), [...(groups.get(sayKey(placeParts(p).project)) ?? []), p]);
@@ -113,7 +141,7 @@ export function preferred(places: Place[], d: NewThreadDefaults, said = "", plac
   for (const group of groups.values()) {
     let left = group;
     if (!group.some((p) => p.id === placeId)) {
-      const on = d.machine && !machineSaid ? left.filter((p) => placeParts(p).machine?.toLowerCase() === d.machine!.toLowerCase()) : [];
+      const on = d.machine && !onMachine ? left.filter((p) => placeParts(p).machine?.toLowerCase() === d.machine!.toLowerCase()) : [];
       if (on.length) left = on;
       // The app chooses among one machine's places only: never a machine of its own.
       if (d.app && !appSaid) {

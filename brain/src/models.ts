@@ -15,3 +15,12 @@ export const BACKEND_MODELS = ["gpt-6-luna"] as const;
 export const READING_ENGINES = ["gpt-realtime-2.1-mini", "gpt-4o-mini-tts"] as const;
 /** The engine that reads through a Realtime session, not the speech endpoint. */
 export const REALTIME_READER: (typeof READING_ENGINES)[number] = "gpt-realtime-2.1-mini";
+
+/**
+ * ElevenLabs' text-to-speech model, preferred over `READING_ENGINES` while the server has its key and the account's
+ * credits last (docs/launch/reading-engine.md, "S1: ElevenLabs"). Not one Ops picks: Ops' `elevenLabs` switches it off.
+ */
+export const ELEVEN_READER = "eleven_v4_turbo";
+/** ElevenLabs credits kept back: below them readings go to today's engine, so a session started near the end of them
+ *  doesn't run past them mid-reading (a long reply is ~1,000). The brain (voice/elevenlabs.ts) and Ops' Costs tab. */
+export const ELEVEN_RESERVE_CREDITS = 5_000;

@@ -18,30 +18,31 @@ export type Draft = { id: string; itemId: string; parts: DraftPart[] };
  * the phone keeps and sends it like any other. The thread is titled as it starts. Everything in it is checked again when
  * it's proposed, as a start said aloud is; with no place, Driver asks which project after the dictation. `named`: with
  * no place, the project as the user named it when it couldn't be settled before dictating ("driver", on two machines),
- * so Driver asks which of its places rather than which project (14 November). `model`: a coding model the user named
- * before dictating, as they said it; `defaultModel` and `defaultProvider`: Settings' default coding model then, and its
- * provider, for a tap on Send outside a call, which has no settings of its own (docs/launch/thread-model.md). Each is
- * matched with the place's models when it starts.
+ * so Driver asks which of its places rather than which project (14 November). `machine`: with no place, the machine they
+ * named before dictating ("in Fenestra"), which it starts on once they say the project (29 November). `model`: a coding
+ * model the user named before dictating, as they said it; `defaultModel` and `defaultProvider`: Settings' default coding
+ * model then, and its provider, for a tap on Send outside a call, which has no settings of its own
+ * (docs/launch/thread-model.md). Each is matched with the place's models when it starts.
  */
-export type NewThread = { placeId: string | null; profile: string | null; named?: string | null; model?: string | null; defaultModel?: string | null; defaultProvider?: string | null };
+export type NewThread = { placeId: string | null; profile: string | null; named?: string | null; machine?: string | null; model?: string | null; defaultModel?: string | null; defaultProvider?: string | null };
 
 /** At most what `parseDraft` takes for a draft's thread. */
 const TARGET_MAX = 300;
 
 /**
  * `new:` and, base64url, `{"n": <a fresh id, so two prompts never share a draft>, "p": place, "f": profile, "w": named,
- * "m": model, "d": defaultModel, "e": defaultProvider}` (each but the profile cut to 60 characters, `named` only with no
- * place, and `defaultProvider` only with `defaultModel`: the target stays under `parseDraft`'s 300; past it, the
- * default goes, with its provider, then the model). Phones in TestFlight before 8 November keep `[placeId, title,
- * profile]` instead: still read, the title ignored. That shape can go once every tester's build is from 8 November or
- * later (voice-new-thread.md).
+ * "h": machine, "m": model, "d": defaultModel, "e": defaultProvider}` (each but the profile cut to 60 characters,
+ * `named` and `machine` only with no place, and `defaultProvider` only with `defaultModel`: the target stays under
+ * `parseDraft`'s 300; past it, the default goes, with its provider, then the model). Phones in TestFlight before 8
+ * November keep `[placeId, title, profile]` instead: still read, the title ignored. That shape can go once every
+ * tester's build is from 8 November or later (voice-new-thread.md).
  */
 export function newThreadTarget(t: NewThread, id = randomUUID().slice(0, 8)): string {
   const cut = (s: string | null | undefined) => s?.trim().slice(0, 60) || null;
   const [m, d] = [cut(t.model), cut(t.defaultModel)];
   const e = d && cut(t.defaultProvider);
   const made = (parts: { m?: string | null; d?: string | null; e?: string | null }) =>
-    `new:${Buffer.from(JSON.stringify({ n: id, ...(t.placeId ? { p: t.placeId } : t.named?.trim() ? { w: t.named.trim().slice(0, 60) } : {}), ...(t.profile ? { f: t.profile } : {}), ...(parts.m ? { m: parts.m } : {}), ...(parts.d ? { d: parts.d } : {}), ...(parts.e ? { e: parts.e } : {}) })).toString("base64url")}`;
+    `new:${Buffer.from(JSON.stringify({ n: id, ...(t.placeId ? { p: t.placeId } : { ...(t.named?.trim() ? { w: t.named.trim().slice(0, 60) } : {}), ...(t.machine?.trim() ? { h: t.machine.trim().slice(0, 60) } : {}) }), ...(t.profile ? { f: t.profile } : {}), ...(parts.m ? { m: parts.m } : {}), ...(parts.d ? { d: parts.d } : {}), ...(parts.e ? { e: parts.e } : {}) })).toString("base64url")}`;
   return [made({ m, d, e }), made({ m }), made({})].find((s) => s.length <= TARGET_MAX) ?? made({});
 }
 
@@ -59,7 +60,7 @@ export function parseNewThread(itemId: string): NewThread | null {
     if (!t || typeof t !== "object" || !given(t.n)) return null;
     // Only what it carries: a target from before models (or with none said) is `{ placeId, profile }`, as ever.
     return {
-      placeId: given(t.p), profile: given(t.f), ...(given(t.w) && !given(t.p) ? { named: given(t.w) } : {}),
+      placeId: given(t.p), profile: given(t.f), ...(given(t.w) && !given(t.p) ? { named: given(t.w) } : {}), ...(given(t.h) && !given(t.p) ? { machine: given(t.h) } : {}),
       ...(given(t.m) ? { model: given(t.m) } : {}), ...(given(t.d) ? { defaultModel: given(t.d), ...(given(t.e) ? { defaultProvider: given(t.e) } : {}) } : {}),
     };
   } catch {

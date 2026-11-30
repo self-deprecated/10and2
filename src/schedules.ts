@@ -256,9 +256,10 @@ export class Schedules {
 
   /**
    * `set_schedules`: the brain's full set for this computer, applied in one synchronous transaction. A waiting row it
-   * leaves out is cancelled; a new id is stored; the same id with the same content is left as it is; the same id with
-   * other content is refused. Rows already firing, sent, not sent, missed or unknown can't be cancelled and are
-   * answered as they are. Throws (invalid params: nothing done) for a malformed call.
+   * leaves out is cancelled; a new id is stored; an id this pairing already has is left as it is and answered as it is,
+   * even when the entry for it now has other content or can't be read (it still goes as first set, so it's never told
+   * as refused); an id another pairing used is refused. Rows already firing, sent, not sent, missed or unknown can't be
+   * cancelled and are answered as they are. Throws (invalid params: nothing done) for a malformed call.
    */
   set(seq: unknown, list: unknown, brainNow: unknown): SetAnswer {
     if (!Number.isSafeInteger(seq) || (seq as number) < 1) throw new Error("A set needs its seq, a whole number from 1.");
@@ -300,15 +301,12 @@ export class Schedules {
         const refuse = (refusal: Reason) => answer.push({ id: e.id, state: "refused", code: refusal.code, why: refusal.why });
         if (e.id && seen.has(e.id)) { refuse({ code: "conflict", why: "That id is in the set twice." }); continue; }
         seen.add(e.id);
+        const kept = mine.get(e.id);
+        if (kept) { answer.push(this.held(kept)); continue; }
         if (!e.schedule) { refuse(e.refusal!); continue; }
         const s = e.schedule;
         const hash = actionHash(s as unknown as Action);
-        const existing = mine.get(s.id) ?? this.row(s.id);
-        if (existing) {
-          if (existing.device === device && existing.v === 1 && existing.hash === hash) answer.push(this.held(existing));
-          else refuse({ code: "conflict", why: "That id was already used for something else." });
-          continue;
-        }
+        if (this.row(s.id)) { refuse({ code: "conflict", why: "That id was already used for something else." }); continue; }
         const refusal = policyRefusal(this.opts.policy, s.action)
           ?? (Date.parse(s.until) <= now ? { code: "time" as const, why: "Its time has passed." } : null)
           ?? (Date.parse(s.until) > now + MAX_AHEAD_MS ? { code: "time" as const, why: "It's more than 3 days ahead." } : null)

@@ -51,8 +51,10 @@
 // run) and a clause of your own on a reply (op `rules_judge`), checked a minute after a turn ends, at most 50 a day,
 // told at once on a yes and in following's batch, marked "Not checked.", when it can't be checked; a wholly judged line
 // paused on a level without judged lines.
+import { firewallOf, letsThrough } from "./modes.ts";
 import { createHash } from "node:crypto";
-import type { Adapter, Link, Report, WorkItem } from "./adapter.ts";
+import { isDeepStrictEqual } from "node:util";
+import type { Adapter, Checks, Link, Report, WorkItem } from "./adapter.ts";
 import { STALE_MS } from "./connector-client.ts";
 import type { Track } from "./analytics.ts";
 import { followNewOf, notifyOf, tellsQuestions, tellsReplies, type ThreadNotify } from "./follow.ts";
@@ -61,13 +63,13 @@ import { awayLog, awaySaid, logAway, type AwayEnd } from "./away.ts";
 import { Observations } from "./observations.ts";
 import { privacyOf } from "./privacy.ts";
 import { RUN_ENDS_MS } from "./reads.ts";
-import { cantSeeTests, passOver, passReplied, testsFirst, testsOf, testsTitle, tooOldForTests } from "./receipts.ts";
+import { cantSeeTests, green, passOver, passReplied, red, testsFirst, testsOf, testsTitle, tooOldForTests } from "./receipts.ts";
 import { answeredOf, askShown, awayNoteOf, backNoteOf, briefNoteOf, holdEndNoteOf, idleNoteOf, judgedNoteOf, wroteIn, BATCH_GAP_MS, BATCH_WINDOW_MS, batched, callBackWords, collapseOf, CONNECTING_MS, dueNow, dueOf, endsAsking, GRACE_MS, heldAsk, KEPT_MS, MISSED_MS, missedNoteOf, NEWS_MS, noteOf, offlineMissedOf, offlineNoteOf, openingOf, reach, replyNoteOf, ruleCollapse, standingNow, waitingCaller, whyOf, WROTE_RULE, type AlertPhone, type Delivery, type Duty, type News, type Note, type NoteSend, type ReachOut, type Situation, type Standing } from "./reach.ts";
 import { callerOf, ringingNews, rings, type RingChannel, type Ringer } from "./ring.ts";
 import { AWAY_PREFIX, AWAY_SAID, awayRule, everyRule, FOLLOWING, FOLLOWING_SAID, followRule, headOf, ROLLBACK_MARK, validAway, validEvery, validFollow, type AwayRule, type EveryRule, type FollowRule, type Joined } from "./rules.ts";
 import type { Seen, Store } from "./store.ts";
 import { backoffAfter, describe, mapLimit, realClock, Stuck, type Clock, type Timer } from "./util.ts";
-import { notBeforeAt, settle, stillWorking, watchedLong, type Mode, type Wait, type Waits } from "./waits.ts";
+import { notBeforeAt, REREAD_MS, REREAD_STEP_MS, settle, stillWorking, watchedLong, type Mode, type Wait, type Waits } from "./waits.ts";
 import { AWAY_STILL_ON, commuteModeReadback, lengthReadback, mainOf, NO_REPEATS, NO_ZONE, notBeforeReadback, NOTHING_TO_STOP, notWatching, sayRow, secondReadback, smallHoursReadback, SOONER, statementOf, STILL_FOLLOWED, STOP_FAILED, STOPPED_ALL, stoppedWatching, stopWholeQuestion, TIME_PASSED, timeReadback, timeWatchingOf, watchingAnswer, watchingOf, type Ask, type SpokenRow, type Verb } from "./watch-lines.ts";
 import { cardOf, formOf, keptLine, setLine, SHEET, SIRI_NOTES_OFF, siriLine, type Card, type Form, type How, type Reach, type Shown, type Spec, type Then, type When } from "./watch-card.ts";
 import { clockOf, instantOf, nextClock, nextDate, nextEvery, parseClock, parseWhen, prevDate, shownClock, shownSince, spokenClock, spokenDay, spokenLength, validZone } from "./zone.ts";
@@ -80,7 +82,10 @@ import { anything, countsOf, happenedOf, toldOrder, type Opening } from "./brief
 import { approveNoteOf } from "./faceid.ts";
 import { OFFLINE_MS, offlineAgo, offlineAt, offlineCaller, offlineFor, offlineNote, offlineOpening, offlineSince } from "./offline.ts";
 import { accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
-import { LATER_PREFIX, type Later } from "./later.ts";
+import { LATER_PREFIX, laterRules, type Later } from "./later.ts";
+import { AUTO_PREFIX, AUTOS_MAX, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
+import { DEFAULT_PROFILES } from "./config.ts";
+import type { LaunchProfile } from "./adapter.ts";
 import { laterNoteOf, laterSaid, sentBatchNoteOf } from "./later-lines.ts";
 import { answering, HELD_MS, heldNoteOf, heldOverOf, heldSaid, type HeldCommand, type HeldEnd } from "./held-lines.ts";
 
@@ -119,8 +124,11 @@ export type StatusFact = { lines: { handle: string; state: Standing; waited?: st
 /** The live call, as the engine reaches it: its conversation, and its arrival queue. */
 export type LiveCall = {
   conversationId: string;
-  /** Queues `f` to be told at the call's next quiet moment; `said` runs once it was said. False if the call is ending. */
-  tell(f: CallFact, said: () => void): boolean;
+  /**
+   * Queues `f` to be told at the call's next quiet moment; `said` runs once it was said. False if the call is ending.
+   * `back` hands it back untaken: the call took it in, then couldn't tell it (the modes' firewall, session.ts).
+   */
+  tell(f: CallFact, said: () => void, back?: () => void): boolean;
 };
 
 export type EngineDeps = {
@@ -186,6 +194,12 @@ export type Watching = {
    */
   timed?: true; stop?: false; grey?: true; stopping?: true;
   canChange?: true; threadIds?: string[]; card?: Card; form?: Form;
+  /**
+   * The Watch Lanes (the unified rule): which lane it's in (a call, a notification, or an automation that acts), its
+   * badge for a thread's row ("Replies → Call me"), and for an automation its spec (editable in the Rule Builder),
+   * whether it stands (again at every later reply), and its project. Older phones ignore them.
+   */
+  lane?: Lane; shortLabel?: string; spec?: UnifiedRuleSpec; standing?: true; project?: string;
 };
 
 /**
@@ -209,6 +223,17 @@ export function changeable(w: Wait): boolean {
 /** What a wait's mode waits for, as the card and the sheet say it. */
 export function whenOfMode(m: Mode): Spec["when"] {
   return m.deadline !== undefined ? "deadline" : m.checkIn !== undefined ? "check" : m.tests ? "tests" : m.only === "failed" ? "fails" : m.only === "trouble" ? "trouble" : "replies";
+}
+
+/** A call-back's badge on a thread's row (the Watch Lanes): "Replies → Call me", "Fails → Notify", "18:00 not done → Call me". */
+export function waitLabel(w: Wait, zone: string | null): string {
+  const m = w.mode ?? {};
+  const when = whenOfMode(m);
+  const clock = (at: number) => { const c = clockOf(at, zone ?? "UTC"); return `${String(c.hour).padStart(2, "0")}:${String(c.minute).padStart(2, "0")}`; };
+  const trigger = m.until === "all" && w.items.length > 1 ? `All ${w.items.length} done`
+    : when === "deadline" ? `${clock(m.deadline!)} not done` : when === "check" ? `${clock(m.checkIn!)} check-in`
+    : ({ replies: "Replies", tests: "Tests pass", fails: "Fails", trouble: "Fails or asks" } as const)[when];
+  return `${trigger} → ${headOf(w).ring && !m.notify ? "Call me" : "Notify"}`;
 }
 
 /** The sheet's title (Fable, topic 3): the thread's name, or "3 threads". */
@@ -536,7 +561,7 @@ export class Engine implements RingChannel {
 
   /** Every look under way, finished (tests, and the alarm). */
   async settled() {
-    while (this.looking || this.ticking || this.ending || this.making.size) await (this.looking ?? this.ticking ?? this.ending ?? [...this.making.values()][0].done);
+    while (this.looking || this.ticking || this.ending || this.making.size || this.handing.size) await (this.looking ?? this.ticking ?? this.ending ?? [...this.making.values()][0]?.done ?? [...this.handing][0]);
   }
 
   private async look() {
@@ -562,6 +587,7 @@ export class Engine implements RingChannel {
     this.watchHeld(now);
     this.watchAway(keys, now);
     this.watchLines(keys, now);
+    this.watchAutos(keys, now);
     this.seenByYou(now);
     this.watchOffline(now);
   }
@@ -840,11 +866,19 @@ export class Engine implements RingChannel {
       const at = typedOf(this.items.get(r.news.itemId)).at;
       const runAt = r.news.seen.runAt;
       if (at === null || !runAt || at <= runAt + READ_TAKES_MS || at > now + 60_000) continue;
+      // A ring for it still live (not answered, not missed yet) keeps it: answering is asking to hear it (22 November,
+      // a ring answered after writing in the thread opened with nothing to tell). Once the ring is missed it goes.
+      if (this.ringing(r.key, now)) continue;
       this.d.store.saveReachOut({ ...r, state: "dropped" });
       this.d.log(`engine: ${r.news.handle}'s news is from before you wrote in it; dropped`);
       this.track("news_dropped", { what: "wrote" });
       this.spent(r);
     }
+  }
+
+  /** A ring for `key` went out and can still be answered: not established, refused or gone, and not yet missed. */
+  private ringing(key: string, now: number): boolean {
+    return this.d.store.deliveries(key).some((d) => d.channel === "ring" && d.callback !== "established" && d.state !== "refused" && d.state !== "gone" && (d.missedAt === undefined || now < d.missedAt));
   }
 
   /** Whether the computer holding `itemId` is connected, so the list speaks for it. */
@@ -1348,7 +1382,12 @@ export class Engine implements RingChannel {
     const keys = this.keysOf(w);
     const untold = keys.flatMap((k) => {
       const r = this.d.store.reachOut(k);
-      return r?.state === "untold" ? [r] : [];
+      if (r?.state !== "untold") return [];
+      if (r.kind === "reply" && this.heard(r.news)) {
+        this.told(r.key);
+        return [];
+      }
+      return [r];
     });
     if (keys.length && !untold.length) {
       this.d.waits.told(w.conversationId, w);
@@ -1499,12 +1538,26 @@ export class Engine implements RingChannel {
 
   /** What the policy knows of now, for `r`. */
   private situation(r: ReachOut, now: number): Situation {
+    const holding = this.d.ringer?.holdingFor(now) ?? [];
     return {
       inCall: this.d.call?.()?.conversationId ?? null,
-      holding: this.d.ringer?.holdingFor(now) ?? [],
+      holding,
+      walled: this.walled(r, holding, now),
       ring: !!this.d.ringer?.canRing() && this.ringsFor(r, now),
       notify: this.notifies(),
     };
+  }
+
+  /**
+   * The modes' firewall with no live call: a phone holds (in a Ping-Pong loop, a reading or a hold) while a mode is open,
+   * and `r` is about a thread outside it that isn't let through. It waits, as in a call; once the user is back in one,
+   * the call's own firewall has it. A stack left open after a call ended, with no phone holding, holds nothing.
+   */
+  private walled(r: ReachOut, holding: readonly string[], now: number): boolean {
+    if (!holding.length || r.kind === "brief") return false;
+    const wall = firewallOf(this.d.store, now);
+    if (!wall || wall.scope.has(r.news.itemId)) return false;
+    return !letsThrough(wall.letThrough, r.kind === "question" || r.kind === "held" ? "question" : r.kind === "offline" ? "problem" : "reply");
   }
 
   /** Untold reach-outs with no delivery yet, which the engine itself delivers (a live ring is the Ringer's). */
@@ -1611,7 +1664,7 @@ export class Engine implements RingChannel {
     const escalating = this.escalations().some((e) => e.at <= now);
     const ended = this.holdEnds(now).past.length > 0;
     // Example 2's 90 s come round (stage 3.5): the threads are looked at, and its project is idle or busy again.
-    const idle = this.idleTimes().some((t) => t <= now);
+    const idle = this.idleTimes().some((t) => t <= now) || this.autoTimes(now).some((t) => t <= now);
     // A held command its call-back's not-before kept from ringing for: it rings once that's come (`heldLater`).
     const heldLate = this.heldLater(now).filter((x) => x.from <= now).map((x) => x.r);
     if (due.length || missed || batch || computers || every || keptLater.length || escalating || ended || idle || heldLate.length) {
@@ -1622,6 +1675,7 @@ export class Engine implements RingChannel {
       now = this.clock.now();
       if (items) this.see(items, now);
       if (items && every) this.fireEvery(now);
+      if (items) this.fireAutoTimes(now);
       const offline: ReachOut[] = [];
       const sends: ReachOut[] = [];
       // A line's calls this turn (example 12's failure; example 9's question while driving): one call for all of them.
@@ -1873,7 +1927,7 @@ export class Engine implements RingChannel {
     // What became of a send or a start for later (stage 4b): its own line, word for word (later-lines.ts `laterSaid`).
     if (r.kind === "later" && r.news.later) {
       const fact: CallFact = { key: r.key, itemId: r.news.itemId, handle: r.news.handle, group: "", at: new Date(r.at).toISOString(), ask: null, seen: r.news.seen, kind: "later", said: laterSaid(r, this.zone(), now) };
-      if (!call.tell(fact, () => this.told(r.key))) {
+      if (!call.tell(fact, () => this.told(r.key), () => this.givenBack(r.key))) {
         this.deferred.set(r.key, now + GRACE_MS);
         return;
       }
@@ -1885,7 +1939,7 @@ export class Engine implements RingChannel {
     const held = this.heldOf(r);
     if (held) {
       const fact: CallFact = { key: r.key, itemId: r.news.itemId, handle: r.news.handle, group: "", at: new Date(r.at).toISOString(), ask: null, seen: r.news.seen, kind: "held", said: heldSaid(r.news.handle, held.matched, r.news.machine ?? "your computer", this.computers()) };
-      if (!call.tell(fact, () => this.told(r.key))) {
+      if (!call.tell(fact, () => this.told(r.key), () => this.givenBack(r.key))) {
         this.deferred.set(r.key, now + GRACE_MS);
         return;
       }
@@ -1930,7 +1984,7 @@ export class Engine implements RingChannel {
     const tests = late ? { first: testsFirst(r.news.handle, late) } : over ? {} : r.news.tests ? { first: testsFirst(r.news.handle, r.news.tests), ...(r.news.tests.running ? { passing: true as const } : {}) } : {};
     const runAt = over === "finished" ? (mine ? Date.parse(ended!.reply!.at) || 0 : 0) : item?.lastRunAt ? Date.parse(item.lastRunAt) : 0;
     const seen = over === "asks" ? { runAt, question: item?.questionId ?? null } : over ? { runAt, question: null } : r.news.seen;
-    const ok = call.tell({ key: r.key, itemId: r.news.itemId, handle: r.news.handle, group: item?.group ?? "", at, ask: askShown(r.ask), seen, kind: over === "asks" ? "question" : r.kind, ...offline, ...(status ? { status } : {}), ...tests }, () => this.told(r.key));
+    const ok = call.tell({ key: r.key, itemId: r.news.itemId, handle: r.news.handle, group: item?.group ?? "", at, ask: askShown(r.ask), seen, kind: over === "asks" ? "question" : r.kind, ...offline, ...(status ? { status } : {}), ...tests }, () => this.told(r.key), () => this.givenBack(r.key));
     if (!ok) {
       this.deferred.set(r.key, now + GRACE_MS);
       return;
@@ -2076,6 +2130,17 @@ export class Engine implements RingChannel {
     if (!r || r.state !== "untold") return;
     this.d.store.saveReachOut({ ...r, state: "told" });
     this.spent(r);
+  }
+
+  /**
+   * A call took `key`'s news in and handed it back untold (the modes' firewall held it once the user had gone into a
+   * mode, session.ts `tellArrivals`): as if never taken, it's offered again a grace later, to this call or the next.
+   */
+  private givenBack(key: string) {
+    if (this.d.store.reachOut(key)?.state !== "untold") return;
+    this.d.store.forgetDelivery(key, "call");
+    this.deferred.set(key, this.clock.now() + GRACE_MS);
+    this.soon();
   }
 
   /**
@@ -2432,7 +2497,7 @@ export class Engine implements RingChannel {
     const away = this.away();
     const awayRow = away && now < away.lifetime.at
       ? [{
-          row: { id: away.id, said: `Away until ${shownClock(away.lifetime.at, zone, now)}`, note: AWAY_SAID, leftMs: away.lifetime.at - now, until: away.lifetime.at, ring: false, wouldRing: false },
+          row: { id: away.id, said: `Away until ${shownClock(away.lifetime.at, zone, now)}`, note: AWAY_SAID, leftMs: away.lifetime.at - now, until: away.lifetime.at, ring: false, wouldRing: false, lane: "notify" as const, shortLabel: "Away" },
           // Said as Away's own line says it (away.ts `awaySaid`; its note isn't said).
           spoken: { away: awayOn(spokenDay(away.lifetime.at, zone, now)) },
           itemIds: [],
@@ -2441,8 +2506,8 @@ export class Engine implements RingChannel {
       : [];
     // A chain's tail as it would reach them now (4-J): a call while Call me back rings, else a notification, else kept.
     const tailDoing = (tail: "call" | "notify" | "kept") => (tail === "call" && canRing ? "calling" : tail !== "kept" && this.notifies() ? "telling" : "kept");
-    const laterRows = (this.d.later?.rows(now, tailDoing) ?? []).map((row) => ({ row, spoken: null, itemIds: [], handles: [] }));
-    return [...awayRow, ...laterRows, ...open.map((w) => {
+    const laterRows = (this.d.later?.rows(now, tailDoing) ?? []).map((row) => ({ row: { ...row, lane: "automation" as const, shortLabel: row.said.length > 40 ? `${row.said.slice(0, 39).trimEnd()}…` : row.said }, spoken: null, itemIds: [], handles: [] }));
+    return [...awayRow, ...laterRows, ...this.autoRows(now), ...open.map((w) => {
       const head = headOf(w);
       const until = Math.max(...w.items.map((i) => (i.startedAt ?? w.startedAt) + head.lifetime.watchMs));
       const verb = w.items.length > 1 ? "reply" : "replies";
@@ -2498,7 +2563,10 @@ export class Engine implements RingChannel {
       const end = time ?? until;
       // Stage 5 (Fable's topics 1, 3 and 5): a watch the user asked for has Change, its card and its sheet.
       const change = changeable(w) ? this.changeOf(w, this.rowHow(w, now), now) : {};
-      const row: Watching = { id: head.id, said, ...(note ? { note } : {}), leftMs: Math.max(0, end - now), until: end, ring, wouldRing, conversationId: w.conversationId, ...change };
+      const row: Watching = {
+        id: head.id, said, ...(note ? { note } : {}), leftMs: Math.max(0, end - now), until: end, ring, wouldRing, conversationId: w.conversationId, ...change,
+        lane: head.ring && !m?.notify ? "call" : "notify", shortLabel: waitLabel(w, phoneZone),
+      };
       // Its sentence has a time of its own when it shows a deadline's or a check-in's clock, or a not-before (never kept).
       const timed = (time !== undefined && !!phoneZone && doing !== "kept") || (ahead !== null && doing !== "kept");
       const spoken: SpokenRow = { said: sentence(spokenClock), threads: handles, timed, leftMs: row.leftMs, ...(done ? { done: { n: done, total: w.items.length } } : {}), offline };
@@ -3062,7 +3130,7 @@ export class Engine implements RingChannel {
    * call's "call me when API replies" makes: it rings as Call me back does, and on Commute follows the day's one. The
    * server has found the thread and when to watch it from; `conversationId` is new, the call-back it opens.
    */
-  watchOne(conversationId: string, t: { item: WorkItem; handle: string; since: number; patient: boolean }, c: Choices, via: "app" | "siri", now = this.clock.now()): Wait | { line: string } {
+  watchOne(conversationId: string, t: { item: WorkItem; handle: string; since: number; patient: boolean; preArmed?: boolean; heardQuestion?: string | null }, c: Choices, via: "app" | "siri", now = this.clock.now()): Wait | { line: string } {
     const levelMs = this.limits().watchHours * 3600_000;
     const watchMs = Math.max(60_000, Math.min(c.forMs ?? levelMs, levelMs));
     const mode: Mode = {};
@@ -3175,6 +3243,7 @@ export class Engine implements RingChannel {
   stop(id: string): boolean {
     // A send or a start for later (stage 4b): stopped, and its computers told (later.ts).
     if (id.startsWith(LATER_PREFIX)) return this.d.later?.stop(id) ?? false;
+    if (id.startsWith(AUTO_PREFIX)) return this.stopAuto(id);
     // Away (stage 3.9): ended at once, silently: you did it in the app.
     const away = this.away();
     if (away && away.id === id) {
@@ -3185,6 +3254,595 @@ export class Engine implements RingChannel {
     if (!w) return false;
     this.d.waits.stop(w.conversationId); // `calledOff` drops what it queued
     return true;
+  }
+
+  // --- automations (the unified rule: automations.ts) ---
+
+  /** The automations this version reads (table `rules`, `R-auto-`); anything it can't read is left as it is. */
+  autoRules(): AutoRule[] {
+    return this.d.store.ruleRows().flatMap((row) => {
+      if (!row.id.startsWith(AUTO_PREFIX)) return [];
+      try {
+        const r = JSON.parse(row.rule);
+        return validAuto(r) ? [r] : [];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  /** The account's projects by name, as a rule names them: its places' (no computer), and its threads'. */
+  projectNames(): string[] {
+    const names = new Map<string, string>();
+    const add = (n: string | undefined | null) => {
+      const name = (n ?? "").replace(/, on [\w-]+$/, "").replace(/ \([^)]*\)$/, "").trim();
+      if (name && !names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
+    };
+    for (const p of this.d.adapter.places?.() ?? []) add(p.name);
+    for (const i of this.items.values()) if (i.parentId === null && !i.settled) add(i.project ?? i.group);
+    return [...names.values()];
+  }
+
+  /** How an automation names a thread and a time. */
+  private autoNames(): Names {
+    return { thread: (id) => { const i = this.items.get(id); return i ? this.nameOf(i) : "a thread"; }, zone: this.phoneZone() };
+  }
+
+  /** Whether `item` is a top-level open thread of project `project` (by its project's name, on any computer). */
+  private ofProject(item: WorkItem, project: string): boolean {
+    return item.parentId === null && !item.settled && (item.project ?? item.group).replace(/, on [\w-]+$/, "").toLowerCase() === project.toLowerCase();
+  }
+
+  /** The threads an automation's scope covers now. */
+  private autoScoped(rule: Pick<AutoRule, "spec">): WorkItem[] {
+    const sc = rule.spec.scope;
+    const top = [...this.items.values()].filter((i) => i.parentId === null && !i.settled);
+    if (sc.kind === "threads") return sc.ids.flatMap((id) => this.items.get(id) ?? []);
+    if (sc.kind === "project") return top.filter((i) => this.ofProject(i, sc.project));
+    return top;
+  }
+
+  /**
+   * A thread has replies the user hasn't read (`has_unread_replies`, no model call): its last run ended after the last
+   * reply they heard in full in Driver, their last visit to it in the system, and their last message typed there.
+   */
+  hasUnread(itemId: string): boolean {
+    const item = this.items.get(itemId);
+    const ran = item?.lastRunAt ? Date.parse(item.lastRunAt) : NaN;
+    if (!item || !Number.isFinite(ran) || item.status === "running") return false;
+    const read = Date.parse(this.d.store.reads().get(itemId) ?? "");
+    const visited = Date.parse(item.visitedAt ?? "");
+    const typed = typedOf(item).at;
+    return !(read >= ran - RUN_ENDS_MS) && !(visited >= ran) && !(typed !== null && typed > ran);
+  }
+
+  /** An automation's clause judged by AI (`checkJudged`), by its rule. */
+  private autoJudge(ruleId: string): string | undefined {
+    if (!ruleId.startsWith(AUTO_PREFIX)) return undefined;
+    const c = this.autoRules().find((r) => r.id === ruleId)?.spec.and?.find((x) => x.kind === "judge");
+    return c && c.kind === "judge" ? c.prompt : undefined;
+  }
+
+  /**
+   * An automation made (`POST /api/rules` with a spec, already checked: automations.ts `checkSpec`): kept, its threads
+   * joined at once as they are now (a reply they have isn't news; the next is), so an idle thread is armed for its next
+   * reply with no start grace. `profile`: a start's, the account's default. Refused, with its line, when nothing it does
+   * could reach the phone, at the most an account may have, or for a start in a project with no place to start.
+   */
+  addAutomation(spec: UnifiedRuleSpec, o: { via: AutoRule["made"]["via"]; said?: string; profile?: LaunchProfile }, now = this.clock.now()): { rule: AutoRule; row: Watching } | { line: string } {
+    if (this.autoRules().length >= AUTOS_MAX) return { line: `You have ${AUTOS_MAX} automations. Remove one to add another.` };
+    const no = this.autoRefusal(spec, now);
+    if (no) return { line: no };
+    const id = `${AUTO_PREFIX}${createHash("sha256").update(`${now}:${Math.random()}`).digest("hex").slice(0, 16)}`;
+    const rule: AutoRule = { v: 1, kind: "automation", id, made: { by: "user", via: o.via, at: now, ...(o.said ? { said: o.said } : {}) }, spec, state: { n: 0, items: {} } };
+    if (spec.then[0].kind === "start") {
+      const profile = o.profile ?? DEFAULT_PROFILES[0];
+      const start = this.autoStart(spec.then[0], { name: profile.name, workspace: profile.workspace, runtimeMode: profile.runtimeMode, interactionMode: profile.interactionMode });
+      if ("line" in start) return start;
+      rule.start = start;
+    }
+    this.joinAuto(rule, now);
+    this.d.store.saveRule(id, rule);
+    this.d.log(`engine: automation ${id} made by ${o.via}: ${shortLabel(spec, this.autoNames())}`);
+    this.soon();
+    return { rule, row: this.autoRow(rule, now) };
+  }
+
+  /**
+   * Why an automation can't be kept as `spec` says, made or changed, in its line (null: it can): nothing it does could
+   * reach the phone, a call on nothing running, a time's call or notification with no thread, a repeating time with no
+   * zone from the phone.
+   */
+  private autoRefusal(spec: UnifiedRuleSpec, now: number): string | null {
+    const reaches = spec.then.some((t) => t.kind === "call" || t.kind === "notify");
+    if (reaches && this.reach(now) === "kept") return this.keptLine();
+    if (spec.when.kind === "running_zero" && spec.then[0].kind === "call") return "Nothing running can send a notification, a message or a new thread, not a call.";
+    if ((spec.when.kind === "at" || spec.when.kind === "every") && (spec.then[0].kind === "call" || spec.then[0].kind === "notify") && spec.scope.kind !== "threads") return "A time can call or notify you about a thread: choose one.";
+    if (spec.when.kind === "every" && !this.phoneZone()) return "Open 10 & 2 on your phone once so it knows your time zone.";
+    // Tests pass on a thread that can't show its test runs would never come (a watch's line, `testsRefused`): each
+    // thread named must; of a project or all of them, one at least.
+    if (spec.when.kind === "tests") {
+      const sc = spec.scope;
+      const refused = sc.kind === "threads"
+        ? sc.ids.map((id) => this.testsRefused(this.items.get(id), this.autoNames().thread(id)))
+        : this.autoScoped({ spec }).map((i) => this.testsRefused(i, this.nameOf(i)));
+      if (sc.kind === "threads" ? refused.some((x) => x) : refused.length && refused.every((x) => x)) return refused.find((x) => x)!;
+    }
+    return null;
+  }
+
+  /**
+   * A start's place, settled now from its project (or its place's id, while that place is still the project's), with
+   * `profile`; its line with none reachable.
+   */
+  private autoStart(start: Extract<AutoStep, { kind: "start" }>, profile: NonNullable<AutoRule["start"]>["profile"]): NonNullable<AutoRule["start"]> | { line: string } {
+    const places = (this.d.adapter.places?.() ?? []).filter((p) => p.name.replace(/, on [\w-]+$/, "").replace(/ \([^)]*\)$/, "").toLowerCase() === start.project.toLowerCase());
+    const place = (start.placeId ? places.find((p) => p.id === start.placeId) : undefined) ?? places[0];
+    if (!place) return { line: `${start.project} isn't reachable now, so a thread can't be started there.` };
+    return { placeId: place.id, place: place.name, profile };
+  }
+
+  /**
+   * An automation changed in place (`PUT /api/rules/:id` with a spec): its threads joined again from now. Only threads
+   * taken out of it (a thread moved to another lane in the app) leaves the rest as it was: the others' progress, what
+   * it queued for them, and no refusal for what it does.
+   */
+  changeAutomation(id: string, spec: UnifiedRuleSpec, now = this.clock.now()): { row: Watching } | { status: 404 | 409; line: string } {
+    const rule = this.autoRules().find((r) => r.id === id);
+    if (!rule) return { status: 404, line: SHEET.gone };
+    if (rule.state.pending) return { status: 409, line: "It's acting now. Change it once it's done." };
+    const old = rule.spec.scope, sc = spec.scope;
+    if (old.kind === "threads" && sc.kind === "threads" && sc.ids.length < old.ids.length && sc.ids.every((x) => old.ids.includes(x))
+      && (!!sc.all === !!old.all || sc.ids.length === 1) && isDeepStrictEqual({ ...rule.spec, scope: null }, { ...spec, scope: null })) {
+      const items = Object.fromEntries(Object.entries(rule.state.items).filter(([x]) => sc.ids.includes(x)));
+      const next: AutoRule = { ...rule, spec, state: { ...rule.state, items } };
+      this.d.store.db.transaction(() => {
+        this.d.store.saveRule(id, next);
+        for (const x of old.ids) if (!sc.ids.includes(x)) this.dropQueued(id, x);
+      });
+      this.soon();
+      return { row: this.autoRow(next, now) };
+    }
+    if (spec.then[0].kind === "start" && !rule.start) return { status: 409, line: "Make a new automation to start a thread." };
+    const no = this.autoRefusal(spec, now);
+    if (no) return { status: 409, line: no };
+    // A start's place, from its project as the change names it (its profile as it was made); none once it doesn't start.
+    const start = spec.then[0].kind === "start" && rule.start ? this.autoStart(spec.then[0], rule.start.profile) : undefined;
+    if (start && "line" in start) return { status: 409, line: start.line };
+    // A repeating time counts from now, so one already past isn't done at once; one done today at the same time of day
+    // keeps its day, so it isn't done again today wherever the phone has flown since.
+    const was = rule.spec.when, w = spec.when;
+    const zone = this.phoneZone();
+    const today = zone ? clockOf(now, zone).date : null;
+    const last = w.kind === "every"
+      ? { lastAt: now, ...(was.kind === "every" && was.time === w.time && rule.state.lastDate != null && today !== null && rule.state.lastDate >= today ? { lastDate: rule.state.lastDate } : {}) }
+      : {};
+    const { start: _, ...rest } = rule;
+    const next: AutoRule = { ...rest, spec, ...(start ? { start } : {}), state: { n: rule.state.n, items: {}, ...last } };
+    this.joinAuto(next, now);
+    this.d.store.db.transaction(() => {
+      this.d.store.saveRule(id, next);
+      this.dropQueued(id);
+    });
+    this.soon();
+    return { row: this.autoRow(next, now) };
+  }
+
+  /** Stop in Watching: the automation goes, what it queued with it, and a send or start it handed over is stopped. */
+  private stopAuto(id: string): boolean {
+    const rule = this.autoRules().find((r) => r.id === id);
+    if (!rule) return false;
+    const later = rule.state.pending?.later;
+    if (later && !rule.state.pending?.tail) this.d.later?.stop(later);
+    this.end(id);
+    this.d.log(`engine: automation ${id} stopped`);
+    return true;
+  }
+
+  /** A once-automation has done what it was for (a standing one goes on): it goes, its news still told. */
+  private autoOver(id: string) {
+    const rule = this.autoRules().find((r) => r.id === id);
+    if (!rule) return;
+    if (rule.spec.lifetime.kind === "once") {
+      this.d.store.deleteRule(id);
+      this.d.log(`engine: automation ${id} done`);
+    } else if (rule.state.pending) {
+      delete rule.state.pending;
+      this.d.store.saveRule(id, rule);
+    }
+  }
+
+  /** Each thread in scope as it is now: what it has finished and asks isn't news (`AutoJoined`). */
+  private joinAuto(rule: AutoRule, now: number) {
+    for (const item of this.autoScoped(rule)) {
+      if (rule.state.items[item.id]) continue;
+      rule.state.items[item.id] = { ran: this.ranNow(item, now), heard: this.observations.question(item, now), running: item.status === "running" };
+    }
+    if (rule.spec.when.kind === "running_zero" && !rule.state.idle) rule.state.idle = { busy: this.autoScoped(rule).some((i) => i.status === "running" || i.status === "waiting" || i.pendingQuestion) };
+  }
+
+  /** Whether an automation's conditions hold now for `item` (`not_before`, `has_unread_replies`; AI checks come later). */
+  private autoHolds(rule: AutoRule, itemId: string | null, now: number): boolean {
+    for (const c of rule.spec.and ?? []) {
+      if (c.kind === "not_before" && now < c.at) return false;
+      if (c.kind === "has_unread_replies") {
+        const id = c.threadId ?? itemId ?? (rule.spec.scope.kind === "threads" ? rule.spec.scope.ids[0] : null);
+        if (!id || !this.hasUnread(id)) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Each automation's look (from `see`): a once-rule past its length goes; one handing over watches its send's or start's
+   * outcome, then its tail; a thread event fires per thread (or once all have, `all`); nothing running fires once its
+   * project has stayed idle its settle.
+   */
+  private watchAutos(keys: Map<string, string | null>, now: number) {
+    for (const rule of this.autoRules()) {
+      try {
+        const life = rule.spec.lifetime;
+        if (life.kind === "once" && life.forMs !== undefined && now > rule.made.at + life.forMs && !rule.state.pending) {
+          this.d.store.deleteRule(rule.id);
+          this.d.log(`engine: automation ${rule.id} ran out of time`);
+          continue;
+        }
+        const before = JSON.stringify(rule.state);
+        if (rule.state.pending) this.watchHandOver(rule, now);
+        else if (isEvent(rule.spec.when)) this.watchAutoEvents(rule, keys, now);
+        else if (rule.spec.when.kind === "running_zero") this.watchAutoIdle(rule, now);
+        if (JSON.stringify(rule.state) !== before && this.autoRules().some((r) => r.id === rule.id)) this.d.store.saveRule(rule.id, rule);
+      } catch (e) {
+        this.d.log(`engine: automation ${rule.id} couldn't look (${describe(e)})`);
+      }
+    }
+    // A run's checks due to be read again that no automation read again at this look: none wants them now.
+    for (const [id, r] of this.autoReads) if (r.checks === undefined && !r.reading && now - r.at >= REREAD_STEP_MS) this.autoReads.delete(id);
+  }
+
+  private watchAutoEvents(rule: AutoRule, keys: Map<string, string | null>, now: number) {
+    const when = rule.spec.when.kind;
+    const scope = rule.spec.scope;
+    const fired: { item: WorkItem; key: string; kind: "reply" | "question" }[] = [];
+    for (const item of this.autoScoped(rule)) {
+      const id = item.id;
+      let joined: AutoJoined | undefined = rule.state.items[id];
+      if (!joined) {
+        joined = rule.state.items[id] = { ran: this.ranNow(item, now), heard: keys.get(id) ?? null, running: item.status === "running" };
+        continue;
+      }
+      const key = keys.get(id) ?? null;
+      if (key && key !== joined.heard) {
+        joined.heard = key;
+        if (when === "asks" || when === "trouble") fired.push({ item, key, kind: "question" });
+      }
+      if (item.status === "running") {
+        joined.running = true;
+        continue;
+      }
+      const runAt = item.lastRunAt ? Date.parse(item.lastRunAt) || 0 : 0;
+      const ran = item.pendingQuestion ? null : runAt ? this.observations.run(id, runAt, now) : joined.running ? this.observations.run(id, 0, now) : null;
+      if (!ran || ran === joined.ran) {
+        joined.running = false;
+        continue;
+      }
+      const failed = item.status === "failed" || item.status === "cancelled";
+      // A run that ended cleanly passed or failed its tests by its checks on the computer (receipts.ts), read first.
+      const checks = !failed && (when === "tests" || when === "fails" || when === "trouble") ? this.autoChecks(item, ran, now) : null;
+      if (checks === undefined) continue;
+      joined.running = false;
+      joined.ran = ran;
+      const counts = when === "replies" ? true : when === "tests" ? !failed && green(checks ?? undefined) : when === "fails" || when === "trouble" ? failed || red(checks ?? undefined) !== null : false;
+      if (counts) fired.push({ item, key: ran, kind: "reply" });
+    }
+    // Threads taken out of an `all` rule (`changeAutomation`) can leave every one left met, a thread alone too: it fires
+    // at this look. Otherwise met never holds for them all between looks: it's cleared as soon as it does.
+    const met = scope.kind === "threads" && scope.ids.length > 0 && scope.ids.every((id) => rule.state.items[id]?.met);
+    if (!fired.length && !met) return;
+    if (scope.kind === "threads" && (scope.all || met)) {
+      for (const f of fired) rule.state.items[f.item.id].met = true;
+      if (!scope.ids.every((id) => rule.state.items[id]?.met)) return;
+      for (const id of scope.ids) delete rule.state.items[id]?.met;
+      if (!this.autoHolds(rule, null, now)) return;
+      rule.state.n++;
+      const n = rule.state.n;
+      // A send or a start goes once for them all; a call or a notification tells each one's reply (rung as one call).
+      const step = rule.spec.then[0].kind;
+      if (step === "send" || step === "start") this.handOver(rule, now);
+      else for (const id of scope.ids) {
+        const item = this.items.get(id);
+        if (item) this.autoAct(rule, item, `${rule.id}:all:${n}:${id}`, "reply", now);
+      }
+      this.autoFinish(rule);
+      return;
+    }
+    for (const f of fired) {
+      if (!this.autoHolds(rule, f.item.id, now)) continue;
+      rule.state.n++;
+      this.autoAct(rule, f.item, f.key, f.kind, now);
+      // A once-rule fires for its first fact only (a judged one goes on until a check says yes: `autoOver`); a send or
+      // a start handed over is the look's only one (`pending`, watched before it fires again).
+      if (rule.spec.lifetime.kind === "once" || rule.state.pending) break;
+    }
+    this.autoFinish(rule);
+  }
+
+  /**
+   * The checks of the run `item` ended (`ran`), as its report says them (stage 3.10, as a wait reads them): null for
+   * none, or none that can be read (a connector that doesn't read test runs, a report not that run's); undefined while
+   * it's read, once per run (each thread's latest kept), with a look again when it's in. One that couldn't be read (the
+   * report failed, a report not yet that run's, checks its computer couldn't read) is read again at a look every
+   * `REREAD_STEP_MS` (`autoTimes`), for `REREAD_MS` from the first read, then taken as none, as a wait does.
+   */
+  private autoChecks(item: WorkItem, ran: string, now: number): Checks | null | undefined {
+    if (item.testRuns !== true || !this.d.adapter.report) return null;
+    const got = this.autoReads.get(item.id);
+    if (got?.ran === ran && (got.checks !== undefined || got.reading || now - got.at < REREAD_STEP_MS)) return got.checks;
+    const entry = { ran, checks: undefined as Checks | null | undefined, since: got?.ran === ran ? got.since : now, at: now, reading: true };
+    this.autoReads.set(item.id, entry);
+    const runAt = item.lastRunAt ? Date.parse(item.lastRunAt) || 0 : 0;
+    let done = false;
+    const read: Promise<void> = this.d.adapter.report(item.id).catch(() => null).then((rep) => {
+      const at = rep?.reply ? Date.parse(rep.reply.at) : NaN;
+      const fresh = !!rep && rep.checksUnread !== true && !(Number.isFinite(at) && runAt && at + 1000 < runAt);
+      entry.reading = false;
+      done = fresh || now - entry.since >= REREAD_MS;
+      if (!done) return;
+      if (!fresh) this.d.log(`engine: ${this.nameOf(item)}'s last run's checks couldn't be read; its automations take them as unknown`);
+      entry.checks = fresh ? (rep!.checks ?? null) : null;
+    }).finally(() => {
+      this.handing.delete(read);
+      if (this.closed) return;
+      if (done) this.changed();
+      else this.soon();
+    });
+    this.handing.add(read);
+    return undefined;
+  }
+
+  /** Each thread's last run's checks as its automations read them (`autoChecks`), and since when they're read again. */
+  private readonly autoReads = new Map<string, { ran: string; checks: Checks | null | undefined; since: number; at: number; reading: boolean }>();
+
+  /** After firing: a once-rule that needs no AI check and hands nothing over is done. */
+  private autoFinish(rule: AutoRule) {
+    const judged = rule.spec.and?.some((c) => c.kind === "judge" || c.kind === "needs_you");
+    if (rule.state.n > 0 && rule.spec.lifetime.kind === "once" && !judged && !rule.state.pending) this.autoOver(rule.id);
+  }
+
+  /** Nothing running in a project (example 2's mechanism, with the rule's own settle). */
+  private watchAutoIdle(rule: AutoRule, now: number) {
+    const threads = this.autoScoped(rule);
+    const busy = threads.some((i) => i.status === "running" || i.status === "waiting" || i.pendingQuestion);
+    const was = rule.state.idle;
+    if (busy || !was) {
+      rule.state.idle = { busy };
+      return;
+    }
+    if (!was.busy) return;
+    const since = was.since ?? now;
+    const settleMs = rule.spec.when.kind === "running_zero" ? (rule.spec.when.settleMs ?? SETTLE_MS) : SETTLE_MS;
+    if (now - since < settleMs) {
+      rule.state.idle = { busy: true, since };
+      return;
+    }
+    rule.state.idle = { busy: false };
+    if (!this.autoHolds(rule, null, now)) return;
+    const latest = Math.max(0, ...threads.map((i) => (i.lastRunAt ? Date.parse(i.lastRunAt) || 0 : 0)));
+    rule.state.n++;
+    this.autoAct(rule, undefined, `${rule.id}:idle:${latest || since}`, "idle", now);
+    this.autoFinish(rule);
+  }
+
+  /** A time come round (`at`, `every`): its conditions read now; held, its first step; else that time is skipped. */
+  private fireAutoTimes(now: number) {
+    for (const rule of this.autoRules()) {
+      const w = rule.spec.when;
+      if ((w.kind !== "at" && w.kind !== "every") || rule.state.pending) continue;
+      const due = this.autoTimeDue(rule, now);
+      if (!due || due.at > now) continue;
+      rule.state.lastAt = due.at;
+      rule.state.lastDate = due.date;
+      const holds = this.autoHolds(rule, null, now);
+      if (holds) {
+        rule.state.n++;
+        const item = rule.spec.scope.kind === "threads" ? this.items.get(rule.spec.scope.ids[0]) : undefined;
+        this.autoAct(rule, item, `${rule.id}:at:${due.at}`, "reply", now);
+      } else this.d.log(`engine: automation ${rule.id}'s time came; its conditions don't hold, so nothing is done`);
+      if (this.autoRules().some((r) => r.id === rule.id)) this.d.store.saveRule(rule.id, rule);
+      if (w.kind === "at" && !rule.state.pending) this.d.store.db.transaction(() => (holds ? this.autoOver(rule.id) : this.d.store.deleteRule(rule.id)));
+    }
+  }
+
+  /** When a time rule next falls due: a one-off once, a repeating time on the phone's clock (none with no zone). */
+  private autoTimeDue(rule: AutoRule, now: number): { at: number; date: string | null } | null {
+    const w = rule.spec.when;
+    if (w.kind === "at") return rule.state.lastAt === undefined ? { at: w.at, date: null } : null;
+    if (w.kind !== "every") return null;
+    const zone = this.phoneZone();
+    return zone ? nextEvery(w, zone, { at: rule.state.lastAt ?? rule.made.at, date: rule.state.lastDate ?? null }, now) : null;
+  }
+
+  /**
+   * The automations' due times: a settle's end, a time, a once-rule's end, a tail's look while a send is out, and a
+   * run's checks read again (`autoChecks`).
+   */
+  private autoTimes(now: number): number[] {
+    const rereads = [...this.autoReads.values()].flatMap((r) => (r.checks === undefined && !r.reading ? [r.at + REREAD_STEP_MS] : []));
+    return rereads.concat(...this.autoRules().map((rule) => {
+      const t: number[] = [];
+      const w = rule.spec.when;
+      if (w.kind === "running_zero" && rule.state.idle?.busy && rule.state.idle.since !== undefined) t.push(rule.state.idle.since + (w.settleMs ?? SETTLE_MS) + 1);
+      if ((w.kind === "at" || w.kind === "every") && !rule.state.pending) {
+        const due = this.autoTimeDue(rule, now);
+        if (due) t.push(due.at);
+      }
+      const life = rule.spec.lifetime;
+      if (life.kind === "once" && life.forMs !== undefined) t.push(rule.made.at + life.forMs + 1);
+      return t;
+    }));
+  }
+
+  /**
+   * An automation's first step, for `item` (none for a project's idle), on fact `key`: a call or a notification as a
+   * duty on that fact's reach-out (an AI check first, a minute on, within the day's checks), or a send or a start handed
+   * to its computer (`handOver`).
+   */
+  private autoAct(rule: AutoRule, item: WorkItem | undefined, key: string, kind: "reply" | "question" | "idle", now: number) {
+    const step = rule.spec.then[0];
+    if (step.kind === "send" || step.kind === "start") return this.handOver(rule, now);
+    const said = autoSentence(rule.spec, this.autoNames());
+    if (kind === "idle") {
+      const project = rule.spec.scope.kind === "project" ? rule.spec.scope.project : "";
+      this.addDuty(key, "reply", { itemId: rule.id, handle: project, seen: { runAt: 0, question: null }, idle: { project } }, { rule: rule.id, via: "rule", ring: false, tell: true, urgency: "urgent", from: now, said }, undefined, now);
+      this.d.log(`engine: nothing is running in ${project}; automation ${rule.id}`);
+      return;
+    }
+    if (!item) return;
+    const judged = rule.spec.and?.find((c) => c.kind === "judge" || c.kind === "needs_you");
+    if (judged && !(this.limits().judgedLines && (judged.kind === "judge" ? !!this.d.judge : !!this.d.needsYou))) {
+      this.d.log(`engine: automation ${rule.id}'s AI check can't run here; ${this.nameOf(item)}'s reply isn't judged`);
+      return;
+    }
+    const duty: Duty = {
+      rule: rule.id, via: "rule", ring: false, tell: true, urgency: "urgent", from: judged ? now + JUDGE_AFTER_MS : now, said,
+      ...(step.kind === "call" ? { calls: true as const, night: !!step.ringThroughQuiet } : {}), ...(judged ? { judged: judged.kind } : {}),
+    };
+    this.addDuty(key, kind, this.newsOf(item, this.nameOf(item), kind), duty, undefined, now);
+    this.d.log(`engine: ${this.nameOf(item)} ${kind === "question" ? "asks something" : judged ? "ended a turn; it's checked in a minute" : "replied"}; automation ${rule.id}`);
+  }
+
+  /**
+   * A send or a start handed to its computer, due now, as a send or start for later is (later.ts: its computer's policy
+   * and checks decide, and what became of it is told). Agreed to as the automation was made (`consent`).
+   */
+  private handOver(rule: AutoRule, now: number) {
+    const later = this.d.later;
+    const step = rule.spec.then[0];
+    if (!later || (step.kind !== "send" && step.kind !== "start")) {
+      this.d.log(`engine: automation ${rule.id} can't hand anything to a computer here`);
+      return;
+    }
+    const proposalId = `auto-${rule.id.slice(AUTO_PREFIX.length)}-${rule.state.n}`;
+    rule.state.pending = { later: `${LATER_PREFIX}${proposalId}`, at: now };
+    const via = rule.spec.consent?.via ?? "tap";
+    const said = autoSentence(rule.spec, this.autoNames());
+    const conversationId = `auto-${rule.id.slice(AUTO_PREFIX.length)}`;
+    const send = step.kind === "send" ? step : null;
+    const item = send ? this.items.get(send.threadId) : undefined;
+    const laterId = rule.state.pending.later;
+    const run = (async () => {
+      // After the caller has saved the rule as handing over (its look's save), so a refusal finds it to undo.
+      await Promise.resolve();
+      let refused: string | null = null;
+      if (send) {
+        if (!item) refused = "its thread isn't open";
+        else {
+          const no = later.refusal({ actions: [{ kind: "follow_up", itemId: send.threadId, message: send.message }], ids: [send.threadId] });
+          if (no) refused = "line" in no ? no.line : no.error;
+          else {
+            const made = await later.make({ proposalId, conversationId, via, at: this.clock.now(), zone: this.phoneZone() ?? "UTC", said, send: { message: send.message, targets: [{ itemId: item.id, handle: this.nameOf(item), group: item.group }] } }, () => {});
+            if ("refused" in made) refused = made.refused;
+          }
+        }
+      } else if (step.kind === "start" && rule.start) {
+        const profile = rule.start.profile as LaunchProfile;
+        const no = later.refusal({ actions: [{ kind: "start_work", placeId: rule.start.placeId, message: step.message, profile }], ids: [rule.start.placeId] });
+        if (no) refused = "line" in no ? no.line : no.error;
+        else {
+          const made = await later.make({ proposalId, conversationId, via, at: this.clock.now(), zone: this.phoneZone() ?? "UTC", said, start: { placeId: rule.start.placeId, place: rule.start.place, title: step.title ?? null, message: step.message, profile } }, () => {});
+          if ("refused" in made) refused = made.refused;
+        }
+      } else refused = "its project has no place to start";
+      if (refused === null) {
+        this.d.log(`engine: automation ${rule.id} handed its ${step.kind} to its computer`);
+        return;
+      }
+      this.d.log(`engine: automation ${rule.id}'s ${step.kind} wasn't handed over (${refused})`);
+      const fresh = this.autoRules().find((r) => r.id === rule.id);
+      if (fresh && fresh.state.pending?.later === laterId) {
+        delete fresh.state.pending;
+        this.d.store.saveRule(fresh.id, fresh);
+        if (fresh.spec.lifetime.kind === "once") this.autoOver(fresh.id);
+      }
+    })().catch((e) => this.d.log(`engine: automation ${rule.id} couldn't hand over (${describe(e)})`)).finally(() => {
+      this.handing.delete(run);
+      this.soon();
+    });
+    this.handing.add(run);
+  }
+
+  /** Hand-overs under way (`settled` waits for them, as tests do). */
+  private readonly handing = new Set<Promise<void>>();
+
+  /**
+   * A send or start handed over: once its computer says it went, the tail (if any) watches the thread it went to (a
+   * start's new thread) for its next reply, then calls or notifies with it; once it didn't go, the rule is done with it
+   * (what became of it is told as any send for later's is).
+   */
+  private watchHandOver(rule: AutoRule, now: number) {
+    const p = rule.state.pending!;
+    const tail = tailOf(rule.spec);
+    if (!p.tail) {
+      const lr = laterRules(this.d.store).find((r) => r.id === p.later);
+      if (!lr) {
+        // Not written yet (its hand-over is under way), or stopped and gone.
+        if (now - p.at > 10 * 60_000) this.autoOver(rule.id);
+        return;
+      }
+      const t = lr.targets[0];
+      if (t.state !== "done" || !t.done) return;
+      if (t.done.state !== "sent" || !tail) {
+        delete rule.state.pending;
+        this.d.store.saveRule(rule.id, rule);
+        this.autoOver(rule.id);
+        return;
+      }
+      const itemId = t.done.newItem ?? t.itemId;
+      if (!itemId) {
+        delete rule.state.pending;
+        this.d.store.saveRule(rule.id, rule);
+        this.autoOver(rule.id);
+        return;
+      }
+      const since = t.done.firedAt ?? t.done.at;
+      const item = this.items.get(itemId);
+      p.tail = { itemId, handle: item ? this.nameOf(item) : t.handle, since, ran: item && item.status !== "running" && !(item.lastRunAt && Date.parse(item.lastRunAt) > since) ? this.ranNow(item, now) : null };
+    }
+    const item = this.items.get(p.tail.itemId);
+    if (!item || item.status === "running" || item.pendingQuestion) return;
+    const runAt = item.lastRunAt ? Date.parse(item.lastRunAt) || 0 : 0;
+    if (!(runAt > p.tail.since)) return;
+    const ran = this.observations.run(item.id, runAt, now);
+    if (ran === p.tail.ran) return;
+    const said = autoSentence(rule.spec, this.autoNames());
+    const duty: Duty = { rule: rule.id, via: "rule", ring: false, tell: true, urgency: "urgent", from: now, said, ...(tail?.kind === "call" ? { calls: true as const, night: !!tail.ringThroughQuiet } : {}) };
+    this.addDuty(ran, "reply", this.newsOf(item, this.nameOf(item), "reply"), duty, undefined, now);
+    this.d.log(`engine: ${this.nameOf(item)} replied after automation ${rule.id}'s ${rule.spec.then[0].kind}; its ${tail?.kind ?? "tail"} goes`);
+    delete rule.state.pending;
+    this.d.store.saveRule(rule.id, rule);
+    this.autoOver(rule.id);
+  }
+
+  /** An automation as a row of Watching (the Watch Lanes, the Rule Builder's edit). */
+  private autoRow(rule: AutoRule, now: number): Watching {
+    const names = this.autoNames();
+    const spec = rule.spec;
+    const lane = laneOf(spec);
+    const calls = spec.then.some((t) => t.kind === "call");
+    const life = spec.lifetime;
+    const until = life.kind === "once" && life.forMs !== undefined ? rule.made.at + life.forMs : 0;
+    const p = rule.state.pending;
+    const note = p?.tail ? `Waiting for ${p.tail.handle} to reply` : p ? "Handing it to your computer" : undefined;
+    return {
+      id: rule.id, said: autoSentence(spec, names), ...(note ? { note } : {}), leftMs: until ? Math.max(0, until - now) : 0, until, ...(until ? {} : { timed: true as const }),
+      ring: calls && !!this.d.ringer?.canRing(), wouldRing: calls, canChange: true, threadIds: threadIdsOf(spec),
+      lane, shortLabel: shortLabel(spec, names), spec, ...(life.kind === "standing" ? { standing: true as const } : {}),
+      ...(spec.scope.kind === "project" ? { project: spec.scope.project } : spec.then[0].kind === "start" ? { project: spec.then[0].project } : {}),
+    };
+  }
+
+  private autoRows(now: number): { row: Watching; spoken: SpokenRow | null; itemIds: string[]; handles: string[] }[] {
+    return this.autoRules().map((rule) => ({ row: this.autoRow(rule, now), spoken: null, itemIds: [], handles: [] }));
   }
 
   // --- a repeating time (stage 3.8; §3 `every`, Fable's topic 16) ---
@@ -4200,6 +4858,8 @@ export class Engine implements RingChannel {
 
   /** The consent of the line rule `id`; none for a rule that's no line's. `day`: by day only (`byDay`). */
   private consentFor(id: string): { call: boolean; night: boolean; day: boolean } {
+    // An automation's call was agreed to as it was made, with a tap (its duty says whether through the night line).
+    if (id.startsWith(AUTO_PREFIX)) return { call: true, night: true, day: false };
     const rule = this.lineRules().find((r) => r.id === id);
     if (!rule) return { call: false, night: false, day: false };
     const c = this.consentOf(rule);
@@ -5089,7 +5749,7 @@ export class Engine implements RingChannel {
         if (clauses.length) {
           const rep = this.d.adapter.report ? await this.d.adapter.report(r.news.itemId).catch(() => null) : null;
           for (const d of clauses) {
-            const clause = this.lineRules().find((x) => x.id === d.rule)?.params.judge;
+            const clause = this.lineRules().find((x) => x.id === d.rule)?.params.judge ?? this.autoJudge(d.rule);
             const asked = !!clause && !!rep && !!this.d.judge && start();
             const got = asked ? await within(this.d.judge!(clause!, { title: r.news.handle, text: rep!.text })) : null;
             const res = got ? (got.yes ? "yes" : "no") : "unchecked";
@@ -5123,6 +5783,8 @@ export class Engine implements RingChannel {
         }
         const next: ReachOut = { ...fresh, duties, ...(reason ? { reason } : {}) };
         this.d.store.saveReachOut(next);
+        // A once-automation judged yes has done what it was for (its news still goes: its duty is on the reach-out).
+        for (const d of duties) if (d.judged === "yes" && d.rule.startsWith(AUTO_PREFIX)) this.autoOver(d.rule);
         return next;
       });
     } finally {
@@ -5357,7 +6019,7 @@ export class Engine implements RingChannel {
     const ringing = rs.filter((r) => keys.includes(r.key));
     const one = ringing.length === 1 ? ringing[0] : null;
     const who = one && names ? one.news.handle : "A thread";
-    const caller = !one ? `${ringing.length} threads want you` : one.kind === "held" ? waitingCaller(one.news.handle, names) : one.kind === "question" ? `${who} asks something` : one.tests && (one.tests.state === "failed" || one.tests.state === "build") ? testsTitle(names ? one.news.handle : null, one.tests) : `${who} failed`;
+    const caller = !one ? `${ringing.length} threads want you` : one.kind === "held" ? waitingCaller(one.news.handle, names) : one.kind === "question" ? `${who} asks something` : one.tests && (one.tests.state === "failed" || one.tests.state === "build") ? testsTitle(names ? one.news.handle : null, one.tests) : one.kind === "reply" && !one.news.status && one.duties.some((d) => d.rule.startsWith(AUTO_PREFIX)) ? `${who} replied` : `${who} failed`;
     const result = await this.d.ringer!.call({ reachOut: keys[0] }, caller);
     this.d.log(`engine: rang "${caller}" for your rule: ${result}`);
     this.rang(keys, result, this.clock.now());
@@ -5525,8 +6187,8 @@ export class Engine implements RingChannel {
     if (away) times.push(away.lifetime.at);
     // Your rules (stage 3.4): each question's escalation, and each hold-back's end (one just past, now).
     for (const e of this.escalations()) times.push(e.at);
-    // Example 2's 90 s (stage 3.5).
-    times.push(...this.idleTimes());
+    // Example 2's 90 s (stage 3.5), and the automations' times (a settle, a time of day, a once-rule's end).
+    times.push(...this.idleTimes(), ...this.autoTimes(now));
     const ends = this.holdEnds(now);
     times.push(...ends.next);
     if (ends.past.length) times.push(now);

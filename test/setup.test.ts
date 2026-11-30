@@ -168,6 +168,26 @@ test("pairing shows the code, polls until approved, and refuses an approval page
   await assert.rejects(pair("https://x", { name: "b", platform: "linux" }, { fetch: phishing, sleep: async () => {}, show: () => assert.fail("shown") }), /https/);
 });
 
+test("pairing gives each request a time limit, and says once when polls keep failing", async () => {
+  // Fails three times, recovers, fails three more, then is approved: told once per run of failures, never per poll.
+  const polls: (object | null)[] = [null, null, null, null, { status: "pending" }, null, null, null, { status: "approved", credential }];
+  const signals: unknown[] = [];
+  const flaky = (async (url: string, init: any) => {
+    signals.push(init.signal);
+    if (url.endsWith("/pair")) return new Response(JSON.stringify({ deviceCode: "d", userCode: "u", verificationUrl: "https://x/connect", expiresIn: 600, interval: 1 }));
+    const next = polls.shift();
+    if (!next) throw new TypeError("fetch failed");
+    return new Response(JSON.stringify(next));
+  }) as typeof fetch;
+  let told = 0;
+  assert.equal(await pair("https://x", { name: "b", platform: "linux" }, { fetch: flaky, sleep: async () => {}, show: () => {}, unreachable: () => told++ }), credential);
+  assert.equal(told, 2);
+  assert.ok(signals.every((s) => s instanceof AbortSignal), "every request can time out");
+  // A timeout starting pairing reads as no connection, as a dropped one does.
+  const hangs = (async () => { throw new DOMException("timed out", "TimeoutError"); }) as typeof fetch;
+  await assert.rejects(pair("https://10and2.selfdep.com", { name: "b", platform: "linux" }, { fetch: hangs, show: () => {} }), /Couldn't reach 10and2\.selfdep\.com/);
+});
+
 test("the brain's origin and link URL come from each other", () => {
   assert.equal(originOf("wss://10and2.selfdep.com/connector"), "https://10and2.selfdep.com");
   assert.equal(originOf("ws://127.0.0.1:8790/connector"), "http://127.0.0.1:8790");
@@ -367,13 +387,14 @@ test("setup refuses an address given as a word or a mistyped flag before pairing
   assert.match((await cli(["setup", "--brain=x", "--help"], env)).out, /10and2 setup/, "help still wins");
 });
 
-test("setup pairs in the browser, keeps the credential private, writes a policy; status shows it; revoke undoes it", async (t) => {
+test("setup pairs in the browser, keeps the credential private, writes a policy; status and whoami show it; revoke undoes it", async (t) => {
   const dir = temp(t, "setup-");
   const bin = join(dir, "bin");
   mkdirSync(bin);
   fakeCommand(bin, "t3", "1.0");
   const seen: { path: string; auth?: string; body: string }[] = [];
   let polls = 0;
+  let known: boolean | "old" | "portal" = true;
   const server = createServer(async (req: IncomingMessage, res) => {
     let body = ""; for await (const c of req) body += c;
     seen.push({ path: req.url!, auth: req.headers.authorization, body });
@@ -382,12 +403,17 @@ test("setup pairs in the browser, keeps the credential private, writes a policy;
     if (req.url === "/connector/pair") return json({ deviceCode: "ABCDEFGH.secret", userCode: "ABCD-EFGH", verificationUrl: `http://127.0.0.1:${port}/connect?code=ABCD-EFGH`, expiresIn: 600, interval: 1 });
     if (req.url === "/connector/pair/poll") return json(++polls < 2 ? { status: "pending" } : { status: "approved", credential });
     if (req.url === "/connector/revoke") return json({ ok: true });
+    if (req.url === "/connector/me" && known === "portal") return res.writeHead(200, { "content-type": "text/html" }).end("<html>Sign in to the Wi-Fi</html>");
+    if (req.url === "/connector/me") return known === "old" ? json({ error: "not found" }, 404) : known ? json({ email: "jo@example.test", machine: "Testbox" }) : json({ error: "unknown device", code: "sign_in" }, 401);
     json({ error: "no" }, 404);
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => server.close());
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const env = testEnv(dir, { PATH: bin, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: join(dir, "state"), CLAUDE_CONFIG_DIR: join(dir, "claude"), TENANDTWO_CREDENTIAL_STORE: "file", TENANDTWO_NO_SERVICE: "1" });
+  const notYet = await cli(["whoami"], env);
+  assert.equal(notYet.status, 1);
+  assert.match(notYet.out, /Not connected yet\. 10and2 setup connects this computer\./);
 
   const setup = await cli(["setup", `--brain=${origin}`, "--name=testbox", "--no-autostart"], env);
   assert.equal(setup.status, 0, setup.out);
@@ -416,6 +442,39 @@ test("setup pairs in the browser, keeps the credential private, writes a policy;
   assert.match(status.out, /New T3 Code worktrees start from the latest main on origin/);
   assert.doesNotMatch(status.out, /brain/i, "no internals in what people read");
   assert.ok(!status.out.includes(credential));
+  // whoami asks 10 & 2 with the computer's own key, and says the account's email and what 10 & 2 calls it.
+  const who = await cli(["whoami"], env);
+  assert.equal(who.status, 0, who.out);
+  assert.match(who.out, /Signed in as jo@example\.test · 127\.0\.0\.1:\d+/);
+  assert.match(who.out, /This computer is Testbox in 10 & 2\./);
+  assert.equal(seen.at(-1)!.auth, `Bearer ${credential}`);
+  assert.ok(!who.out.includes(credential));
+  known = false;
+  const refused = await cli(["whoami"], env);
+  assert.equal(refused.status, 1);
+  assert.match(refused.out, /doesn't know this computer any more/);
+  assert.match(refused.out, /To connect it again: 10and2 revoke, then 10and2 setup\./);
+  // A 10 & 2 that doesn't know the question yet answers 404: said as that, not as no internet.
+  known = "old";
+  const old = await cli(["whoami"], env);
+  assert.equal(old.status, 1);
+  assert.match(old.out, /couldn't say which account this is \(error 404\)\. Try again later\./);
+  assert.doesNotMatch(old.out, /internet/);
+  // A Wi-Fi sign-in page answers anything with 200 and its own page: that's not reaching 10 & 2.
+  known = "portal";
+  const portal = await cli(["whoami"], env);
+  assert.equal(portal.status, 1);
+  assert.match(portal.out, /Couldn't reach 127\.0\.0\.1:\d+ to ask\. Check your internet connection and try again\./);
+  assert.doesNotMatch(portal.out, /error 200/);
+  known = true;
+  // Linked (this process stands in for the running connector), status says the email too.
+  if (!WINDOWS) {
+    const linked = join(dir, "state", "10and2", "status.json");
+    mkdirSync(join(linked, ".."), { recursive: true });
+    writeFileSync(linked, JSON.stringify({ pid: process.pid, version: "0.0.1", linked: true, since: new Date(Date.now() - 3_600_000).toISOString(), threads: 3, projects: 1 }));
+    assert.match((await cli(["status"], env)).out, /Connected to your 10 & 2 account at 127\.0\.0\.1:\d+ as j\*\*\*@example\.test · for 1 hour/, "mostly hidden in status");
+    rmSync(linked);
+  }
   const verbose = await cli(["status", "--verbose"], env);
   assert.match(verbose.out, /device d{22} of user_abc123/);
   assert.ok(!verbose.out.includes(credential));
@@ -440,6 +499,9 @@ test("setup pairs in the browser, keeps the credential private, writes a policy;
   assert.equal(seen.at(-1)!.auth, `Bearer ${credential}`);
   assert.deepEqual(JSON.parse(readFileSync(creds, "utf8")), {});
   assert.ok(existsSync(join(dir, "config", "10and2", "connector.json")), "the policy is kept");
+  const gone = await cli(["whoami"], env);
+  assert.equal(gone.status, 1);
+  assert.match(gone.out, /Not connected to your brain at 127\.0\.0\.1:\d+: 10and2 setup --brain=\S+ --token connects it\./, "as status says it, for an address that isn't 10 & 2's own");
 });
 
 test("a LaunchAgent is loaded only once launchd has let go of the old one, and reported running once it runs", async (t) => {
