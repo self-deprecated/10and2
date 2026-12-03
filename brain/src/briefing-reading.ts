@@ -145,8 +145,11 @@ export const briefingId = (cards: Card[], greeting: string, skipCode: boolean, w
     cards.map((c) => [c.itemId, c.handle, c.group, c.state, c.summary, c.ask, c.suggested, c.starred, c.updatedAt, ...(c.offline ? [c.offline.machine] : [])]),
   ])).digest("hex").slice(0, 24);
 
-/** Briefings being written, so asking twice at once writes once. */
-const making = new Map<string, Promise<Segment[] | null>>();
+/**
+ * Briefings being written, so asking twice at once writes once: per store, since a briefing's id is only what it says,
+ * and two accounts' brains in one isolate can have the same cards but never share a briefing (FAB-ISO-2).
+ */
+const making = new WeakMap<BriefingDeps["store"], Map<string, Promise<Segment[] | null>>>();
 
 /**
  * The intro as paragraph 0 (no thread), then each thread's part as a paragraph of its own, its segments carrying its id;
@@ -191,10 +194,12 @@ async function written(deps: BriefingDeps, threads: BriefInput[], greeting: stri
 function kept(deps: BriefingDeps, id: string, make: () => Promise<Segment[] | null>): Promise<Segment[] | null> {
   const have = deps.store.readingSegments(id);
   if (have) return Promise.resolve(have);
-  let made = making.get(id);
+  let mine = making.get(deps.store);
+  if (!mine) making.set(deps.store, (mine = new Map()));
+  let made = mine.get(id);
   if (!made) {
-    made = make().finally(() => making.delete(id));
-    making.set(id, made);
+    made = make().finally(() => mine.delete(id));
+    mine.set(id, made);
   }
   return made;
 }

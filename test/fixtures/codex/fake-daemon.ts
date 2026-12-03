@@ -258,6 +258,16 @@ export class FakeCodex {
         running!.items.push({ type: "userMessage", id: randomUUID(), clientId: p.clientUserMessageId ?? null, content: p.input, startedAtMs: Date.now() });
         return { turnId: running!.id };
       }
+      case "turn/interrupt": {
+        const t = this.get(p.threadId);
+        const running = t.turns.at(-1)?.status === "inProgress" ? t.turns.at(-1)! : null;
+        if (!running) this.fail("no active turn to interrupt");
+        if (p.turnId && running.id !== p.turnId) this.fail(`expected active turn id ${p.turnId} but found ${running.id}`);
+        running.status = "interrupted";
+        running.completedAt = now();
+        this.setStatus(t.id, { type: "idle" });
+        return {};
+      }
       case "thread/start": {
         const t = this.thread(p.cwd, { reply: null, prompt: "", status: { type: "idle" }, threadSource: p.threadSource ?? null, updatedAt: now(),
           settings: { approvalPolicy: p.approvalPolicy, sandbox: p.sandbox, approvalsReviewer: p.approvalsReviewer ?? "user" } });

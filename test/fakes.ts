@@ -71,6 +71,10 @@ export class FakeAdapter implements Adapter {
       }
       return { ok: true, itemId: id };
     }
+    if (action.kind === "stop") {
+      const target = this.items.find((i) => i.id === action.itemId);
+      if (target) { target.status = "cancelled"; this.emit([action.itemId]); }
+    }
     return { ok: true };
   }
   /** Where work can start; by default one project, "proj". */

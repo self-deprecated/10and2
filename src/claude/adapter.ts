@@ -201,7 +201,7 @@ export class ClaudeAdapter implements Adapter {
   readonly name = "claude";
   /** It reads its threads' test runs (`Report.checks`, docs/launch/engine.md §11 stage 3.10). */
   readonly readsChecks = true;
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   readonly configDir: string;
   readonly socketPath: string;
   /**
@@ -588,7 +588,34 @@ export class ClaudeAdapter implements Adapter {
       if (!this.asks.has(action.itemId)) return NOT_HELD;
     }
     if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row, registrySnapshot(this.configDir, this.opts.log).uncertain);
+    if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
+  }
+  /** The short id of an active Claude Code `--bg` job for session `id`, if one is working or blocked. */
+  private bgJob(id: string): string | null {
+    const jobsDir = join(this.configDir, "jobs");
+    const check = (short: string): string | null => {
+      try {
+        const s = JSON.parse(readFileSync(join(jobsDir, short, "state.json"), "utf8"));
+        if (s?.sessionId === id && (s.state === "working" || s.state === "blocked")) return short;
+      } catch { /* not a job */ }
+      return null;
+    };
+    const direct = check(id.slice(0, 8));
+    if (direct) return direct;
+    try {
+      for (const dir of readdirSync(jobsDir)) { const hit = check(dir); if (hit) return hit; }
+    } catch { /* no jobs directory */ }
+    return null;
+  }
+  private stopRefusal(id: string, row: Row): string | null {
+    if (this.gates.has(id)) return null;
+    if (row.item.status !== "running" && row.item.status !== "waiting") return "That session isn't running right now.";
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
+    if (this.bgJob(id)) return null;
+    if (row.live.length) return "It's open in a Claude Code terminal, where 10 & 2 can't stop it. Press Escape there to stop it.";
+    return "10 & 2 can't stop that Claude Code session.";
   }
   private followUpRefusal(id: string, row: Row, holdersUncertain: boolean): string | null {
     // A question Claude asked that the hook holds takes the answer; a live session (a terminal, a background session,
@@ -625,12 +652,13 @@ export class ClaudeAdapter implements Adapter {
     if (reserved) return reserved.hash !== digest ? { ok: false, error: "That operation key was already used for different words or settings." } : reserved.receipt ? JSON.parse(reserved.receipt) : UNKNOWN;
     const changedPolicy = this.preflight(action);
     if (changedPolicy) return { ok: false, error: changedPolicy };
-    if (action.kind !== "follow_up" && action.kind !== "start_work") {
+    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind,
         new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
       if (!receipt) return this.execute(action, key, how);
       this.scan(); return receipt;
     }
+    if (action.kind === "stop") return this.tracked(this.stopSession(action.itemId, key, digest));
     const id = action.kind === "start_work" ? sessionForKey(key) : action.itemId;
     // Re-read after the asynchronous preflight. Claude itself does not lock out terminal holders.
     const holders = registrySnapshot(this.configDir, this.opts.log);
@@ -708,6 +736,40 @@ export class ClaudeAdapter implements Adapter {
   }
 
   /**
+   * Stops a running Claude Code session: unblocks any held command first, signals a Driver-owned headless `-p` process
+   * (SIGINT on POSIX, SIGTERM on Windows), or runs `claude stop <short>` for a background `--bg` job.
+   */
+  private async stopSession(id: string, key: string, digest: string): Promise<Receipt> {
+    const earlier = this.reserve(key, digest);
+    if (earlier) return earlier;
+    let stoppedGate = false;
+    if (this.gates.has(id)) stoppedGate = await this.gates.stopWith(id, "Stopped from 10 & 2.");
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") {
+      try { process.kill(run.pid, process.platform === "win32" ? "SIGTERM" : "SIGINT"); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") return this.store.finish(key, { ok: false, error: "10 & 2 couldn't stop that Claude Code session." }); }
+      this.store.ended(id, run.pid);
+      this.schedule();
+      return this.store.finish(key, { ok: true });
+    }
+    const short = this.bgJob(id);
+    if (short) {
+      const ok = await new Promise<boolean>((resolve) => {
+        try {
+          const child = this.spawnClaude(["stop", short], { env: this.childEnv(), stdio: ["ignore", "ignore", "ignore"] });
+          const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } resolve(false); }, 15_000);
+          child.on("error", () => { clearTimeout(timer); resolve(false); });
+          child.on("exit", (code) => { clearTimeout(timer); resolve(code === 0); });
+        } catch { resolve(false); }
+      });
+      this.schedule();
+      return this.store.finish(key, ok ? { ok: true } : { ok: false, error: "Claude Code couldn't stop that background session." });
+    }
+    if (stoppedGate) { this.schedule(); return this.store.finish(key, { ok: true }); }
+    return this.store.finish(key, { ok: false, error: "That session isn't running right now." });
+  }
+
+  /**
    * Words for a held command's thread (`preflight` refused any that would let it run): it's stopped, and the agent is
    * told them as the reason (gate.ts `gateSaid`). Never a message in the inbox.
    */
@@ -756,8 +818,10 @@ export class ClaudeAdapter implements Adapter {
     const starting = action.kind === "start_work";
     const cwd = starting ? this.roots.get(action.placeId)! : this.row(id).cwd;
     const mode = starting ? action.profile.interactionMode === "plan" ? "plan" : permissionMode(action.profile.runtimeMode) : resumeMode(this.row(id).transcript.permissionMode, ceilingFor(this.opts.policy, "claude"))!;
-    // A name the user gave the session stays; otherwise Claude Code keeps titling it itself.
-    const name = starting ? action.title : this.rows.get(id)?.transcript.named ? this.rows.get(id)?.transcript.title ?? undefined : undefined;
+    // A name the user gave the session stays; otherwise Claude Code keeps titling it itself. One from the transcript
+    // that starts with a dash would be read as another option, and isn't passed (preflight refuses such a new title).
+    const given = starting ? action.title : this.rows.get(id)?.transcript.named ? this.rows.get(id)?.transcript.title ?? undefined : undefined;
+    const name = given?.trimStart().startsWith("-") ? undefined : given;
     const worktree = starting && action.profile.workspace === "worktree" ? `10and2-${id.slice(0, 13)}` : null;
     // Without a worktree profile it stays where it is: Claude Code would otherwise move a background session into a
     // worktree before its first edit, a user's own session included.

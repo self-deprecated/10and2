@@ -527,6 +527,8 @@ export function toCommand(action: Action, commandId: string): Record<string, unk
       };
     case "start_work":
       throw new Error("start_work is launched, not dispatched");
+    case "stop":
+      throw new Error("stop is interrupted, not dispatched via toCommand");
   }
 }
 
@@ -725,7 +727,7 @@ export class T3Adapter implements Adapter {
   readonly name = "t3";
   /** It reads its threads' test runs (`Report.checks`, stage 3.10). */
   readonly readsChecks = true;
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
 
   private readonly opts: Options;
   private session: T3Session | null = null;
@@ -1231,10 +1233,19 @@ export class T3Adapter implements Adapter {
     const gate = action.kind === "follow_up" ? this.gates.get(action.itemId) : undefined;
     if (gate && action.kind === "follow_up") return gateRefusal(gate, action);
     const policy = this.opts.policy;
-    if (!policy) return null;
-    if (!allows(policy, action.kind, "t3")) return "This machine's local policy doesn't allow that action.";
-    if (action.kind === "start_work") return withinCeiling(policy, action.profile, "t3") ? null : "That launch profile exceeds this machine's permission ceiling.";
-    return action.kind === "follow_up" ? this.followUpRefusal(action.itemId, policy) : null;
+    if (policy) {
+      if (!allows(policy, action.kind, "t3")) return "This machine's local policy doesn't allow that action.";
+      if (action.kind === "start_work") return withinCeiling(policy, action.profile, "t3") ? null : "That launch profile exceeds this machine's permission ceiling.";
+      if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, policy);
+    }
+    if (action.kind === "stop") return this.stoppable(action.itemId) ? null : "That thread isn't running right now.";
+    return null;
+  }
+
+  private stoppable(id: string): boolean {
+    const t = this.threads.get(id);
+    if (!t || t.archivedAt || t.deletedAt) return false;
+    return Boolean(t.activeRunId || mapStatus(t) === "running" || this.gates.has(id) || this.runningSubagents().has(id));
   }
   /**
    * What T3's own narrowing refuses a follow-up now: answering its question, or one sent to a thread that's running,
@@ -1265,6 +1276,7 @@ export class T3Adapter implements Adapter {
     const reason = await this.check(action);
     if (reason) return { ok: false, error: reason };
     if (action.kind === "start_work") return this.launch(action, idempotencyKey);
+    if (action.kind === "stop") return this.stopThread(action.itemId, idempotencyKey);
     // A held command's thread: the words stop it, and the agent is told them. Never a T3 command (the hook is Claude Code's).
     if (action.kind === "follow_up" && this.gates.has(action.itemId)) return this.stopHeld(action.itemId, action.message, idempotencyKey);
     // A follow-up queued behind a question would wait for an answer that never comes: it answers the question instead.
@@ -1276,6 +1288,35 @@ export class T3Adapter implements Adapter {
     // Driver never gives a permission (release.md): a follow-up would only queue behind it, so the user hears where to answer.
     if (action.kind === "follow_up" && pending) return { ok: false, error: "It's waiting for your OK in T3 Code. 10 & 2 doesn't give that; answer it in T3 Code." };
     return this.dispatch(toCommand(action, idempotencyKey));
+  }
+
+  /**
+   * Stops a running T3 thread: unblocks any held command on it first, then dispatches `run.interrupt` with `holdQueue`
+   * (T3's Stop button semantics: interrupts the active run, holds its queue, and stops delegated tasks under it).
+   */
+  private async stopThread(threadId: string, commandId: string): Promise<Receipt> {
+    if (!this.client || !this.loaded) return { ok: false, error: "T3 is not connected right now." };
+    let stoppedGate = false;
+    if (this.gates.has(threadId)) {
+      stoppedGate = await this.gates.stopWith(threadId, "Stopped from 10 & 2.");
+    }
+    const t = this.threads.get(threadId);
+    let runId = t?.activeRunId ?? null;
+    if (!runId && t && (ACTIVE.has(t.status) || t.activityRunStatus || t.blockedOnThreadWait || awaitedBackgroundTasks(t).length > 0 || this.runningSubagents().has(threadId))) {
+      const p = await this.rpc().request<any>(M.getThreadProjection, { threadId }).catch(() => null);
+      const runs: any[] = Array.isArray(p?.runs) ? p.runs : [];
+      const active = [...runs].reverse().find((r) => typeof r?.id === "string" && !FINISHED.has(String(r.status ?? "")));
+      runId = active?.id ?? t.latestRunId ?? null;
+    }
+    if (!runId) return stoppedGate ? { ok: true } : { ok: false, error: "That thread isn't running right now." };
+    return this.dispatch({
+      type: "run.interrupt",
+      commandId,
+      threadId,
+      runId,
+      reason: "Stopped from 10 & 2",
+      holdQueue: true,
+    });
   }
 
   /** Stops a held command with the user's words (gate.ts `gateSaid`); the same key again gets the first receipt. */

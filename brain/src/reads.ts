@@ -44,11 +44,15 @@ export async function markRead(deps: ReadDeps, itemId: string, messageId: string
   return { ok: true };
 }
 
-let syncing: Promise<void> | null = null;
+// The pass running, per store: several accounts' brains share an isolate and this module, and one whose computer never
+// answers must not hold back another's (FAB-API-7).
+const syncing = new WeakMap<Store, Promise<void>>();
 
-/** Tells the system about every reply read in full that it hasn't taken yet. One pass at a time. */
+/** Tells the system about every reply read in full that it hasn't taken yet. One pass at a time per store. */
 export function syncVisits(deps: ReadDeps): Promise<void> {
-  syncing ??= (async () => {
+  const running = syncing.get(deps.store);
+  if (running) return running;
+  const pass = (async () => {
     for (const v of deps.store.pendingVisits()) {
       // One key per reply and watermark: T3 counts a retry once, and takes a later watermark for the same reply.
       const r = await deps.adapter.markRead?.(v.itemId, v.watermark, `driver-visit:${v.messageId}:${Date.parse(v.watermark)}`).catch((e) => ({ ok: false as const, error: describe(e) }));
@@ -58,6 +62,7 @@ export function syncVisits(deps: ReadDeps): Promise<void> {
   })()
     // Callers don't wait for this: a store that fails is logged, never an unhandled rejection.
     .catch((e) => deps.log(`reads: couldn't send the reads to the system (${describe(e)})`))
-    .finally(() => (syncing = null));
-  return syncing;
+    .finally(() => syncing.delete(deps.store));
+  syncing.set(deps.store, pass);
+  return pass;
 }

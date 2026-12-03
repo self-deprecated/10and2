@@ -135,6 +135,15 @@ export class Machines implements Adapter {
     return this.machines.flatMap((m) => (m.adapter.isLoaded === false ? [] : (m.adapter.places?.() ?? [])).map((p) => ({ ...p, id: this.id(m, p.id), name: `${p.name}, on ${m.said ?? spoken(m.name)}` })));
   }
 
+  icons(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const m of this.machines) {
+      if (m.adapter.isLoaded === false) continue;
+      Object.assign(out, m.adapter.icons?.() ?? {});
+    }
+    return out;
+  }
+
   async check(action: Action): Promise<string | null> {
     const r = this.route(action.kind === "start_work" ? action.placeId : action.itemId);
     if (!r.m.adapter.actions.includes(action.kind)) return `The app isn't allowed to ${action.kind.replaceAll("_", " ")} on ${r.m.said ?? spoken(r.m.name)}.`;

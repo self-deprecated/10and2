@@ -114,6 +114,10 @@ readme)
         check "status ends well" is "$code" 0
         check "status says it's connected" has "Connected to"
         check "status says it starts at login" has "Starts at login" ;;
+      "10and2 whoami")
+        check "whoami ends well" is "$code" 0
+        check "whoami names the account" has "Signed in as driver@example.com"
+        check "the cloud was asked with this computer's key" grep -q "cloud: me$" /run/standin/events ;;
       "10and2 agents")
         check "agents ends well" is "$code" 0
         check "agents saves the choice" has "Saved"

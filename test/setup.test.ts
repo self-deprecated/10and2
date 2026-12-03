@@ -80,6 +80,49 @@ test("the Keychain and libsecret get the secret on stdin, never as an argument; 
   await assert.rejects(broken.load("https://10and2-stg.selfdep.com"), /mode 0600/);
 });
 
+test("a key kept plainly while the keyring was locked goes from the file once the keyring takes it", async (t) => {
+  const dir = temp(t, "creds-stale-");
+  const env = { XDG_CONFIG_HOME: dir };
+  const origin = "https://10and2.selfdep.com";
+  const file = join(dir, "10and2", "credentials.json");
+  for (const [platform, store] of [["darwin", "keychain"], ["linux", "libsecret"]] as const) {
+    assert.equal(await new Credentials({ runner: async () => null, platform, env }).save(origin, credential), "file");
+    assert.equal(JSON.parse(readFileSync(file, "utf8"))[origin], credential);
+    let kept = "";
+    const runner: Runner = async (command, args, input) => {
+      if (args[0] === "-i") { kept = /-w (\S+)/.exec(input!)![1]!; return ""; }
+      if (args[0] === "store") { kept = input!; return ""; }
+      return args[0] === "find-generic-password" || args[0] === "lookup" ? kept || null : "";
+    };
+    assert.equal(await new Credentials({ runner, platform, env }).save(origin, credential), store);
+    assert.equal(JSON.parse(readFileSync(file, "utf8"))[origin], undefined, platform);
+  }
+});
+
+test("a key that `security -i` would read as more than one word never reaches it; it's kept in the file instead", async (t) => {
+  const dir = temp(t, "creds-words-");
+  const inputs: string[] = [];
+  const runner: Runner = async (_command, args, input) => { if (args[0] === "-i") inputs.push(input!); return ""; };
+  const mac = new Credentials({ runner, platform: "darwin", env: { XDG_CONFIG_HOME: dir } });
+  for (const secret of ["tok en", "token\ndelete-generic-password -s 10and2-connector", "tok\"en", "tok'en", "tok\\en", "tok\ten"]) {
+    assert.equal(await mac.save("https://brain.example", secret), "file", JSON.stringify(secret));
+    assert.deepEqual(await new Credentials({ runner: async () => null, platform: "darwin", env: { XDG_CONFIG_HOME: dir } }).load("https://brain.example"), { secret, store: "file" });
+  }
+  assert.deepEqual(inputs, []);
+});
+
+test("on Windows, a key Windows couldn't encrypt is kept plainly only inside the user's own folder", async (t) => {
+  const dir = temp(t, "creds-shared-");
+  const origin = "https://10and2.selfdep.com";
+  // XDG_CONFIG_HOME pointed somewhere else (a shared folder): refused, with what to do.
+  const shared = new Credentials({ runner: async () => null, platform: "win32", env: { XDG_CONFIG_HOME: join(dir, "shared"), USERPROFILE: join(dir, "me") } });
+  await assert.rejects(shared.save(origin, credential), /outside your user folder/);
+  assert.ok(!existsSync(join(dir, "shared", "10and2", "credentials.json")));
+  // Inside it, as before; and asked for by name, wherever.
+  assert.equal(await new Credentials({ runner: async () => null, platform: "win32", env: { XDG_CONFIG_HOME: join(dir, "me", ".config"), USERPROFILE: join(dir, "me") } }).save(origin, credential), "file");
+  assert.equal(await new Credentials({ runner: async () => null, platform: "win32", env: { XDG_CONFIG_HOME: join(dir, "shared"), USERPROFILE: join(dir, "me"), TENANDTWO_CREDENTIAL_STORE: "file" } }).save(origin, credential), "file");
+});
+
 test("on Windows the credential is encrypted for the Windows account through Windows PowerShell, the secret only on stdin", async (t) => {
   const dir = temp(t, "creds-win-");
   const calls: { command: string; args: string[]; input?: string }[] = [];
@@ -93,7 +136,7 @@ test("on Windows the credential is encrypted for the Windows account through Win
     if (/::Unprotect\(/.test(script)) return opts.unprotect === false ? null : flip(input!);
     return null;
   };
-  const env = { XDG_CONFIG_HOME: dir, SystemRoot: "D:\\Win" };
+  const env = { XDG_CONFIG_HOME: dir, USERPROFILE: dir, SystemRoot: "D:\\Win" };
   const origin = "https://10and2.selfdep.com";
   const file = join(dir, "10and2", "credentials.json");
   const win = new Credentials({ runner: dpapi(), platform: "win32", env });
@@ -166,6 +209,15 @@ test("pairing shows the code, polls until approved, and refuses an approval page
   await assert.rejects(pair("https://10and2.selfdep.com", { name: "b", platform: "linux" }, { fetch: offline, show: () => {} }), /Couldn't reach 10and2\.selfdep\.com\. Check your internet connection/);
   const phishing = (async () => new Response(JSON.stringify({ deviceCode: "d", userCode: "u", verificationUrl: "http://evil.example/connect", expiresIn: 600, interval: 1 }))) as typeof fetch;
   await assert.rejects(pair("https://x", { name: "b", platform: "linux" }, { fetch: phishing, sleep: async () => {}, show: () => assert.fail("shown") }), /https/);
+  // Only the brain's own site: another https host, one dressed up as it, or a loopback page for a remote brain is refused.
+  const answering = (verificationUrl: string) => (async (url: string) => new Response(JSON.stringify(url.endsWith("/pair") ? { deviceCode: "d", userCode: "u", verificationUrl, expiresIn: 600, interval: 1 } : { status: "approved", credential }))) as typeof fetch;
+  for (const page of ["https://evil.example/connect?code=ABCD-EFGH", "https://10and2.selfdep.com.evil.example/connect", "https://10and2.selfdep.com@evil.example/connect", "http://localhost:9999/connect", "not a url"]) {
+    await assert.rejects(pair("https://10and2.selfdep.com", { name: "b", platform: "linux" }, { fetch: answering(page), sleep: async () => {}, show: () => assert.fail(`shown ${page}`) }), /10 & 2's own https site/, page);
+  }
+  // Local development: the site and the brain are both on this computer, on different ports.
+  let local = 0;
+  assert.equal(await pair("http://127.0.0.1:8787", { name: "b", platform: "linux" }, { fetch: answering("http://localhost:5173/connect?code=ABCD-EFGH"), sleep: async () => {}, show: () => local++ }), credential);
+  assert.equal(local, 1);
 });
 
 test("pairing gives each request a time limit, and says once when polls keep failing", async () => {
@@ -657,6 +709,10 @@ test("over SSH on Windows, with no desktop to open it on, the browser isn't open
   assert.equal(opener(url, "win32", { SSH_CLIENT: "192.0.2.1 50000 22" }), null);
   assert.deepEqual(opener(url, "darwin", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" }), ["open", url]);
   assert.deepEqual(opener(url, "linux", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" }), ["xdg-open", url]);
+  // Only web pages: the system's handler would open a file or another app's scheme just as readily.
+  for (const platform of ["win32", "darwin", "linux"] as const)
+    for (const other of ["file:///C:/Windows/System32/calc.exe", "search-ms:query=x", "\\\\attacker\\share", "not a url"]) assert.equal(opener(other, platform, {}), null, `${platform} ${other}`);
+  assert.deepEqual(opener("http://localhost:5173/connect", "linux", {}), ["xdg-open", "http://localhost:5173/connect"]);
 });
 
 test("off a terminal, setup stops when the code expires, says what to run, and fails", async (t) => {

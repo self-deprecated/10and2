@@ -115,6 +115,19 @@ export function receiptOf(name: string, args: any, result: Record<string, unknow
       if (n && total) return { kind: "lookup", text: `Point ${n} of ${total}`, threads };
       return { kind: "lookup", text: "Walked through its reply", threads };
     }
+    case "deck": {
+      // A commit's steps are proposals, shown by CallView's own proposal and receipt tracking, like `propose`.
+      if ("proposal_id" in result) return null;
+      if (result.committed === true) return { kind: "change", state: "executed", text: "Committed the decisions", threads };
+      if (result.ended === true) return { kind: "lookup", text: "Closed the decisions", threads };
+      if (result.kept === true) return { kind: "change", state: "executed", text: "Saved the answers to Drafts", threads };
+      if (typeof result.staged === "string" && !result.n) return { kind: "lookup", text: "Staged a decision", threads };
+      if (result.review === true) return { kind: "lookup", text: "Reviewed the decisions", threads };
+      const n = Number(result.n);
+      const total = Number(result.total);
+      if (n && total) return { kind: "lookup", text: `Card ${n} of ${total}`, threads };
+      return { kind: "lookup", text: "Went through the decisions", threads };
+    }
     case "details":
       return { kind: "lookup", text: one ? "Looked it up" : `Looked up ${names}`, threads };
     // What a thread is for: looked up, or the user's own words for it noted (only the app's note changes, as with remember).
@@ -197,6 +210,8 @@ function outcomeOf(p: Proposal): string {
       return "Started";
     case "archive":
       return "Archived";
+    case "stop":
+      return "Stopped";
     default:
       return "Settled";
   }

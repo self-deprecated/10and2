@@ -24,6 +24,8 @@ export type WalkScope = {
  * - `ids`: item IDs in frozen order; number = index + 1. Append-only so existing numbers never shift.
  * - `told`: item IDs Driver has actually presented to the user (delivery-gated via `whenSaid`).
  * - `at`: 0-based cursor of the currently focused slot (-1 before any slot has been presented).
+ * - `reached`: the furthest slot `next` or `goto` has taken the user to (absent in walks saved before 1 December: `at`).
+ *   Back behind it, `next` goes on in number order up to it, heard or not, before it skips heard slots again.
  * - `parked`: item IDs bookmarked by the user for desk review later, without changing the thread.
  * - `conversationId`: where the walk was last touched (not its identity: walks outlive a single conversation).
  */
@@ -34,6 +36,7 @@ export type Walk = {
   ids: string[];
   told: string[];
   at: number;
+  reached?: number;
   parked: string[];
   conversationId: string | null;
 };
@@ -107,6 +110,7 @@ export function parseWalk(raw: string): Walk | null {
     const told = v.told.filter((x: unknown): x is string => typeof x === "string" && idSet.has(x));
     const parked = Array.isArray(v.parked) ? v.parked.filter((x: unknown): x is string => typeof x === "string" && idSet.has(x)) : [];
     const at = typeof v.at === "number" && Number.isInteger(v.at) && v.at >= -1 && v.at < ids.length ? v.at : -1;
+    const reached = typeof v.reached === "number" && Number.isInteger(v.reached) && v.reached > at && v.reached < ids.length ? v.reached : undefined;
     const project = typeof v.scope.project === "string" && v.scope.project ? v.scope.project : null;
     const since = typeof v.scope.since === "string" && v.scope.since ? v.scope.since : undefined;
     const sinceMs = typeof v.scope.sinceMs === "number" && Number.isFinite(v.scope.sinceMs) ? v.scope.sinceMs : undefined;
@@ -123,7 +127,7 @@ export function parseWalk(raw: string): Walk | null {
       ...(running ? { running } : {}),
       ...(skillId ? { skillId } : {}),
     };
-    return { v: 1, kind: "thread", scope, ids, told, at, parked, conversationId };
+    return { v: 1, kind: "thread", scope, ids, told, at, ...(reached !== undefined ? { reached } : {}), parked, conversationId };
   } catch {
     return null;
   }
@@ -188,7 +192,7 @@ export function numberOf(walk: Walk | null, itemId: string): { n?: number; told?
 }
 
 /** First open, untold slot index scanning from `from` to the end, then wrapping 0..from-1; -1 when none remains. */
-export function nextUnheardIndex(walk: Walk, open: ReadonlySet<string>, from: number): number {
+function nextUnheardIndex(walk: Walk, open: ReadonlySet<string>, from: number): number {
   const start = Math.max(0, from);
   for (let i = start; i < walk.ids.length; i++) {
     const id = walk.ids[i]!;
@@ -200,6 +204,17 @@ export function nextUnheardIndex(walk: Walk, open: ReadonlySet<string>, from: nu
     if (open.has(id) && !walk.told.includes(id)) return i;
   }
   return -1;
+}
+
+/**
+ * The slot `next` gives, or -1 when the walk is done. 1 December: at four, the user went back from five, and "next"
+ * gave six, as five had been heard. Back behind the furthest slot reached, `next` goes on in number order up to it,
+ * heard or not; past it, it skips heard slots, wrapping round to one skipped over.
+ */
+export function nextIndex(walk: Walk, open: ReadonlySet<string>): number {
+  const reached = Math.max(walk.reached ?? walk.at, walk.at);
+  for (let i = walk.at + 1; i <= reached; i++) if (open.has(walk.ids[i]!)) return i;
+  return nextUnheardIndex(walk, open, walk.at + 1);
 }
 
 /** How many open, untold slots remain in `walk`, optionally excluding the slot currently being presented. */
@@ -229,16 +244,18 @@ export function stepWalk(walk: Walk, op: WalkOp, open: ReadonlySet<string>, conv
 
   switch (op.go) {
     case "next": {
-      const idx = nextUnheardIndex(base, open, base.at + 1);
+      const reached = Math.max(base.reached ?? base.at, base.at);
+      const idx = nextIndex(base, open);
       if (idx < 0) return { kind: "done", walk: base, total: base.ids.length, heard: base.told.length };
-      const next = { ...base, at: idx };
+      // Wrapped round to a slot skipped earlier: the walk goes on from there, without retracing what came after it.
+      const next = { ...base, at: idx, reached: idx > base.at ? Math.max(reached, idx) : idx };
       return { kind: "slot", walk: next, index: idx, n: idx + 1, id: next.ids[idx]!, remaining: remainingCount(next, open, idx) };
     }
     case "back": {
       for (let i = base.at - 1; i >= 0; i--) {
         const id = base.ids[i]!;
         if (open.has(id)) {
-          const next = { ...base, at: i };
+          const next = { ...base, at: i, reached: Math.max(base.reached ?? base.at, base.at) };
           return { kind: "slot", walk: next, index: i, n: i + 1, id, remaining: remainingCount(next, open, i) };
         }
       }
@@ -258,7 +275,7 @@ export function stepWalk(walk: Walk, op: WalkOp, open: ReadonlySet<string>, conv
       const idx = n - 1;
       const id = base.ids[idx]!;
       if (!open.has(id)) return { kind: "error", walk: base, error: `Number ${n} is no longer open.` };
-      const next = { ...base, at: idx };
+      const next = { ...base, at: idx, reached: Math.max(base.reached ?? base.at, base.at, idx) };
       return { kind: "slot", walk: next, index: idx, n, id, remaining: remainingCount(next, open, idx) };
     }
     case "park": {

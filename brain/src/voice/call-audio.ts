@@ -107,7 +107,14 @@ export async function pruneCallAudio(files: Files, now = Date.now(), days = CALL
   for (const f of await files.list(CALL_AUDIO_DIR).catch(() => [])) if (now - f.at > days * 86_400_000) await files.remove(f.path);
 }
 
-/** Deletes all of an account's call audio (the tester switched it off). */
-export async function removeCallAudio(files: Files) {
-  for (const f of await files.list(CALL_AUDIO_DIR).catch(() => [])) await files.remove(f.path);
+/**
+ * Deletes all of an account's call audio (the tester switched it off), once each of `stops` (the live calls' capture)
+ * has settled, so none of it is saved after. Throws if any of them, or the deletion, failed: the caller keeps that it's
+ * owed and tries all of it again, so a failed listing is never taken for nothing to delete.
+ */
+export async function removeCallAudio(files: Files, stops: (() => Promise<void>)[] = []) {
+  const stopped = await Promise.allSettled(stops.map((stop) => stop()));
+  for (const f of await files.list(CALL_AUDIO_DIR)) await files.remove(f.path);
+  const failed = stopped.find((r) => r.status === "rejected");
+  if (failed) throw failed.reason;
 }

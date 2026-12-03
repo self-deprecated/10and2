@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -149,6 +149,27 @@ test("status, restart and stop on the control pipe, one line in and one out; a s
   await run;
   assert.match(read(notes), new RegExp(`^stopped ${second.child}$`, "m"));
   assert.equal(await p.ask("status"), null, "the supervisor has gone");
+});
+
+test("the supervisor stops or restarts only for a client that proves it knows the secret", async (t) => {
+  const p = place(t), { dir } = p;
+  const notes = join(dir, "notes");
+  const run = supervise({ name: "connector", ...p.control, command: [...nodeCommand(SUPERVISED), notes], env: process.env, log: join(dir, "10and2.log"), timing: FAST });
+  await until("started", () => starts(notes).length === 1);
+  const child = (await status(p))!.child;
+  // Another program that can open the pipe, but hasn't the secret: a plain nonce, then one made with the wrong secret.
+  const raw = (line: string) => new Promise<string>((resolve) => {
+    let got = "";
+    const s = createConnection(p.control.pipe);
+    s.setEncoding("utf8"); s.on("error", () => {});
+    s.on("connect", () => s.write(line)); s.on("data", (d) => { got += d; }); s.on("close", () => resolve(got));
+  });
+  for (const command of ["stop", "restart", "status"]) assert.equal(await raw(`${randomHex()} ${command}\n`), "", command);
+  assert.equal(await ask(p.control.pipe, "stop", randomHex(), 2000 * SLOW), null, "asked with another secret");
+  assert.equal(starts(notes).length, 1, "never restarted");
+  assert.equal((await status(p))!.child, child, "still the same connector");
+  assert.equal(await p.ask("stop", 10_000 * SLOW), "ok");
+  await run;
 });
 
 test("a connector that doesn't stop when asked is ended after the grace period", async (t) => {

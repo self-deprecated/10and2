@@ -4,7 +4,8 @@
 // permissions keep it to the user. The secret goes to those tools on stdin, never on a command line another user could
 // read, and it's never printed or logged.
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, win32 } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, win32 } from "node:path";
 import { envVar, spawnCommand, which } from "./command.ts";
 import { configDirectory } from "./paths.ts";
 import { replaceFile } from "./util.ts";
@@ -36,6 +37,10 @@ export function parseCredential(credential: string): { userId: string; deviceId:
     return /^user_[A-Za-z0-9]{1,64}$/.test(userId) && /^[A-Za-z0-9_-]{16,}$/.test(parts[2]) ? { userId, deviceId: parts[2] } : null;
   } catch { return null; }
 }
+
+/** What `security -i` reads as one word, as it is: no space, quote, backslash or control character. */
+const ONE_WORD = /^[!#-&(-[\]-~]+$/;
+const inProfile = (dir: string, profile: string) => { const rel = relative(profile, dir); return !!rel && !rel.startsWith("..") && !isAbsolute(rel); };
 
 /** How an encrypted value is kept in credentials.json; a credential or token never has a ":" in it. */
 const DPAPI = "dpapi:";
@@ -80,13 +85,18 @@ export class Credentials {
   async save(origin: string, secret: string): Promise<Store> {
     const store = this.osStore;
     if (store === "keychain") {
-      // `security -i` reads its command from stdin, so the secret never appears in the process list.
-      if (await this.runner("security", ["-i"], `add-generic-password -U -s ${SERVICE} -a ${origin} -w ${secret}\n`) !== null && await this.loadOs(origin) === secret) return "keychain";
+      // `security -i` reads its command from stdin, so the secret never appears in the process list. It splits that
+      // line into words itself, so a key it would read as more than one (a space, a quote, a new line) never goes there.
+      if (ONE_WORD.test(secret) && ONE_WORD.test(origin) && await this.runner("security", ["-i"], `add-generic-password -U -s ${SERVICE} -a ${origin} -w ${secret}\n`) !== null && await this.loadOs(origin) === secret) return this.kept(origin, "keychain");
     } else if (store === "libsecret") {
-      if (await this.runner("secret-tool", ["store", `--label=10and2 connector (${origin})`, "service", SERVICE, "account", origin], secret) !== null && await this.loadOs(origin) === secret) return "libsecret";
+      if (await this.runner("secret-tool", ["store", `--label=10and2 connector (${origin})`, "service", SERVICE, "account", origin], secret) !== null && await this.loadOs(origin) === secret) return this.kept(origin, "libsecret");
     }
     // Encrypted only once it's known to decrypt again (Protect checks): else the plain file, rather than a key that can't be read.
     const blob = store === "dpapi" ? await this.dpapi("Protect", Buffer.from(secret, "utf8").toString("base64")) : null;
+    // Windows has no file modes: plain, the key is private only where the user's own folder keeps it so. Pointed
+    // elsewhere (XDG_CONFIG_HOME on a shared folder), it isn't kept plainly unless asked for by name.
+    if (store === "dpapi" && !blob && !inProfile(configDirectory(this.env), envVar(this.env, "USERPROFILE") || homedir()))
+      throw new Error(`Windows couldn't encrypt the key, and ${configDirectory(this.env)} is outside your user folder, so it isn't kept there. Unset XDG_CONFIG_HOME, or set TENANDTWO_CREDENTIAL_STORE=file to keep it there anyway.`);
     const all = this.readFile();
     all[origin] = blob ? `${DPAPI}${blob}` : secret;
     this.writeFile(all);
@@ -110,6 +120,15 @@ export class Credentials {
   async delete(origin: string): Promise<void> {
     if (this.osStore === "keychain") await this.runner("security", ["delete-generic-password", "-s", SERVICE, "-a", origin]);
     if (this.osStore === "libsecret") await this.runner("secret-tool", ["clear", "service", SERVICE, "account", origin]);
+    this.forget(origin);
+  }
+
+  /** In the OS store now: a copy kept plainly while it was locked goes, so the key isn't left in the file too. */
+  private kept(origin: string, store: Store): Store {
+    this.forget(origin);
+    return store;
+  }
+  private forget(origin: string) {
     const all = this.readFile();
     if (origin in all) { delete all[origin]; this.writeFile(all); }
   }

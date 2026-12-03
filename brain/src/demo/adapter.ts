@@ -49,7 +49,7 @@ export function stockReply(message: string, newThread: boolean, title: string): 
 
 export class DemoAdapter implements Adapter {
   readonly name = "demo";
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   private readonly threads = new Map<string, Thread>();
   private readonly receipts = new Map<string, Receipt>();
   private readonly listeners = new Set<(ids: string[], urgent: boolean) => void>();
@@ -144,6 +144,15 @@ export class DemoAdapter implements Adapter {
     return t.replies[0]?.card ?? null;
   }
 
+  async check(action: Action): Promise<string | null> {
+    if (action.kind === "stop") {
+      const t = this.threads.get(action.itemId);
+      if (!t || t.archived) return "That thread is gone.";
+      if (!t.run) return "That thread isn't running right now.";
+    }
+    return null;
+  }
+
   async execute(action: Action, key: string): Promise<Receipt> {
     const done = this.receipts.get(key);
     if (done) return done;
@@ -179,6 +188,14 @@ export class DemoAdapter implements Adapter {
     else if (action.kind === "unsnooze") t.item.snoozedUntil = null;
     else if (action.kind === "unsettle") t.item.settled = false;
     else if (action.kind === "archive") t.archived = true;
+    else if (action.kind === "stop") {
+      if (!t.run) return { ok: false, error: "That thread isn't running right now." };
+      this.clock.clear(t.run.timer);
+      t.run = null;
+      t.queue = [];
+      t.item.status = "cancelled";
+      t.item.lastRunAt = now;
+    }
     t.item.updatedAt = now;
     this.log(`demo: ${action.kind} ${t.item.title}`);
     this.emit([t.item.id]);

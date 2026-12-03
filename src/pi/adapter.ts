@@ -77,7 +77,7 @@ type Row = { session: PiSession | null; cwd: string; live: Live | null; item: Wo
 
 export class PiAdapter implements Adapter {
   readonly name = "pi";
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   readonly agentDir: string;
   readonly sessionsDir: string;
   private readonly opts: Options;
@@ -355,7 +355,18 @@ export class PiAdapter implements Adapter {
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
     if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row);
+    if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
+  }
+  private stopRefusal(id: string, row: Row): string | null {
+    if (row.live) {
+      if (!row.live.socket) return UNREACHABLE;
+      if (row.live.status === "idle") return "That session isn't running right now.";
+      return null;
+    }
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
+    return "That session isn't running right now.";
   }
   private followUpRefusal(id: string, row: Row): string | null {
     const policy = this.opts.policy;
@@ -401,12 +412,13 @@ export class PiAdapter implements Adapter {
     // follows uses this same scan.
     const changed = this.preflight(action);
     if (changed) return { ok: false, error: changed };
-    if (action.kind !== "follow_up" && action.kind !== "start_work") {
+    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind,
         new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
       if (!receipt) return this.execute(action, key);
       this.scan(); return receipt;
     }
+    if (action.kind === "stop") return this.tracked(this.stopSession(action.itemId, key, digest));
     if (action.kind === "follow_up") {
       const live = this.rows.get(action.itemId)?.live;
       // A tap answers the question it was for, as this scan sees it, or nothing: one Pi asks instead, or none, sends
@@ -435,6 +447,35 @@ export class PiAdapter implements Adapter {
   private async tracked(pending: Promise<Receipt>): Promise<Receipt> {
     this.writes.add(pending);
     try { return await pending; } finally { this.writes.delete(pending); }
+  }
+
+  /** Stops a running Pi session: over its extension socket when open, or by signalling Driver's own `pi-turn`. */
+  private async stopSession(id: string, key: string, digest: string): Promise<Receipt> {
+    if (!this.store.begin(key, digest)) return this.repeat(key, digest) ?? UNKNOWN;
+    const live = this.rows.get(id)?.live;
+    if (live?.socket) {
+      const r = await talk(live.socket, { id: randomUUID(), type: "abort" }, this.opts.acceptanceTimeoutMs ?? 5000);
+      this.schedule();
+      if (r === "unreachable") return this.store.finish(key, { ok: false, error: UNREACHABLE });
+      if (r === "silent") return this.store.finish(key, { ok: false, unknown: true, error: "Pi didn't confirm stopping that session." });
+      if (r.type === "ack") return this.store.finish(key, { ok: true });
+      if (r.error === "idle") return this.store.finish(key, { ok: false, error: "That session isn't running right now." });
+      // An older installed Pi extension doesn't know `abort` yet; fall through to signalling our own runner if we own it.
+      if (!String(r.error ?? "").startsWith("unknown type")) return this.store.finish(key, { ok: false, error: "Pi couldn't stop that session." });
+      const owned = this.store.run(id);
+      if (!owned || owned.pid === null || pidState(owned.pid, owned.procStart) !== "verified") {
+        return this.store.finish(key, { ok: false, error: "Update 10 & 2's Pi extension (`10and2 pi install`) to stop open Pi sessions." });
+      }
+    }
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") {
+      try { process.kill(run.pid, "SIGTERM"); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") return this.store.finish(key, { ok: false, error: "10 & 2 couldn't stop that Pi session." }); }
+      this.store.ended(id, run.pid);
+      this.schedule();
+      return this.store.finish(key, { ok: true });
+    }
+    return this.store.finish(key, { ok: false, error: "That session isn't running right now." });
   }
 
   /** Words to a session open in Pi, as if typed there: a new turn when it's idle, a steer between its steps when busy. */

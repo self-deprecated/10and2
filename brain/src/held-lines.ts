@@ -100,8 +100,8 @@ export const heldCollapse = (itemId: string, questionId: string) => `h-${createH
  * The held command's notification (category HELD; active, default sound, like a question): "terraform apply is waiting
  * on Quartz", "API wants to run:", the command, why; Let it run (it opens the app) and Stop it. Names hidden: "A thread
  * wants to run:", the command still shown (Show thread names hides names only). What agents ask and say off (Privacy,
- * stage 3.4): no command, "A command is waiting on Quartz" / "API wants to run a command."; the app's card and sheet
- * still show it. Never answer buttons, quick replies, Reply… or Call back.
+ * stage 3.4): no command anywhere in the push, "A command is waiting on Quartz" / "API wants to run a command."; the
+ * app's card and sheet still show it, read from the thread list. Never answer buttons, quick replies, Reply… or Call back.
  */
 export function heldNoteOf(r: ReachOut, held: HeldCommand, o: { names: boolean; computers: number; asks?: boolean }): Note {
   const machine = r.news.machine ?? "your computer";
@@ -113,7 +113,9 @@ export function heldNoteOf(r: ReachOut, held: HeldCommand, o: { names: boolean; 
     why: heldWhy(machine, o.computers), choices: [], reachOut: r.key, item: r.news.itemId,
     ...(o.names ? { thread: r.news.handle } : {}),
     ...(r.news.question?.id ? { question: { itemId: r.news.itemId, questionId: r.news.question.id } } : {}),
-    held: { command: held.command, matched: held.matched },
+    // The app's sheet is made from it. With What agents ask and say off it isn't sent at all, not even out of sight in
+    // the push's custom fields: the app reads the command from the thread list by the question's id (AST-7).
+    ...(o.asks === false ? {} : { held: { command: held.command, matched: held.matched } }),
   };
 }
 

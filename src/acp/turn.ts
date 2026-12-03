@@ -51,10 +51,25 @@ export async function runAcpTurn(input: NodeJS.ReadableStream = process.stdin, o
   const started = await new Promise<boolean>((resolve) => { client.child.once("spawn", () => resolve(true)); client.child.once("error", () => resolve(false)); });
   if (!started) return NOT_STARTED;
   client.onAsked = (a) => out(JSON.stringify({ refused: a.title }));
+  let currentSession: string | null = null;
+  let cancelled = false;
+  let killTimer: NodeJS.Timeout | undefined;
+  const onStop = () => {
+    if (cancelled) return;
+    cancelled = true;
+    if (currentSession) {
+      try { client.notify("session/cancel", { sessionId: currentSession }); } catch { /* closing */ }
+    }
+    killTimer = setTimeout(() => client.stop(), 1500);
+    killTimer.unref();
+  };
+  process.once("SIGTERM", onStop);
+  process.once("SIGINT", onStop);
   try {
     await client.initialize();
     const s = await client.session(turn.cwd, turn.load);
     if (!s.sessionId) throw new Error("the agent made no session");
+    currentSession = s.sessionId;
     out(JSON.stringify({ sessionId: s.sessionId }));
     const options: Record<string, string> = {};
     const note = (list: any[]) => { for (const o of list) if (typeof o?.id === "string" && typeof o.currentValue === "string") options[o.id] = o.currentValue; };
@@ -74,9 +89,15 @@ export async function runAcpTurn(input: NodeJS.ReadableStream = process.stdin, o
     out(JSON.stringify({ sending: true }));
     const stop = await client.prompt(s.sessionId, turn.message);
     out(JSON.stringify({ stopReason: stop }));
+    clearTimeout(killTimer);
+    process.off("SIGTERM", onStop);
+    process.off("SIGINT", onStop);
     client.stop();
     return 0;
   } catch (e) {
+    clearTimeout(killTimer);
+    process.off("SIGTERM", onStop);
+    process.off("SIGINT", onStop);
     out(JSON.stringify({ error: (e as Error).message }));
     client.stop();
     return 1;

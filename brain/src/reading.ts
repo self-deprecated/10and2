@@ -168,10 +168,16 @@ export function masked(text: string): string {
 }
 
 /**
- * Rewrites are paid and take seconds: eight at a time, however many phones and sessions ask, and at most four parts of
- * one reply.
+ * Rewrites are paid and take seconds: eight at a time per account (its store), however many phones and sessions ask,
+ * and at most four parts of one reply. Per store, since accounts' brains share an isolate, and one account's slow
+ * rewrites must not queue another's (FAB-API-7).
  */
-const rewriting = limiter(8);
+const rewriters = new WeakMap<Store, ReturnType<typeof limiter>>();
+function rewriting<T>(store: Store, f: () => Promise<T>): Promise<T> {
+  let limit = rewriters.get(store);
+  if (!limit) rewriters.set(store, (limit = limiter(8)));
+  return limit(f);
+}
 const PARTS_AT_ONCE = 4;
 /**
  * Readings being made, so asking for one twice at once makes it once: per store, since a reading's id is only its
@@ -275,7 +281,7 @@ async function leadIn(deps: ReadingDeps, prompt: string, itemId: string, fast?: 
   const said = speakable(masked(prompt), { skipCode: true }).replace(/\s+/g, " ").trim();
   if (said.length <= LEAD_MAX) return `You asked: ${said}`;
   const short = deps.rewrite
-    ? await rewriting(() => deps.rewrite!(said, "prompt", fast)).catch((e) => {
+    ? await rewriting(deps.store, () => deps.rewrite!(said, "prompt", fast)).catch((e) => {
         deps.log(`reading: couldn't condense what was asked in ${itemId} (${describe(e)}); reading its start`);
         return null;
       })
@@ -327,7 +333,7 @@ async function spoken(deps: ReadingDeps, text: string, style: ReadingStyle, item
   let fallbacks = 0;
   await mapLimit(parts, PARTS_AT_ONCE, async (part, i) => {
     const which = parts.length > 1 ? `part ${i + 1} of ${parts.length} of ` : "";
-    const rewrite = await rewriting(() => deps.rewrite!(part, "reply", style.fast)).catch((e) => {
+    const rewrite = await rewriting(deps.store, () => deps.rewrite!(part, "reply", style.fast)).catch((e) => {
       deps.log(`reading: couldn't rewrite ${which}${itemId} for listening (${describe(e)}); reading it as written`);
       fallbacks++;
       return null;
@@ -517,7 +523,7 @@ async function makeSegments(deps: ReadingDeps, id: string, src: Source, style: R
     ms: Date.now() - started, chars: body.text.length, segments: segments.length, parts: body.parts,
     style: style.adapted ? "adapted" : "as_written", rewrite_fallbacks: body.fallbacks, lead_in: !!lead, fast: style.fast ?? false,
   });
-  deps.log(`reading: ${src.name}'s reply took ${((Date.now() - started) / 1000).toFixed(1)} s to prepare (${body.text.length} characters, ${how}, ${segments.length} segments)`);
+  deps.log(`reading: ${src.itemId}'s reply took ${((Date.now() - started) / 1000).toFixed(1)} s to prepare (${body.text.length} characters, ${how}, ${segments.length} segments)`);
   return segments;
 }
 

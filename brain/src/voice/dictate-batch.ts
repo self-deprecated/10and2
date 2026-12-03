@@ -12,7 +12,7 @@
 import { newThreadTarget, placedTarget } from "../drafts.ts";
 import { numberedTitles, type BatchItem, type DictateBatch } from "../dictate-split.ts";
 import { NO_DEFAULTS, preferred, spokenPlaces, type NewThreadDefaults } from "../places.ts";
-import { pickPlace, type ConfirmLevels, type ToolResult } from "../proposals.ts";
+import { namesPlace, pickPlace, type ConfirmLevels, type ToolResult } from "../proposals.ts";
 import { keptListed, type ToolDeps } from "./tools.ts";
 
 export const BATCH_GOES = ["start_all", "start", "next", "save_all", "save", "read", "move"] as const;
@@ -321,9 +321,15 @@ export async function dictateBatch(args: any, deps: ToolDeps, ctx: Ctx): Promise
       if (!project) return { error: "Which project should they go in? Ask the user." };
       const defaults = ctx.newThreadDefaults ?? NO_DEFAULTS;
       const all = deps.adapter.places?.() ?? [];
-      const found = pickPlace(project, spokenPlaces(preferred(all, defaults, project)), { said: project });
+      const said = ctx.lastSaid?.() ?? "";
+      // Their Settings' machine and app settle what their words leave open, unless they name one ("… on Quartz").
+      const options = spokenPlaces(preferred(all, defaults, `${project} ${said}`));
+      const found = pickPlace(project, options, { said: project });
       if ("error" in found) return found;
       const place = spokenPlaces(all).find((p) => p.id === found.place.id) ?? found.place;
+      // A start from the batch needs no readback of where it goes, so where it goes is the user's own word, never the
+      // backend's alone: a thread's report can steer that (NEON-2), as `send_kept` holds a kept prompt to.
+      if (!namesPlace(said, place, options)) return { error: `Nothing was moved: the user didn't name ${place.name}. Ask them which project they go in.` };
       const want = new Set(items.filter(undecided).map((i) => i.index));
       b = withItems(deps, b, (i) => {
         if (!want.has(i.index) || !undecided(i)) return i;
@@ -375,7 +381,8 @@ async function startFrom(deps: ToolDeps, ctx: Ctx, at: DictateBatch, queue: numb
       continue;
     }
     const keptId = i.keptId;
-    const r = await deps.proposals.sendKept(ctx.conversationId, keptId, ctx.confirm, { project: null, profile: null, model: null, defaults: ctx.newThreadDefaults });
+    // Asked: `startSaid` checked the user's own words for these before the queue began.
+    const r = await deps.proposals.sendKept(ctx.conversationId, keptId, ctx.confirm, { project: null, profile: null, model: null, defaults: ctx.newThreadDefaults, asked: true });
     b = deps.store.dictateBatch(b.id) ?? b;
     // Started at once: it's no longer kept. Anything else (a readback, a yes, a tap, a refusal) is said first.
     if (!deps.store.keptReply(keptId)) {

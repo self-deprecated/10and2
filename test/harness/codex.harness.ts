@@ -204,4 +204,17 @@ test("Codex: list, read, steer idle and busy, answer a question, continue a clos
     await wait("the model to get it", () => mock.saw("Later words LATERONE"), 60_000);
     await wait("its reply to be read", async () => (await adapter.report(id)).text === "ACK Later words LATERONE", 60_000);
   });
+
+  await t.test("stop: a running Codex turn is interrupted early and an idle thread is refused", async () => {
+    await wait("it to be idle", async () => await status() !== "running", 60_000);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+    assert.deepEqual(await follow("stop-slow", "Slow work SLOW45 STOPCODEX"), { ok: true });
+    await wait("the slow turn to start", () => mock.saw("STOPCODEX"), 60_000);
+    await wait("it to be running", async () => await status() === "running", 30_000);
+    const t0 = Date.now();
+    assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id } as Action, "stop-codex"), { ok: true });
+    await wait("it to stop running", async () => await status() !== "running", 25_000);
+    assert.ok(Date.now() - t0 < 20_000, `stopped in ${Date.now() - t0} ms (expected well before SLOW45)`);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  });
 });

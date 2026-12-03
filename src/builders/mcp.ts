@@ -1,7 +1,7 @@
 // A small MCP client over Streamable HTTP (revision 2025-06-18), for a builder's own server: each request a POST,
 // answered with JSON or a short event stream; the session's id in a header. Signed in with the person's own tokens
 // (oauth.ts), refreshed when they run out and saved again. No dependencies.
-import { refresh, SignedOut, type Tokens } from "./oauth.ts";
+import { refresh, SECRET_REQUEST, SignedOut, type Tokens } from "./oauth.ts";
 
 export const PROTOCOL = "2025-06-18";
 const TIMEOUT_MS = 30_000;
@@ -39,7 +39,7 @@ export class McpClient {
     if (this.signedOut) throw new SignedOut();
     const due = this.tokens.expiresAt !== null && this.tokens.expiresAt < Date.now() + 60_000;
     if (!force && !due) return this.tokens.access;
-    this.refreshing ??= refresh(this.tokens).then(async (t) => { this.tokens = t; await this.opts.saved(t); return t; }, (e) => {
+    this.refreshing ??= refresh(this.tokens, this.opts.endpoint).then(async (t) => { this.tokens = t; await this.opts.saved(t); return t; }, (e) => {
       if (e instanceof SignedOut) this.signedOut = true;
       throw e;
     }).finally(() => { this.refreshing = null; });
@@ -55,7 +55,7 @@ export class McpClient {
     if (this.session) headers["mcp-session-id"] = this.session;
     let res: Response;
     try {
-      res = await fetch(this.opts.endpoint, { method: "POST", headers, body: JSON.stringify(message), signal: AbortSignal.timeout(this.opts.timeoutMs ?? TIMEOUT_MS) });
+      res = await fetch(this.opts.endpoint, { ...SECRET_REQUEST, method: "POST", headers, body: JSON.stringify(message), signal: AbortSignal.timeout(this.opts.timeoutMs ?? TIMEOUT_MS) });
     } catch (e) {
       throw new Unknown((e as Error).name === "TimeoutError" ? "timed out" : "couldn't be reached");
     }

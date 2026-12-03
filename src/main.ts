@@ -1106,7 +1106,7 @@ async function builderCommand(agent: BuilderAgent) {
   }
   if (sub === "logout") {
     const tokens = await store.load();
-    if (tokens) await builderRevoke(tokens);
+    if (tokens) await builderRevoke(tokens, server.endpoint);
     await store.delete();
     ok(`Signed out of ${server.name} on this computer`);
     if (raw && (raw.agents?.[agent] || raw[agent])) await turn(false);

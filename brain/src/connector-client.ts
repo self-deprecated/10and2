@@ -26,7 +26,7 @@ const WRITES: ReadonlySet<string> = new Set(["follow_up", "start_work"]);
 /** A link the connector hasn't pinged for this long is treated as down, so a half-open one fails at once. */
 export const STALE_MS = 75_000;
 const MAX_PENDING = 128;
-const ACTIONS: ActionKind[] = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"];
+const ACTIONS: ActionKind[] = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"];
 /** JSON-RPC errors that mean the connector did nothing: bad arguments, no such tool, too busy. */
 const NOTHING_DONE = new Set([-32602, -32601, -32000]);
 
@@ -50,7 +50,7 @@ const MODES: Mode[] = ["approval-required", "auto-accept-edits", "auto", "full-a
  * `schedules` (null and none from a connector without them), what sends and starts for later may do there and what it
  * holds (stage 4b).
  */
-export type Saved = { rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean };
+export type Saved = { rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean };
 /** The socket, as the host carries it. `lastSeen`: when the connector was last heard from (a frame or a ping). */
 export type Wire = { send(text: string): void; close(code: number, reason: string): void; lastSeen(): number };
 
@@ -76,6 +76,20 @@ function validRead(f: any): boolean {
 /** At most this many lists, each of this many models, are kept from a view: more than any coding app offers. */
 const CATALOGS_MAX = 200;
 const MODELS_MAX = 200;
+/** At most this many project icons, each a small verified raster data URI (<= 32 KB raw ≈ 43 KB base64). */
+const ICONS_MAX = 100;
+const ICON_URI = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+const ICON_URI_MAX = 48_000;
+
+function iconsOf(v: unknown): Record<string, string> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, uri] of Object.entries(v)) {
+    if (Object.keys(out).length >= ICONS_MAX) break;
+    if (/^[0-9a-f]{8,32}$/.test(k) && typeof uri === "string" && uri.length <= ICON_URI_MAX && ICON_URI.test(uri)) out[k] = uri;
+  }
+  return out;
+}
 /**
  * A view's `catalogs`, as far as they can be read: a list that isn't one is dropped, and so is a model without an id
  * (1–200 characters, sent back as is) and a name (1–100, said), or a name it has already on that provider (one per
@@ -255,7 +269,7 @@ export class RemoteAdapter implements Adapter {
     return this.reading;
   }
 
-  private apply(f: { rev: string; full: boolean; items: WorkItem[]; removed: string[]; places: WirePlace[]; catalogs?: unknown; connections: Connection[]; refusals: Refusals; ceiling: Mode; rules?: unknown; schedules?: unknown }) {
+  private apply(f: { rev: string; full: boolean; items: WorkItem[]; removed: string[]; places: WirePlace[]; catalogs?: unknown; icons?: unknown; connections: Connection[]; refusals: Refusals; ceiling: Mode; rules?: unknown; schedules?: unknown }) {
     const before = new Map(this.state.items.map((i) => [i.id, i]));
     const wasLive = this.live;
     let next: Map<string, WorkItem>;
@@ -274,8 +288,13 @@ export class RemoteAdapter implements Adapter {
     // What it holds for later and lets them do (stage 4a's connector on; an older one has neither): whole each time.
     const rules = RULES.includes(f.rules as LaterRules) ? (f.rules as LaterRules) : null;
     const held = Array.isArray(f.schedules) ? f.schedules.filter(validHeld) : [];
+    const incomingIcons = iconsOf(f.icons);
+    const mergedIcons = f.full ? incomingIcons : { ...(this.state.icons ?? {}), ...incomingIcons };
+    const usedIcons = new Set([...next.values()].map((i) => i.icon).filter((k): k is string => typeof k === "string"));
+    const icons: Record<string, string> = {};
+    for (const k of usedIcons) if (Object.hasOwn(mergedIcons, k)) icons[k] = mergedIcons[k]!;
     // The catalogs come whole with every read, as the places do.
-    this.state = { ...this.state, rev: f.rev, items: [...next.values()], places: f.places, catalogs: catalogsOf(f.catalogs), connections: f.connections, refusals: f.refusals, ceiling: f.ceiling, rules, held };
+    this.state = { ...this.state, rev: f.rev, items: [...next.values()], places: f.places, catalogs: catalogsOf(f.catalogs), ...(Object.keys(icons).length ? { icons } : { icons: undefined }), connections: f.connections, refusals: f.refusals, ceiling: f.ceiling, rules, held };
     this.loaded = true; this.live = true; this.markReady();
     this.opts.onSaved?.(this.saved);
     if (changed.length) this.emit(changed, urgent || !wasLive);
@@ -340,6 +359,9 @@ export class RemoteAdapter implements Adapter {
     return this.state.places.map(({ catalog, models: _, ...p }: WirePlace & { models?: unknown }) =>
       catalogs ? { ...p, models: typeof catalog === "string" && Object.hasOwn(catalogs, catalog) ? catalogs[catalog].map((m) => ({ ...m })) : [] } : p);
   }
+  icons(): Record<string, string> {
+    return this.state.icons ? { ...this.state.icons } : {};
+  }
   async report(id: string): Promise<Report> {
     const { checks, checksUnread, running, runningSince, runningId, ...r } = (await this.tool("read_report", { id })) as Report;
     // Tests passed or failed (docs/launch/engine.md §11 stage 3.10): only what a receipt may carry, whatever the machine
@@ -376,7 +398,10 @@ export class RemoteAdapter implements Adapter {
   /** The machine's own saved word on `action` (its tools, its ceiling, its refusals), whether or not it's connected now. */
   allows(action: Action): string | null {
     const target = targetOf(action);
-    if (!this.state.actions.includes(action.kind)) return `The app isn't allowed to ${action.kind.replaceAll("_", " ")} on ${spoken(this.name)}.`;
+    if (!this.state.actions.includes(action.kind)) {
+      if (action.kind === "stop" && this.state.actions.includes("follow_up")) return `10 & 2 on ${spoken(this.name)} can't stop a running thread until it's updated.`;
+      return `The app isn't allowed to ${action.kind.replaceAll("_", " ")} on ${spoken(this.name)}.`;
+    }
     if (action.kind === "start_work" && MODES.indexOf(action.profile.runtimeMode) > MODES.indexOf(this.state.ceiling)) return `The ${action.profile.name} profile asks for more access than ${spoken(this.name)} allows.`;
     if (action.kind === "start_work" && action.model !== undefined) {
       // A view with catalogs is from a connector that takes a model (they came together): a link resumed with what an

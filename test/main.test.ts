@@ -206,7 +206,9 @@ test("status says what this computer may do for later, and lists what it holds, 
   writeFileSync(join(state, "status.json"), JSON.stringify({ pid: process.pid, linked: true, since: new Date().toISOString(), schedules: [
     { at: at.toISOString(), said: "Send “carry on” to API" }, { at: null, said: "Sending “rebase” to API when Schema finishes" },
   ] }));
-  const env: NodeJS.ProcessEnv = { ...process.env, TZ: "UTC", XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: join(dir, "state"), CLAUDE_CONFIG_DIR: join(dir, "claude"), TENANDTWO_CREDENTIAL_STORE: "file", TENANDTWO_NO_SERVICE: "1", TENANDTWO_TOKEN: "" };
+  // A computer of its own with Claude Code on it, which `agents` below needs: a CI runner has no coding agent.
+  mkdirSync(join(dir, "claude", "projects"), { recursive: true });
+  const env: NodeJS.ProcessEnv = { ...isolated(dir), TZ: "UTC" };
   const r = spawnSync(process.execPath, [main, "status"], { env, encoding: "utf8", timeout: 10_000 * SLOW });
   const hm = `${String(at.getUTCHours()).padStart(2, "0")}:${String(at.getUTCMinutes()).padStart(2, "0")}`;
   assert.match(r.stdout, /For later +send messages and start threads/);

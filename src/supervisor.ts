@@ -5,6 +5,7 @@
 import type { ChildProcess } from "node:child_process";
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { timingSafeEqual } from "node:crypto";
 import { createConnection, createServer, type Server } from "node:net";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -101,15 +102,26 @@ export function controlPipe(job: Job, token: string, env: NodeJS.ProcessEnv = pr
 }
 
 /**
+ * A nonce that proves its client knows the secret too, for `line`: 16 random hex digits, then the first 16 of
+ * proof(secret, those and the line). Anything that can open the pipe can write to it, so the supervisor acts only on
+ * this. Still 32 hex digits, as a supervisor from before it reads a nonce: an update's `autostart on` can stop one.
+ */
+const signedNonce = (secret: string, line: string, salt = randomHex().slice(0, 16)) => salt + proof(secret, `${salt} ${line}`).slice(0, 16);
+function signedBy(nonce: string, secret: string, line: string): boolean {
+  const got = Buffer.from(nonce), want = Buffer.from(signedNonce(secret, line, nonce.slice(0, 16)));
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
+/**
  * Sends a supervisor one line and resolves with its one-line answer, or null when none answers within `ms`. The line
- * goes with a fresh nonce, and an answer counts only with proof(secret, nonce) before it: anything else on the pipe's
- * name (another account's pipe, once the supervisor has gone) is no supervisor.
+ * goes with a fresh nonce that proves this client knows the secret, and an answer counts only with proof(secret, nonce)
+ * before it: anything else on the pipe's name (another account's pipe, once the supervisor has gone) is no supervisor.
  */
 export function ask(pipe: string, line: string, secret: string, ms = 3000): Promise<string | null> {
   return new Promise((resolve) => {
     let got = "";
     let timer: NodeJS.Timeout | undefined;
-    const nonce = randomHex();
+    const nonce = signedNonce(secret, line);
     const socket = createConnection(pipe);
     const done = (answer: string | null) => { clearTimeout(timer); socket.destroy(); resolve(answer); };
     const proved = (answer: string) => {
@@ -134,7 +146,7 @@ export type Supervision = {
 
 /**
  * Runs `command` until it exits 0 or 78, or "stop" arrives on `pipe`, starting it again after a crash; resolves then,
- * or at once when another supervisor has `pipe`. On the pipe, one line in and one out: a nonce and "status" (this pid,
+ * or at once when another supervisor has `pipe`. On the pipe, one line in and one out: a signed nonce and "status" (this pid,
  * the child's or null, and since when it runs), "restart" or "stop", answered with proof(secret, nonce) and the answer
  * ("ok" once a restart or stop is done).
  */
@@ -183,7 +195,7 @@ export async function supervise(o: Supervision): Promise<void> {
       const end = got.indexOf("\n");
       if (end < 0) { if (got.length > 64) socket.destroy(); return; }
       const asked = /^([0-9a-f]{32}) (\S+)$/.exec(got.slice(0, end).trim());
-      if (!asked) { socket.destroy(); return; }
+      if (!asked || !signedBy(asked[1]!, o.secret, asked[2]!)) { socket.destroy(); return; }
       void handle(asked[2]!).then((answer) => socket.end(`${proof(o.secret, asked[1]!)} ${answer}\n`));
     });
   });

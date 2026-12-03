@@ -221,6 +221,19 @@ test("T3 Code: start work, list, read, follow up idle and busy, answer a questio
     await until("its reply to be read", async () => (await adapter.report(id)).text === "ACK Later words LATERONE", 60_000);
   });
 
+  await t.test("stop: a running thread is interrupted early (holdQueue) and an idle one is refused", async () => {
+    await until("it to be idle", async () => (await item())?.status !== "running", 60_000);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+    assert.deepEqual(await follow("stop-slow", "Slow work SLOW45 STOPT3"), { ok: true });
+    await until("the slow run to start", () => mock.saw("STOPT3"), 60_000);
+    await until("it to be running", async () => (await item())?.status === "running", 30_000);
+    const t0 = Date.now();
+    assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id } as Action, "stop-t3"), { ok: true });
+    await until("it to stop running", async () => (await item())?.status !== "running", 25_000);
+    assert.ok(Date.now() - t0 < 20_000, `stopped in ${Date.now() - t0} ms (expected well before SLOW45)`);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  });
+
   await t.test("tidy: a thread is settled and snoozed", async () => {
     assert.deepEqual(await adapter.execute({ kind: "settle", itemId: id } as Action, "settle"), { ok: true });
     await until("it to be settled", async () => (await item())?.settled === true, 30_000);

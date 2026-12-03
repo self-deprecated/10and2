@@ -26,7 +26,8 @@ const b64u = (b: Buffer) => b.toString("base64url");
 const body = (req: IncomingMessage) => new Promise<string>((resolve) => { let s = ""; req.on("data", (d) => { s += d; }); req.on("end", () => resolve(s)); });
 const json = (res: ServerResponse, status: number, v: unknown, headers: Record<string, string> = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(v)); };
 
-export async function fakeBuilder(tools: Tools, opts: { expiresIn?: number; sse?: boolean } = {}): Promise<Fake> {
+/** `meta` replaces fields of the authorization server's metadata, and `resourceMetadata` the address its 401 names: a server answering with addresses a sign-in must not follow. */
+export async function fakeBuilder(tools: Tools, opts: { expiresIn?: number; sse?: boolean; meta?: Record<string, unknown>; resourceMetadata?: string } = {}): Promise<Fake> {
   const calls: Fake["calls"] = [];
   const codes = new Map<string, { challenge: string; client: string; redirect: string }>();
   const access = new Set<string>();
@@ -39,7 +40,7 @@ export async function fakeBuilder(tools: Tools, opts: { expiresIn?: number; sse?
     const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource") return json(res, 200, { resource: `${origin}/mcp`, authorization_servers: [origin] });
     if (req.method === "GET" && url.pathname === "/.well-known/oauth-authorization-server")
-      return json(res, 200, { issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register`, revocation_endpoint: `${origin}/revoke` });
+      return json(res, 200, { issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register`, revocation_endpoint: `${origin}/revoke`, ...opts.meta });
     if (req.method === "POST" && url.pathname === "/register") {
       const r = JSON.parse(await body(req));
       return json(res, 201, { client_id: `client-${randomBytes(4).toString("hex")}`, redirect_uris: r.redirect_uris });
@@ -70,7 +71,7 @@ export async function fakeBuilder(tools: Tools, opts: { expiresIn?: number; sse?
     if (req.method === "POST" && url.pathname === "/mcp") {
       const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
       const text = await body(req);
-      if (!token || !access.has(token)) return json(res, 401, { error: "unauthorized" }, { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` });
+      if (!token || !access.has(token)) return json(res, 401, { error: "unauthorized" }, { "www-authenticate": `Bearer resource_metadata="${opts.resourceMetadata ?? `${origin}/.well-known/oauth-protected-resource`}"` });
       const m = JSON.parse(text);
       if (m.id === undefined) { res.writeHead(202).end(); return; }
       let result: unknown;

@@ -8,7 +8,7 @@ export const SUBPROTOCOL = "10and2.mcp.1";
 /** The MCP revision whose message shapes both ends speak. */
 export const MCP_VERSION = "2025-06-18";
 /** This connector's version, as `serverInfo.version` (kept equal to package.json's). */
-export const VERSION = "0.14.0";
+export const VERSION = "0.15.0";
 export const MAX_FRAME = 8 << 20;
 /** The keep-alive frames, outside JSON-RPC, so the brain's auto-response answers them without waking. */
 export const PING = '{"type":"ping"}';
@@ -29,8 +29,8 @@ export const text = (v: unknown): v is string => typeof v === "string" && v.leng
 
 /** The actions a machine's policy names. */
 export const ACTIONS: readonly ActionKind[] = ["follow_up", "settle", "snooze", "archive", "start_work"];
-/** Every action tool: the policy's, and undoing a snooze or a settle (allowed wherever doing it is, `allows`). */
-export const TOOL_ACTIONS: readonly ActionKind[] = [...ACTIONS, "unsnooze", "unsettle"];
+/** Every action tool: the policy's, undoing a snooze or a settle, and stopping a running thread (`allows`). */
+export const TOOL_ACTIONS: readonly ActionKind[] = [...ACTIONS, "unsnooze", "unsettle", "stop"];
 
 function onlyFields(value: object, fields: string[]) {
   if (Object.keys(value).some((key) => !fields.includes(key))) throw new Error("Unknown action fields aren't supported.");
@@ -53,7 +53,7 @@ export function actionOf(v: any): Action {
   }
   if (!text(v.itemId)) throw new Error("A thread is required.");
   switch (v.kind) {
-    case "archive": case "settle": case "unsnooze": case "unsettle":
+    case "archive": case "settle": case "unsnooze": case "unsettle": case "stop":
       onlyFields(v, ["kind", "itemId"]);
       return { kind: v.kind, itemId: v.itemId };
     case "follow_up":
@@ -103,6 +103,7 @@ const ACTING: Record<ActionKind, Tool> = {
   settle: { name: "settle", description: "Marks a thread as dealt with.", inputSchema: obj({ itemId: str }) },
   snooze: { name: "snooze", description: "Hides a thread until a time.", inputSchema: obj({ itemId: str, until: str }) },
   archive: { name: "archive", description: "Archives a thread.", inputSchema: obj({ itemId: str }) },
+  stop: { name: "stop", description: "Stops a running thread or session.", inputSchema: obj({ itemId: str }) },
   unsnooze: { name: "unsnooze", description: "Wakes a snoozed thread now.", inputSchema: obj({ itemId: str }) },
   unsettle: { name: "unsettle", description: "Brings a settled thread back.", inputSchema: obj({ itemId: str }) },
   // `title` isn't required: a brain that sees so lets the work system name the thread (brain/src/connector-client.ts).

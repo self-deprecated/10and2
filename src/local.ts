@@ -6,6 +6,7 @@ import { NAMES } from "./agents.ts";
 import { ANSWERED } from "./util.ts";
 import { typedOf, type Found, type Sent, type Write } from "./typed.ts";
 import { discoverDocuments, DocumentRegistry, toSummary, type ThreadDocContext } from "./documents.ts";
+import { ProjectIcons } from "./icon.ts";
 import type { Refusals } from "./view.ts";
 import { privacyRefusal } from "./privacy.ts";
 
@@ -63,6 +64,8 @@ export class Local implements Adapter {
   private readonly entries: LocalAdapter[];
   private readonly policy: Policy;
   private readonly docs = new DocumentRegistry();
+  private readonly projectIcons = new ProjectIcons();
+  private readonly activeIcons = new Map<string, string>();
   private readonly loaded = new Set<LocalAdapter>();
   private readonly listeners = new Set<(ids: string[], urgent: boolean) => void>();
 
@@ -127,13 +130,19 @@ export class Local implements Adapter {
   }
   async list(): Promise<WorkItem[]> {
     const sends = this.sends();
+    const icons = new Map<string, string>();
     const lists = await Promise.all(this.entries.filter((e) => e.adapter.isLoaded !== false).map(async (e) => {
       const items = (await e.adapter.list()).map((i) => {
         const id = this.id(e, i.id);
         // When you last wrote in it yourself, leaving out 10 & 2's own sends (the engine's stage 3.9).
         const writes = e.adapter.personWrites?.(i.id);
+        // Project icon from the repository root (T3-style favicon lookup), respecting folder visibility.
+        const ctx = e.adapter.docContext?.(i.id);
+        const root = ctx?.projectRoot ?? ctx?.cwd ?? null;
+        const found = root && (ctx?.worktreeTrusted || visible(this.policy, root)) ? this.projectIcons.forRoot(root) : null;
+        if (found) icons.set(found.key, found.dataUri);
         // Whether its test runs are read (stage 3.10): said for every item, so a brain can tell an older connector's silence.
-        return { ...i, id, parentId: i.parentId === null ? null : this.id(e, i.parentId), ...(writes ? { typed: typedOf(id, writes, sends, this.claim, i.createdAt) } : {}), testRuns: e.adapter.readsChecks === true };
+        return { ...i, id, parentId: i.parentId === null ? null : this.id(e, i.parentId), ...(writes ? { typed: typedOf(id, writes, sends, this.claim, i.createdAt) } : {}), ...(found ? { icon: found.key } : {}), testRuns: e.adapter.readsChecks === true };
       });
       if (!this.loaded.has(e)) {
         this.loaded.add(e);
@@ -141,7 +150,12 @@ export class Local implements Adapter {
       }
       return items;
     }));
+    this.activeIcons.clear();
+    for (const [k, v] of icons) this.activeIcons.set(k, v);
     return lists.flat();
+  }
+  icons(): Record<string, string> {
+    return Object.fromEntries(this.activeIcons);
   }
   /** Per item, the allowed actions its work system would refuse right now and why. */
   refusals(): Refusals {

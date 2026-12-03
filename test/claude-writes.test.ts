@@ -295,3 +295,13 @@ test("a headless follow-up is never a person's prompt (sendLeftOut)", async (t) 
   assert.deepEqual(await h.adapter.execute(action, "follow"), { ok: true });
   assert.equal(h.adapter.sendLeftOut(action, "follow"), true);
 });
+
+test("stop refuses an idle Claude session and gives Escape guidance for an open terminal session", async (t) => {
+  const h = harness(t), idle = h.completed(), open = h.completed();
+  h.registry(open.id, "busy");
+  await h.adapter.start();
+  assert.match((await h.adapter.check({ kind: "stop", itemId: idle.id })) ?? "", /isn't running/);
+  assert.equal((await h.adapter.execute({ kind: "stop", itemId: idle.id }, "stop-idle")).ok, false);
+  assert.match((await h.adapter.check({ kind: "stop", itemId: open.id })) ?? "", /Press Escape/);
+  assert.equal((await h.adapter.execute({ kind: "stop", itemId: open.id }, "stop-open")).ok, false);
+});

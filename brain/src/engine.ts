@@ -452,10 +452,11 @@ export class Engine implements RingChannel {
     }
   }
 
-  /** Whether the phone record asks for notifications: on, with an alert token. */
+  /** Whether the phone record asks for notifications: on, with an alert token (APNs; Android alert pushes aren't wired yet). */
   private alertPhone(): AlertPhone | null {
     const p = this.d.ringer?.record();
-    return p?.alertToken && p.notifications === true ? { token: p.alertToken, env: p.env } : null;
+    const env = p?.alertEnv ?? (p && p.env !== "fcm" ? p.env : null);
+    return p?.alertToken && p.notifications === true && env ? { token: p.alertToken, env } : null;
   }
 
   /** Whether a notification can go now: a sender, and a phone with Notifications on. */
@@ -728,7 +729,7 @@ export class Engine implements RingChannel {
       this.d.store.saveRule(FOLLOWING, rule);
       this.addDuty(key, "question", this.newsOf(item, handle, "question"), { rule: FOLLOWING, via, ring: false, tell: true, urgency: "urgent", from: now }, undefined, now);
     });
-    this.d.log(`engine: ${handle} asks something (${item.questionKind ?? "a question"}); ${via === "follow" ? "you follow it" : "you set it to notify you"}`);
+    this.d.log(`engine: ${item.id} asks something (${item.questionKind ?? "a question"}); ${via === "follow" ? "you follow it" : "you set it to notify you"}`);
   }
 
   /**
@@ -759,7 +760,7 @@ export class Engine implements RingChannel {
       }
       this.addDuty(key, "reply", news, { rule: FOLLOWING, via, ring: false, tell: false, urgency: "batched", from }, undefined, now);
     });
-    this.d.log(`engine: ${handle} replied; ${via === "follow" ? "you follow it" : "you set it to notify you"}`);
+    this.d.log(`engine: ${item.id} replied; ${via === "follow" ? "you follow it" : "you set it to notify you"}`);
   }
 
   /** Whether the user heard a reply already: its run is one the heard tables say was told (a call, a reading, a star's). */
@@ -838,7 +839,7 @@ export class Engine implements RingChannel {
         this.spent(r);
       } else if (r.state === "untold") {
         this.d.store.saveReachOut({ ...r, state: "dropped" });
-        this.d.log(`engine: ${r.news.handle}'s question was answered or went; its news is dropped`);
+        this.d.log(`engine: ${r.news.itemId}'s question was answered or went; its news is dropped`);
         this.track("news_dropped", { what: "answered" });
         this.spent(r);
       }
@@ -870,7 +871,7 @@ export class Engine implements RingChannel {
       // a ring answered after writing in the thread opened with nothing to tell). Once the ring is missed it goes.
       if (this.ringing(r.key, now)) continue;
       this.d.store.saveReachOut({ ...r, state: "dropped" });
-      this.d.log(`engine: ${r.news.handle}'s news is from before you wrote in it; dropped`);
+      this.d.log(`engine: ${r.news.itemId}'s news is from before you wrote in it; dropped`);
       this.track("news_dropped", { what: "wrote" });
       this.spent(r);
     }
@@ -901,14 +902,14 @@ export class Engine implements RingChannel {
     if (!phone || !this.d.notify) {
       // Notifications were turned off (or another install took the record) since its notification went: nothing to send.
       this.d.store.updateDelivery({ key: r.key, channel: "answered", state: "refused", at: now });
-      this.d.log(`engine: ${r.news.handle}'s answered question: not replaced, no phone takes notifications now`);
+      this.d.log(`engine: ${r.news.itemId}'s answered question: not replaced, no phone takes notifications now`);
       return;
     }
     this.flying.add(`answered\n${r.key}`);
     const result = await this.pushed(this.d.notify(phone, answeredOf(r, privacyOf(this.d.store))));
     this.flying.delete(`answered\n${r.key}`);
     this.d.store.updateDelivery({ key: r.key, channel: "answered", state: result === "sent" ? "accepted" : result === "gone" ? "gone" : result === "unknown" ? "unknown" : "refused", at: now });
-    this.d.log(`engine: ${r.news.handle}'s answered question: replaced by "Already answered." (${result === "failed" ? "refused" : result})`);
+    this.d.log(`engine: ${r.news.itemId}'s answered question: replaced by "Already answered." (${result === "failed" ? "refused" : result})`);
     if (result === "gone") this.d.ringer?.forgetAlert(phone.token);
   }
 
@@ -946,7 +947,7 @@ export class Engine implements RingChannel {
     for (const item of this.items.values()) {
       if (!item.gate || !item.questionId || item.parentId !== null || this.d.store.reachOut(`held:${item.id}:${item.questionId}`)) continue;
       this.holdOf({ ...item, gate: item.gate, questionId: item.questionId }, now);
-      this.d.log(`engine: ${this.nameOf(item)} holds a command on its computer's list`);
+      this.d.log(`engine: ${item.id} holds a command on its computer's list`);
     }
     for (const r of this.d.store.reachOuts()) {
       if (r.kind !== "held" || r.ended || !r.news.held) continue;
@@ -960,7 +961,7 @@ export class Engine implements RingChannel {
       // call too: Fable's review of stage 4), not only in a notification's place.
       const told = sent || r.state === "told" || deliveries.some((d) => d.channel === "call" && d.state === "accepted");
       this.d.store.saveReachOut({ ...r, ended: { at: now, end }, state: r.state === "untold" ? "dropped" : r.state });
-      this.d.log(`engine: ${r.news.handle}'s held command is over (${end})`);
+      this.d.log(`engine: ${r.news.itemId}'s held command is over (${end})`);
       if (sent || (end === "timeout" && told && this.limits().heldNotes)) void this.heldOver(r, r.news.held, end, now);
     }
   }
@@ -1004,7 +1005,7 @@ export class Engine implements RingChannel {
     } else if (!notes) {
       if (rang) return;
       this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
-      this.d.log(`engine: ${r.news.handle}'s held command is on its thread in the app, and kept for the next call`);
+      this.d.log(`engine: ${r.news.itemId}'s held command is on its thread in the app, and kept for the next call`);
       return;
     }
     const privacy = privacyOf(this.d.store);
@@ -1043,7 +1044,7 @@ export class Engine implements RingChannel {
     this.flying.add(`ring\n${r.key}`);
     const caller = waitingCaller(r.news.handle, privacyOf(this.d.store).names);
     const result = await this.d.ringer!.call(w.conversationId, caller);
-    this.d.log(`engine: rang "${caller}" for ${w.conversationId}: ${result}`);
+    this.d.log(`engine: rang for ${w.conversationId}: ${result}`);
     this.rang([r.key], result, this.clock.now());
     return true;
   }
@@ -1515,7 +1516,7 @@ export class Engine implements RingChannel {
     const phone = this.alertPhone();
     if (!phone || !this.d.notify) {
       for (const r of rs) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
-      this.d.log(`engine: a call-back wasn't answered; ${rs.map((r) => r.news.handle).join(", ")}'s news is kept for the next call`);
+      this.d.log(`engine: a call-back wasn't answered; ${rs.map((r) => r.news.itemId).join(", ")}'s news is kept for the next call`);
       return;
     }
     // The call's caller line, as a sentence (stage 3.6: "All 3 threads are done.", "API failed."), while its wait is here.
@@ -1708,7 +1709,7 @@ export class Engine implements RingChannel {
             }
             r = { ...r, duties: r.duties.filter((d) => !later.includes(d)) };
             this.d.store.saveReachOut(r);
-            this.d.log(`engine: ${r.news.handle}'s turn is told by another rule now, so it isn't judged`);
+            this.d.log(`engine: ${r.news.itemId}'s turn is told by another rule now, so it isn't judged`);
           }
           if (r.duties.some(isJudged)) {
             this.deferred.delete(r.key);
@@ -1796,7 +1797,7 @@ export class Engine implements RingChannel {
     // due, and nothing would ever send it.
     if (!this.notifies() || !this.following()) {
       for (const r of going) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
-      this.d.log(`engine: ${going.map((r) => r.news.handle).join(", ")} replied; kept for the next call`);
+      this.d.log(`engine: ${going.map((r) => r.news.itemId).join(", ")} replied; kept for the next call`);
       return;
     }
     await this.words(this.unheardReplies());
@@ -1896,7 +1897,7 @@ export class Engine implements RingChannel {
     const keep = channel === "kept" || this.weekendKeeps(r, now) || car;
     if (keep) {
       this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
-      this.d.log(`engine: ${r.news.handle}'s news is kept for the next call`);
+      this.d.log(`engine: ${r.news.itemId}'s news is kept for the next call`);
       return;
     }
     await this.notifyOf(r, now);
@@ -2292,7 +2293,7 @@ export class Engine implements RingChannel {
       if (kind === "reply" && this.heard(news)) continue;
       const fact = asks ? keys.get(id)! : this.observations.run(id, runAt, now);
       this.addDuty(fact, kind, news, { rule: `${WROTE_RULE}${id}`, via: "callback", pause: true, ring: false, tell: true, urgency: "urgent", from: now }, undefined, now);
-      this.d.log(`engine: ${handle} ${asks ? "asks something" : "replied"} after a write from a notification; it's told once`);
+      this.d.log(`engine: ${id} ${asks ? "asks something" : "replied"} after a write from a notification; it's told once`);
     }
     if (changed) this.d.store.set(WROTE, JSON.stringify(all));
   }
@@ -2402,7 +2403,7 @@ export class Engine implements RingChannel {
     for (const r of this.d.store.reachOuts()) {
       if (r.state !== "untold" || now <= r.keepUntil) continue;
       this.d.store.saveReachOut({ ...r, state: "dropped" });
-      this.d.log(`engine: ${r.news.handle}'s news was kept ${NEWS_MS / 3600_000} h unheard; dropped`);
+      this.d.log(`engine: ${r.news.itemId}'s news was kept ${NEWS_MS / 3600_000} h unheard; dropped`);
       this.track("news_dropped", { what: "reach_out" });
     }
     this.d.store.pruneReachOuts(now - KEPT_MS);
@@ -2436,7 +2437,7 @@ export class Engine implements RingChannel {
       const heard = r.kind === "question" ? id !== null && seen.some((s) => s.question === id) : r.news.seen.runAt > 0 && seen.some((s) => s.runAt >= r.news.seen.runAt);
       if (!heard) continue;
       this.d.store.saveReachOut({ ...r, state: "told" });
-      this.d.log(`engine: ${r.news.handle}'s news was heard meanwhile; it isn't told again`);
+      this.d.log(`engine: ${r.news.itemId}'s news was heard meanwhile; it isn't told again`);
       this.spent(r);
     }
   }
@@ -3343,7 +3344,7 @@ export class Engine implements RingChannel {
     }
     this.joinAuto(rule, now);
     this.d.store.saveRule(id, rule);
-    this.d.log(`engine: automation ${id} made by ${o.via}: ${shortLabel(spec, this.autoNames())}`);
+    this.d.log(`engine: automation ${id} made by ${o.via}`);
     this.soon();
     return { rule, row: this.autoRow(rule, now) };
   }
@@ -3588,7 +3589,7 @@ export class Engine implements RingChannel {
       entry.reading = false;
       done = fresh || now - entry.since >= REREAD_MS;
       if (!done) return;
-      if (!fresh) this.d.log(`engine: ${this.nameOf(item)}'s last run's checks couldn't be read; its automations take them as unknown`);
+      if (!fresh) this.d.log(`engine: ${item.id}'s last run's checks couldn't be read; its automations take them as unknown`);
       entry.checks = fresh ? (rep!.checks ?? null) : null;
     }).finally(() => {
       this.handing.delete(read);
@@ -3694,13 +3695,13 @@ export class Engine implements RingChannel {
     if (kind === "idle") {
       const project = rule.spec.scope.kind === "project" ? rule.spec.scope.project : "";
       this.addDuty(key, "reply", { itemId: rule.id, handle: project, seen: { runAt: 0, question: null }, idle: { project } }, { rule: rule.id, via: "rule", ring: false, tell: true, urgency: "urgent", from: now, said }, undefined, now);
-      this.d.log(`engine: nothing is running in ${project}; automation ${rule.id}`);
+      this.d.log(`engine: nothing is running in its project; automation ${rule.id}`);
       return;
     }
     if (!item) return;
     const judged = rule.spec.and?.find((c) => c.kind === "judge" || c.kind === "needs_you");
     if (judged && !(this.limits().judgedLines && (judged.kind === "judge" ? !!this.d.judge : !!this.d.needsYou))) {
-      this.d.log(`engine: automation ${rule.id}'s AI check can't run here; ${this.nameOf(item)}'s reply isn't judged`);
+      this.d.log(`engine: automation ${rule.id}'s AI check can't run here; ${item.id}'s reply isn't judged`);
       return;
     }
     const duty: Duty = {
@@ -3708,7 +3709,7 @@ export class Engine implements RingChannel {
       ...(step.kind === "call" ? { calls: true as const, night: !!step.ringThroughQuiet } : {}), ...(judged ? { judged: judged.kind } : {}),
     };
     this.addDuty(key, kind, this.newsOf(item, this.nameOf(item), kind), duty, undefined, now);
-    this.d.log(`engine: ${this.nameOf(item)} ${kind === "question" ? "asks something" : judged ? "ended a turn; it's checked in a minute" : "replied"}; automation ${rule.id}`);
+    this.d.log(`engine: ${item.id} ${kind === "question" ? "asks something" : judged ? "ended a turn; it's checked in a minute" : "replied"}; automation ${rule.id}`);
   }
 
   /**
@@ -3817,7 +3818,7 @@ export class Engine implements RingChannel {
     const said = autoSentence(rule.spec, this.autoNames());
     const duty: Duty = { rule: rule.id, via: "rule", ring: false, tell: true, urgency: "urgent", from: now, said, ...(tail?.kind === "call" ? { calls: true as const, night: !!tail.ringThroughQuiet } : {}) };
     this.addDuty(ran, "reply", this.newsOf(item, this.nameOf(item), "reply"), duty, undefined, now);
-    this.d.log(`engine: ${this.nameOf(item)} replied after automation ${rule.id}'s ${rule.spec.then[0].kind}; its ${tail?.kind ?? "tail"} goes`);
+    this.d.log(`engine: ${item.id} replied after automation ${rule.id}'s ${rule.spec.then[0].kind}; its ${tail?.kind ?? "tail"} goes`);
     delete rule.state.pending;
     this.d.store.saveRule(rule.id, rule);
     this.autoOver(rule.id);
@@ -4185,7 +4186,7 @@ export class Engine implements RingChannel {
       this.d.store.saveRule(rule.id, rule);
       this.addDuty(key, kind, this.newsOf(item, handle, kind), { rule: rule.id, via: "away", ring: false, tell: true, urgency: "urgent", from: now }, undefined, now);
     });
-    this.d.log(`engine: ${handle} ${kind === "question" ? "asks something" : item.status === "cancelled" ? "was stopped" : "failed"}; Away is on`);
+    this.d.log(`engine: ${item.id} ${kind === "question" ? "asks something" : item.status === "cancelled" ? "was stopped" : "failed"}; Away is on`);
   }
 
   /**
@@ -4403,7 +4404,7 @@ export class Engine implements RingChannel {
       // Example 4's (stage 3.4): a notification, never a call, with its line as why.
       if (line) this.addDuty(key, "offline", news, { rule: line.id, via: "rule", ring: false, tell: false, urgency: "normal", from: now, said: line.made.said }, undefined, now);
     });
-    this.d.log(`engine: ${machine} went offline (last heard ${Math.round((now - since) / 1000)} s ago) while ${threads.map((t) => this.nameOf(t.item)).join(", ")} ${threads.length === 1 ? "was" : "were"} running`);
+    this.d.log(`engine: a computer went offline (last heard ${Math.round((now - since) / 1000)} s ago) while ${threads.map((t) => t.item.id).join(", ")} ${threads.length === 1 ? "was" : "were"} running`);
     this.d.waits.wake();
   }
 
@@ -4420,7 +4421,7 @@ export class Engine implements RingChannel {
   private cameBack(r: ReachOut, now: number) {
     const went = this.offlineWent(r);
     this.d.store.saveReachOut({ ...r, back: now, ...(!went && r.state === "untold" ? { state: "dropped" as const } : {}) });
-    this.d.log(`engine: ${r.news.handle} is back${went ? "" : " before its news went out; nothing is told"}`);
+    this.d.log(`engine: a computer is back${went ? "" : " before its news went out; nothing is told"}`);
     if (!went && r.state === "untold") this.track("news_dropped", { what: "back" });
   }
 
@@ -4468,7 +4469,7 @@ export class Engine implements RingChannel {
       } else if (this.notifies() && this.holdNow(now).by !== "car") await this.notifyOffline(r, now);
       else {
         this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
-        this.d.log(`engine: ${r.news.handle} went offline; kept for the next call`);
+        this.d.log(`engine: a computer went offline; kept for the next call`);
       }
     }
     for (const { w, rs: group } of rings.values()) await this.ringOffline(w, group, now);
@@ -4557,14 +4558,14 @@ export class Engine implements RingChannel {
         if (this.notifies()) await this.notifyOffline(r, at);
         else this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at });
       }
-      this.d.log(`engine: ${w.conversationId} may no longer call for ${rs.map((r) => r.news.handle).join(", ")} going offline; ${this.notifies() ? "a notification" : "kept for the next call"} instead`);
+      this.d.log(`engine: ${w.conversationId} may no longer call for ${rs.length} computer${rs.length === 1 ? "" : "s"} going offline; ${this.notifies() ? "a notification" : "kept for the next call"} instead`);
       return;
     }
     if (!keys.length) return;
     for (const key of keys) this.flying.add(`ring\n${key}`);
     const caller = offlineCaller(rs.filter((r) => keys.includes(r.key)).map((r) => r.news.handle));
     const result = await this.d.ringer!.call(w.conversationId, caller);
-    this.d.log(`engine: rang "${caller}" for ${w.conversationId}: ${result}`);
+    this.d.log(`engine: rang for ${w.conversationId}: ${result}`);
     this.rang(keys, result, this.clock.now());
   }
 
@@ -5417,7 +5418,7 @@ export class Engine implements RingChannel {
     lines.forEach((text, i) => {
       const read = checkRaw(got.find((r) => r?.n === i + 1), text, account, at);
       next[normal(text)] = read;
-      if (read.refused?.length) this.d.log(`engine: a rule's reading was refused in part (${read.refused.join("; ")})`);
+      if (read.refused?.length) this.d.log(`engine: a rule's reading was refused in part (${read.refused.length})`);
     });
     this.d.store.set(READ_KEY, JSON.stringify(next));
     this.d.log(`engine: ${lines.length} rule${lines.length === 1 ? "" : "s"} read`);
@@ -5627,7 +5628,7 @@ export class Engine implements RingChannel {
           rule: rule.id, via: "rule", ring: false, tell: true, urgency: "urgent", from: now, said: rule.made.said,
         }, undefined, now);
       });
-      this.d.log(`engine: nothing is running in ${project}; your rule`);
+      this.d.log(`engine: nothing is running in its project; your rule`);
       return;
     }
     const handle = this.nameOf(item!);
@@ -5653,7 +5654,7 @@ export class Engine implements RingChannel {
       this.addDuty(key, kind, this.newsOf(item!, handle, kind), duty, undefined, now);
       if (hold) this.addDuty(hold.key, "held", hold.news, duty, undefined, now);
     });
-    this.d.log(`engine: ${handle} ${kind === "question" ? "asks something" : f.judged ? "ended a turn; it's checked in a minute" : f.batched ? "replied" : f.red ? "replied; its tests are read" : "failed"}; your rule`);
+    this.d.log(`engine: ${item!.id} ${kind === "question" ? "asks something" : f.judged ? "ended a turn; it's checked in a minute" : f.batched ? "replied" : f.red ? "replied; its tests are read" : "failed"}; your rule`);
   }
 
   // --- judged lines (stage 3.5; Fable, topic 12) ---
@@ -6021,7 +6022,7 @@ export class Engine implements RingChannel {
     const who = one && names ? one.news.handle : "A thread";
     const caller = !one ? `${ringing.length} threads want you` : one.kind === "held" ? waitingCaller(one.news.handle, names) : one.kind === "question" ? `${who} asks something` : one.tests && (one.tests.state === "failed" || one.tests.state === "build") ? testsTitle(names ? one.news.handle : null, one.tests) : one.kind === "reply" && !one.news.status && one.duties.some((d) => d.rule.startsWith(AUTO_PREFIX)) ? `${who} replied` : `${who} failed`;
     const result = await this.d.ringer!.call({ reachOut: keys[0] }, caller);
-    this.d.log(`engine: rang "${caller}" for your rule: ${result}`);
+    this.d.log(`engine: rang for your rule: ${result}`);
     this.rang(keys, result, this.clock.now());
   }
 
@@ -6140,7 +6141,7 @@ export class Engine implements RingChannel {
       }
       if (!this.d.store.attemptDelivery({ key: s.key, channel: "notification", state: "sending", at: now })) continue;
       this.flying.add(`notification\n${s.key}`);
-      this.d.log(`engine: ${s.title}: ${rs.length} still unheard`);
+      this.d.log(`engine: a stretch's end: ${rs.length} still unheard`);
       await this.sent([s.key], phone, holdEndNoteOf(rs, { key: s.key, title: s.title, why: s.why, ...privacyOf(this.d.store) }), now);
     }
   }

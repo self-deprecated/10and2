@@ -33,6 +33,15 @@ async function post(f: typeof fetch, url: string, body: object, signal?: AbortSi
   return json;
 }
 
+const loopback = (u: URL) => u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1");
+
+function ownSite(page: string, origin: string): boolean {
+  try {
+    const p = new URL(page), brain = new URL(origin);
+    return (p.protocol === "https:" && p.origin === brain.origin) || (loopback(p) && loopback(brain));
+  } catch { return false; }
+}
+
 /** Pairs this machine; resolves with its credential, or throws when the code is denied, expires or the brain fails. */
 export async function pair(origin: string, machine: { name: string; platform: string }, d: Deps): Promise<string> {
   const f = d.fetch ?? fetch;
@@ -46,8 +55,10 @@ export async function pair(origin: string, machine: { name: string; platform: st
     throw e;
   }) as Pairing;
   if (typeof p?.deviceCode !== "string" || typeof p.userCode !== "string" || typeof p.verificationUrl !== "string") throw new Error("10 & 2's answer wasn't understood. Update with `npm i -g 10and2` and try again.");
-  // Only open pages on the brain's own site: a compromised answer mustn't send the user elsewhere to sign in.
-  if (new URL(p.verificationUrl).protocol !== "https:" && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(p.verificationUrl)) throw new Error("The approval page isn't on https.");
+  // Only open pages on the brain's own site: a compromised answer mustn't send the user elsewhere to sign in. The
+  // website serves both /connect and /connector/pair, so it's the same origin, except in local development, where
+  // the site and the brain are both on this computer on different ports.
+  if (!ownSite(p.verificationUrl, origin)) throw new Error("The approval page isn't on 10 & 2's own https site.");
   d.show(p);
   const deadline = Date.now() + Math.max(1, p.expiresIn || 600) * 1000;
   const interval = Math.max(1, p.interval || 5) * 1000;

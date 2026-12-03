@@ -108,7 +108,7 @@ type Row = { found: Found; open: boolean; live: Reach | null; item: WorkItem };
 
 export class AcpAdapter implements Adapter {
   readonly name: string;
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   private readonly opts: Options;
   private readonly source: Source;
   private readonly store: Store;
@@ -328,7 +328,20 @@ export class AcpAdapter implements Adapter {
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
     if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row);
+    if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
+  }
+  private stopRefusal(id: string, row: Row): string | null {
+    const name = this.source.name;
+    if (row.live) {
+      if (row.live.status === "idle") return "That session isn't running right now.";
+      return null;
+    }
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
+    if (row.item.status !== "running" && row.item.status !== "waiting") return "That session isn't running right now.";
+    if (row.open) return `It's open in ${name}, where 10 & 2 can't stop it. Stop it there.`;
+    return `10 & 2 can't stop that ${name} session.`;
   }
   private followUpRefusal(id: string, row: Row): string | null {
     const name = this.source.name, policy = this.opts.policy, agent = this.source.agent;
@@ -363,11 +376,12 @@ export class AcpAdapter implements Adapter {
     if (reserved) return reserved;
     const changed = this.preflight(action);
     if (changed) return { ok: false, error: changed };
-    if (action.kind !== "follow_up" && action.kind !== "start_work") {
+    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
       if (!receipt) return this.execute(action, key);
       this.scan(); return receipt;
     }
+    if (action.kind === "stop") return this.tracked(this.stopSession(action.itemId, key, digest));
     if (action.kind === "follow_up") {
       const live = this.rows.get(action.itemId)?.live;
       if (live) return this.tracked(this.reach(action, key, digest, live));
@@ -387,6 +401,31 @@ export class AcpAdapter implements Adapter {
   private async tracked(pending: Promise<Receipt>): Promise<Receipt> {
     this.writes.add(pending);
     try { return await pending; } finally { this.writes.delete(pending); }
+  }
+
+  /** Stops a running ACP session: via the live extension when open, or by signalling Driver's own `acp-turn`. */
+  private async stopSession(id: string, key: string, digest: string): Promise<Receipt> {
+    if (!this.store.begin(key, digest)) return this.repeat(key, digest) ?? this.unknown();
+    const name = this.source.name;
+    const live = this.rows.get(id)?.live;
+    if (live) {
+      const r = await talk(live.socket, { id: randomUUID(), type: "abort" }, this.opts.acceptanceTimeoutMs ? Math.min(this.opts.acceptanceTimeoutMs, 10_000) : 10_000);
+      this.schedule();
+      if (r === "unreachable") return this.store.finish(key, { ok: false, error: `10 & 2 couldn't reach that session in ${name}. Is it still open?` });
+      if (r === "silent") return this.store.finish(key, { ok: false, unknown: true, error: `${name} didn't confirm stopping that session.` });
+      if (r?.type === "ack") return this.store.finish(key, { ok: true });
+      if (r?.error === "idle") return this.store.finish(key, { ok: false, error: "That session isn't running right now." });
+      return this.store.finish(key, { ok: false, error: `${name} couldn't stop that session. Stop it there.` });
+    }
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") {
+      try { process.kill(run.pid, "SIGTERM"); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") return this.store.finish(key, { ok: false, error: `10 & 2 couldn't stop that ${name} session.` }); }
+      this.store.ended(id, run.pid);
+      this.schedule();
+      return this.store.finish(key, { ok: true });
+    }
+    return this.store.finish(key, { ok: false, error: "That session isn't running right now." });
   }
 
   /**

@@ -107,7 +107,8 @@ createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
     const send = (o) => res.write(`data: ${JSON.stringify(o)}\r\n\r\n`);
     if (parts) send(answer(parts));
-    else for (const [i, w] of words.entries()) { send({ ...answer([{ text: w }]), candidates: [{ content: { role: "model", parts: [{ text: w }] }, index: 0, ...(i === words.length - 1 ? { finishReason: "STOP" } : {}) }] }); if (gap) await sleep(gap); }
+    else for (const [i, w] of words.entries()) { if (res.destroyed) return; send({ ...answer([{ text: w }]), candidates: [{ content: { role: "model", parts: [{ text: w }] }, index: 0, ...(i === words.length - 1 ? { finishReason: "STOP" } : {}) }] }); if (gap) await sleep(gap); }
+    if (res.destroyed) return;
     return res.end();
   }
 
@@ -163,7 +164,8 @@ createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
     const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`);
     send({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] });
-    for (const w of words) { send({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: w }, finish_reason: null }] }); if (gap) await sleep(gap); }
+    for (const w of words) { if (res.destroyed) return; send({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: w }, finish_reason: null }] }); if (gap) await sleep(gap); }
+    if (res.destroyed) return;
     send({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: words.length, total_tokens: 1 + words.length } });
     res.write("data: [DONE]\n\n");
     return res.end();
@@ -210,7 +212,8 @@ createServer(async (req, res) => {
     const send = (type, o) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...o })}\n\n`);
     send("message_start", { message: message([], null) });
     send("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
-    for (const w of words) { send("content_block_delta", { index: 0, delta: { type: "text_delta", text: w } }); if (gap) await sleep(gap); }
+    for (const w of words) { if (res.destroyed) return; send("content_block_delta", { index: 0, delta: { type: "text_delta", text: w } }); if (gap) await sleep(gap); }
+    if (res.destroyed) return;
     send("content_block_stop", { index: 0 });
     send("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: words.length } });
     send("message_stop", {});
@@ -261,7 +264,8 @@ createServer(async (req, res) => {
     send("response.in_progress", { response: response("in_progress", []) });
     send("response.output_item.added", { output_index: 0, item: { id: msgId, type: "message", status: "in_progress", role: "assistant", content: [] } });
     send("response.content_part.added", { item_id: msgId, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
-    for (const w of words) { send("response.output_text.delta", { item_id: msgId, output_index: 0, content_index: 0, delta: w }); if (gap) await sleep(gap); }
+    for (const w of words) { if (res.destroyed) return; send("response.output_text.delta", { item_id: msgId, output_index: 0, content_index: 0, delta: w }); if (gap) await sleep(gap); }
+    if (res.destroyed) return;
     send("response.output_text.done", { item_id: msgId, output_index: 0, content_index: 0, text: reply });
     send("response.content_part.done", { item_id: msgId, output_index: 0, content_index: 0, part: { type: "output_text", text: reply, annotations: [] } });
     send("response.output_item.done", { output_index: 0, item: item(reply) });

@@ -9,6 +9,8 @@
 // call only when asked. Never in a notification or any push, and never a level's name in one. A level is named only to
 // an account on that level's plan (`named`); anyone else on its limits gets the same lines with the name left out.
 
+import { formatIn } from "./zone.ts";
+
 export type LevelName = "Commute" | "Road Trip" | "Long Haul";
 
 export type Limits = {
@@ -81,13 +83,9 @@ export const UNNAMED: Record<LevelName, Limits> = {
   "Long Haul": { ...LIMITS["Long Haul"], named: false },
 };
 
-const days = new Map<string, Intl.DateTimeFormat>();
-
 /** The day `at` falls on in `zone` ("2026-11-18"): Commute's ring comes back when it changes, at midnight there. */
 export function localDay(at: number, zone: string): string {
-  let f = days.get(zone);
-  if (!f) days.set(zone, (f = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" })));
-  return f.format(at);
+  return formatIn("day", zone, () => new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" })).format(at);
 }
 
 /**

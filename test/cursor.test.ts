@@ -137,12 +137,37 @@ test("a closed chat is continued: its words on stdin, its own permissions within
   assert.equal(run.words, "Now add tests");
   assert.ok(!run.args.includes("Now add tests"), "the words aren't on the command line");
   assert.deepEqual(run.args.slice(0, 6), ["-p", "--output-format", "stream-json", "--trust", "--resume", c.id]);
-  // No settings of its own (no store.db): it runs as the ceiling, auto, never with --force.
-  assert.ok(run.args.includes("--auto-review") && !run.args.includes("--force"));
+  // No settings of its own (no store.db): it runs as Cursor's default, not as the ceiling.
+  assert.ok(!run.args.includes("--auto-review") && !run.args.includes("--force"));
   assert.equal((await h.adapter.report(c.id)).text, "ACK Now add tests");
   assert.deepEqual(await h.adapter.execute(action, "k1"), { ok: true }, "the same key returns its receipt");
   assert.equal(h.runs().length, 1, "and isn't sent again");
   assert.match((await h.adapter.execute({ ...action, message: "Other" }, "k1") as { error: string }).error, /already used/);
+});
+
+test("a chat whose permissions can't be read runs as Cursor's default, never as a full-access ceiling", async (t) => {
+  const h = harness(t, { ceiling: "full-access" });
+  const meta = (dir: string, value: string) => {
+    const db = new DatabaseSync(join(dir, "store.db"));
+    db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+    db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('0', ?)").run(value);
+    db.close();
+  };
+  const hex = (m: object) => Buffer.from(JSON.stringify(m)).toString("hex");
+  const cases: [string, (dir: string) => void, string[]][] = [
+    ["no store.db", () => {}, []],
+    ["metadata that isn't hex JSON", (dir) => meta(dir, "not hex"), []],
+    ["a store.db that isn't a database", (dir) => writeFileSync(join(dir, "store.db"), "garbage"), []],
+    ["an allowlist chat", (dir) => meta(dir, hex({ isRunEverything: false, approvalMode: "allowlist" })), []],
+    ["a chat that ran everything", (dir) => meta(dir, hex({ isRunEverything: true })), ["--force"]],
+  ];
+  const chats = cases.map(([what, setUp]) => { const c = h.chat([user("Start"), assistant("Started"), ended()]); setUp(c.dir); return { what, c }; });
+  await h.adapter.start();
+  for (const [i, { what, c }] of chats.entries()) {
+    assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: c.id, message: "Go on" }, `k${i}`), { ok: true }, what);
+    const args: string[] = h.runs().at(-1).args;
+    assert.deepEqual(args.filter((a) => a === "--force" || a === "--auto-review"), cases[i]![2], what);
+  }
 });
 
 test("a prompt longer than a chat keeps of the user's words is still confirmed once it's there", async (t) => {

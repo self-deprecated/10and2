@@ -1,19 +1,21 @@
 // Modes that nest: a per-account stack of mode frames (docs/launch/mode-stack.md). The Lobby is the empty stack; a
-// Rundown, Point by Point, Focus on one thread, Dictate, Ping-Pong and Brain Dump are levels above it. A frame points at its walk (walk.ts),
-// never copies its cursor, so leaving and coming back keeps your place. A mode is a skill's archetype, named by the
+// Rundown, Point by Point, Decisions (or Thread Triage), Focus on one thread, Dictate, Ping-Pong and Brain Dump are
+// levels above it. A frame points at its walk (walk.ts, decisions.ts), never copies its cursor, so leaving and coming
+// back keeps your place. A mode is a skill's archetype, named by the
 // skill that opened it: a custom thread-walk skill is a "rundown" frame shown by its own name.
 import type { DictateBatch } from "./dictate-items.ts";
 import type { Store } from "./store.ts";
 import { effectiveSkills, type WalkSkill } from "./skills.ts";
-import { WALK_KEPT_MS } from "./walk.ts";
+import { WALK_KEPT_MS, type ReplyWalk } from "./walk.ts";
+import { afterHandoff, carriedOut, currentKey, lessSettled, planHash, undecidedCount, type DecisionWalk } from "./decisions.ts";
 
-export type FrameKind = "rundown" | "point_by_point" | "focus" | "dictate" | "ping_pong" | "brain_dump";
+export type FrameKind = "rundown" | "point_by_point" | "focus" | "dictate" | "ping_pong" | "brain_dump" | "decisions";
 
 export type Frame = {
   kind: FrameKind;
-  /** The skill that opened it (rundown, point_by_point), for its name and its own settings. */
+  /** The skill that opened it (rundown, point_by_point, decisions), for its name and its own settings. */
   skillId?: string;
-  /** The `walks` row (rundown, point_by_point). */
+  /** The `walks` row (rundown, point_by_point, decisions). */
   walkId?: string;
   /** The thread (point_by_point, focus, ping_pong, a dictated reply). */
   itemId?: string;
@@ -46,12 +48,12 @@ export type ModeStack = {
 
 export const MODES_KEY = "modes_v1";
 /** Levels above the Lobby, at most: one of each kind. */
-export const MAX_DEPTH = 6;
+export const MAX_DEPTH = 7;
 export const HELD_MAX = 20;
 export const ACTED_MAX = 50;
 /** Held news is counted at most this long. */
 export const HELD_KEPT_MS = 12 * 3600_000;
-const KINDS: readonly FrameKind[] = ["rundown", "point_by_point", "focus", "dictate", "ping_pong", "brain_dump"];
+const KINDS: readonly FrameKind[] = ["rundown", "point_by_point", "focus", "dictate", "ping_pong", "brain_dump", "decisions"];
 
 export const emptyStack = (now: number): ModeStack => ({ v: 1, frames: [], parked: false, touchedAt: now, held: [], acted: [] });
 
@@ -140,7 +142,7 @@ export const top = (stack: ModeStack): Frame | null => stack.frames[stack.frames
 
 // --- In the store (`kv` `modes_v1`): one stack per account ---
 
-type ModeStore = Pick<Store, "get" | "set" | "walk" | "replyWalk" | "dictateBatch" | "keptReply">;
+type ModeStore = Pick<Store, "get" | "set" | "walk" | "replyWalk" | "decisionWalk" | "dictateBatch" | "keptReply" | "proposal" | "putProposal" | "saveDecisionWalk">;
 
 /** A Brain Dump's threads still to start or save: in Drafts, neither started nor saved (a failed start may be tried again). */
 export const toDecide = (store: Pick<Store, "keptReply">, b: DictateBatch) =>
@@ -155,6 +157,7 @@ export function loadModes(store: ModeStore, now = Date.now()): ModeStack {
   return normalize(raw, (f) => {
     if (f.kind === "rundown") return !!(f.walkId && store.walk(f.walkId));
     if (f.kind === "point_by_point") return !!(f.walkId && store.replyWalk(f.walkId));
+    if (f.kind === "decisions") return !!(f.walkId && store.decisionWalk(f.walkId));
     if (f.kind === "brain_dump" && f.batchId) {
       const b = store.dictateBatch(f.batchId, now);
       return !!b && toDecide(store, b).length > 0;
@@ -167,16 +170,30 @@ export function saveModes(store: Pick<Store, "set">, stack: ModeStack) {
   store.set(MODES_KEY, JSON.stringify(stack));
 }
 
+const LEFT_DECK = "They left the deck before it was confirmed, so this was called off.";
+
+/**
+ * Saves `next` in place of `before`: a deck whose level it no longer has (left, gone back below, or replaced by another
+ * deck) has its commit under way called off, its picks still staged (`haltDeckCommits`).
+ */
+function saveMoved(store: ModeStore, before: ModeStack, next: ModeStack, now: number) {
+  const gone = before.frames.filter((f) => f.kind === "decisions" && f.walkId && !next.frames.some((g) => g.kind === "decisions" && g.walkId === f.walkId));
+  if (gone.length) haltDeckCommits(store, gone, LEFT_DECK, now);
+  saveModes(store, next);
+}
+
 /** Enters a mode in the store. */
 export function enterMode(store: ModeStore, frame: Omit<Frame, "enteredAt">, now = Date.now()) {
-  const r = push(loadModes(store, now), { ...frame, enteredAt: now }, now);
-  if (r.changed) saveModes(store, r.stack);
+  const before = loadModes(store, now);
+  const r = push(before, { ...frame, enteredAt: now }, now);
+  if (r.changed) saveMoved(store, before, r.stack, now);
 }
 
 /** Leaves the mode of `kind` in the store, with what's above it; the frame left, or null when it wasn't open. */
 export function leaveMode(store: ModeStore, kind: FrameKind, now = Date.now()): Frame | null {
-  const r = leave(loadModes(store, now), kind, now);
-  if (r.left) saveModes(store, r.stack);
+  const before = loadModes(store, now);
+  const r = leave(before, kind, now);
+  if (r.left) saveMoved(store, before, r.stack, now);
   return r.left;
 }
 
@@ -188,15 +205,70 @@ export function enterBrainDump(store: ModeStore, conversationId: string, now = D
   const skillId = effectiveSkills(store).find((x) => x.archetype === "dump")?.id;
   const frame: Frame = { kind: "brain_dump", ...(skillId ? { skillId } : {}), enteredAt: now, conversationId };
   // A new one, never the threads of one still open: that one is left, with anything opened inside it.
-  const s = leave(loadModes(store, now), "brain_dump", now).stack;
-  saveModes(store, s.parked ? { ...emptyStack(now), frames: [frame] } : push(s, frame, now).stack);
+  const before = loadModes(store, now);
+  const s = leave(before, "brain_dump", now).stack;
+  saveMoved(store, before, s.parked ? { ...emptyStack(now), frames: [frame] } : push(s, frame, now).stack, now);
 }
 
-/** Leaves the Point by Point whose walk is `walkId` (its bundle was just sent, before the walk is deleted), if it's open. */
+/**
+ * Leaves the Point by Point or Decisions whose walk is `walkId` (its answers were just sent or kept, or its deck is
+ * finished, before the walk is deleted), if it's open, so a rundown below applies its After you act.
+ */
 export function leaveReplyWalk(store: ModeStore, walkId: string, now = Date.now()): Frame | null {
   const s = loadModes(store, now);
-  const f = s.frames.find((x) => x.kind === "point_by_point" && x.walkId === walkId);
-  return f ? leaveMode(store, "point_by_point", now) : null;
+  const f = s.frames.find((x) => (x.kind === "point_by_point" || x.kind === "decisions") && x.walkId === walkId);
+  return f ? leaveMode(store, f.kind, now) : null;
+}
+
+/**
+ * A Decision Deck's step carried out (a yes, or a tap on the phone; proposals.ts `execute`): when it was the commit's
+ * last, the picks that went are done and the commit is over. The deck is closed, and its level left, only once nothing's
+ * left in it (cards undecided, parked or still staged keep it). Null when the proposal isn't the deck's last step.
+ */
+export function settleDeckProposal(store: ModeStore & Pick<Store, "saveDecisionWalk" | "deleteWalk" | "operation">, walkId: string, proposalId: string, ok: boolean, now = Date.now()): { closed: boolean; left: Frame | null } | null {
+  const w = store.decisionWalk(walkId);
+  const c = w?.commit;
+  if (!w || !c?.pending || c.pending.proposalId !== proposalId) return null;
+  const step = c.pending.step;
+  // A merge's handoff isn't its last step: what it absorbs is settled after it (voice/deck.ts `advance`). Once it went,
+  // its pick is only that settle, so the handoff is never sent again, however the commit goes on.
+  if (step.kind === "handoff" && step.absorbIds?.length) {
+    if (ok) {
+      const staged = Object.fromEntries(Object.entries(w.staged).map(([k, s]) => [k, step.keys.includes(k) ? afterHandoff(s, step.absorbIds!) : s]));
+      store.saveDecisionWalk(walkId, { ...w, staged, commit: { ...c, planHash: planHash(staged, c.keys ?? []) } }, now);
+    }
+    return null;
+  }
+  if (c.queue.length || c.claimed) return null;
+  const went = (step.kind === "absorb" ? new Set(step.targetIds.filter((i) => store.operation(`${proposalId}:${i}`)?.state === "done")) : new Set<string>());
+  const failed = new Set([...(c.failed ?? []), ...(ok ? [] : step.keys)]);
+  const finished = (c.keys ?? []).filter((k) => w.staged[k] && !failed.has(k));
+  // A merge's settle of what it absorbed, partly done: only the threads it didn't settle stay staged.
+  const staged = lessSettled(Object.fromEntries(Object.entries(w.staged).filter(([k]) => !finished.includes(k))), step.keys, went);
+  const next: DecisionWalk = { ...w, staged, done: [...new Set([...(w.done ?? []), ...finished])], commit: null };
+  if (undecidedCount(next)) {
+    store.saveDecisionWalk(walkId, next, now);
+    return { closed: false, left: null };
+  }
+  const left = leaveReplyWalk(store, walkId, now);
+  store.deleteWalk(walkId);
+  return { closed: true, left };
+}
+
+/**
+ * The decks of `frames` (just left, or about to be): a commit under way in one is called off, with its proposal still
+ * waiting for a yes (a tap on it then does nothing). Its picks stay staged, and what went stays done: nothing more goes.
+ */
+export function haltDeckCommits(store: ModeStore & Pick<Store, "proposal" | "putProposal" | "saveDecisionWalk">, frames: readonly Frame[], why: string, now = Date.now()) {
+  for (const f of frames) {
+    if (f.kind !== "decisions" || !f.walkId) continue;
+    const w = store.decisionWalk(f.walkId);
+    if (!w?.commit) continue;
+    const pid = w.commit.pending?.proposalId;
+    const p = pid ? store.proposal(pid) : null;
+    if (p && p.state === "proposed") store.putProposal({ ...p, state: "cancelled", result: why });
+    store.saveDecisionWalk(f.walkId, { ...w, commit: null }, now);
+  }
 }
 
 /**
@@ -250,6 +322,11 @@ export function levelsOf(store: ModeStore & Pick<Store, "get">, stack: ModeStack
       const raw = f.walkId ? store.replyWalk(f.walkId) : null;
       return { kind: f.kind, text: skillName(f.skillId, "Point by Point"), ...(raw ? { n: Math.max(raw.at + 1, 0), of: raw.chunks.length, handle: raw.handle } : {}) };
     }
+    if (f.kind === "decisions") {
+      const raw = f.walkId ? store.decisionWalk(f.walkId) : null;
+      const fallback = raw?.source.kind === "triage" ? "Thread Triage" : "Decisions";
+      return { kind: f.kind, text: skillName(f.skillId, fallback), ...(raw ? { n: Math.max(raw.at + 1, 0), of: raw.cards.length, ...(raw.source.kind === "reply" ? { handle: raw.source.handle } : {}) } : {}) };
+    }
     if (f.kind === "focus") return { kind: f.kind, text: f.handle ?? "One thread", ...(f.handle ? { handle: f.handle } : {}) };
     if (f.kind === "ping_pong") return { kind: f.kind, text: skillName(f.skillId, "Ping-Pong"), ...(f.handle ? { handle: f.handle } : {}) };
     if (f.kind === "brain_dump") {
@@ -266,7 +343,7 @@ export function levelsOf(store: ModeStore & Pick<Store, "get">, stack: ModeStack
 export function spoken(l: Level): string {
   const place = l.n && l.of ? ` ${l.n} of ${l.of}` : "";
   if (l.kind === "focus") return `Focus on ${l.text}`;
-  if (l.kind === "point_by_point") return `${l.text}${place}${l.handle ? ` on ${l.handle}` : ""}`;
+  if (l.kind === "point_by_point" || l.kind === "decisions") return `${l.text}${place}${l.handle ? ` on ${l.handle}` : ""}`;
   if (l.kind === "ping_pong") return `${l.text}${l.handle ? ` with ${l.handle}` : ""}`;
   return `${l.text}${place}`;
 }
@@ -403,12 +480,40 @@ export function scopeOf(store: ModeStore, stack: ModeStack): Set<string> {
     const w = f.walkId ? store.walk(f.walkId) : null;
     if (w && how === "rundown") for (const id of w.ids) scope.add(id);
     else if (w && w.at >= 0 && w.ids[w.at]) scope.add(w.ids[w.at]!);
+  } else if (f?.kind === "decisions") {
+    // The card in front of the user: its threads (the open member's, inside a batch), and the reply's own thread.
+    for (const id of deckThreads(f.walkId ? store.decisionWalk(f.walkId) : null)) scope.add(id);
   } else if (f?.kind === "brain_dump") {
     // The threads it replies to, and those it started.
     const b = f.batchId ? store.dictateBatch(f.batchId) : null;
     for (const i of b?.items ?? []) for (const id of [i.threadId, i.createdThreadId]) if (id) scope.add(id);
   } else if (f?.itemId) scope.add(f.itemId);
   return scope;
+}
+
+/** The threads the card in front of the user is about, never the whole deck's (a triage may cover dozens). */
+export function deckThreads(w: DecisionWalk | null): string[] {
+  if (!w) return [];
+  const ids = new Set<string>(w.source.kind === "reply" ? [w.source.itemId] : []);
+  const key = currentKey(w);
+  if (key) {
+    const [pid, sid] = key.split("/");
+    const card = w.cards.find((c) => c.id === pid);
+    const sub = sid ? card?.subcards?.find((x) => x.id === sid) : null;
+    for (const m of (sub ?? card)?.members ?? []) ids.add(m.itemId);
+  }
+  return [...ids];
+}
+
+/** Every thread the deck may still change: each card's not yet carried out (its members' too), and a reply deck's own. */
+export function deckAllThreads(w: DecisionWalk | null): string[] {
+  if (!w) return [];
+  const ids = new Set<string>(w.source.kind === "reply" ? [w.source.itemId] : []);
+  for (const c of w.cards) {
+    if (carriedOut(w, c)) continue;
+    for (const m of [...c.members, ...(c.subcards ?? []).flatMap((x) => x.members)]) ids.add(m.itemId);
+  }
+  return [...ids];
 }
 
 /** Notes threads the user acted on (a message sent, a thread started) while a mode is open and live (`ModeStack.acted`). */
@@ -450,5 +555,33 @@ export function focusedThread(store: ModeStore, now = Date.now()): string | null
   const s = loadModes(store, now);
   if (s.parked) return null;
   const f = [...s.frames].reverse().find((x) => x.kind !== "dictate");
+  if (f?.kind === "decisions") {
+    const ids = deckThreads(f.walkId ? store.decisionWalk(f.walkId) : null);
+    return ids.length === 1 ? ids[0]! : null;
+  }
   return f && (f.kind === "focus" || f.kind === "point_by_point") ? (f.itemId ?? null) : null;
+}
+
+/** The Decision Deck open on the live (non-parked) mode stack, or null when no Decisions or Thread Triage is open. */
+export function openDecisionWalk(store: ModeStore, now = Date.now()): { id: string; walk: DecisionWalk } | null {
+  const s = loadModes(store, now);
+  if (s.parked) return null;
+  const f = s.frames.find((x) => x.kind === "decisions");
+  if (!f?.walkId) return null;
+  const walk = store.decisionWalk(f.walkId);
+  return walk ? { id: f.walkId, walk } : null;
+}
+
+/**
+ * The Point by Point walkthrough currently open on the live (non-parked) mode stack, or null when Point by Point isn't
+ * open. Older saved reply walks stay in `walks` so `walk_reply` `go: "start"` can resume a named thread's own walk,
+ * never to hijack an active-walk lookup once the current walkthrough ends, is sent, or is left.
+ */
+export function openReplyWalk(store: ModeStore, now = Date.now()): { id: string; walk: ReplyWalk } | null {
+  const s = loadModes(store, now);
+  if (s.parked) return null;
+  const f = s.frames.find((x) => x.kind === "point_by_point");
+  if (!f?.walkId) return null;
+  const walk = store.replyWalk(f.walkId);
+  return walk ? { id: f.walkId, walk } : null;
 }

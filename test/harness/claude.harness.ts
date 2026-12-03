@@ -204,4 +204,17 @@ test("Claude Code: list, read, steer idle and busy, answer a question, continue 
     await until("the model to get it, saying it was set up earlier", () => mock.requests().some((r) => r.texts.some((x: string) => x.includes("Later words LATERONE") && x.includes("and confirmed it then."))), 60_000);
     term.stop();
   });
+
+  await t.test("stop: a headless Claude run is stopped early and an idle session is refused", async () => {
+    await until("it to be idle", async () => (await adapter.list()).find((x) => x.id === id)?.status !== "running", 60_000);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+    assert.deepEqual(await follow("stop-slow", "Slow work SLOW45 STOPCLAUDE"), { ok: true });
+    await until("the slow run to start", () => mock.saw("STOPCLAUDE"), 60_000);
+    await until("it to be running", async () => (await adapter.list()).find((x) => x.id === id)?.status === "running", 30_000);
+    const t0 = Date.now();
+    assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id } as Action, "stop-claude"), { ok: true });
+    await until("it to stop running", async () => (await adapter.list()).find((x) => x.id === id)?.status !== "running", 25_000);
+    assert.ok(Date.now() - t0 < 20_000, `stopped in ${Date.now() - t0} ms (expected well before SLOW45)`);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  });
 });

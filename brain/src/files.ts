@@ -70,6 +70,31 @@ export type Bucket = {
   }>;
 };
 
+/**
+ * `bucket` with its writes refused once `closed()` (the account is being deleted), and `drain()` to wait for those
+ * already under way: a request in flight when deletion starts (a reading's audio, a phone's log) can't put a file back
+ * after the wipe. Reads, lists and deletes pass straight through.
+ */
+export function fencedBucket<B extends Bucket>(bucket: B, closed: () => boolean): B & { drain(): Promise<void> } {
+  const pending = new Set<Promise<unknown>>();
+  const put = (...args: Parameters<B["put"]>) => {
+    if (closed()) return Promise.reject(new Error("this account is being deleted"));
+    const p = (bucket.put as (...a: unknown[]) => Promise<unknown>)(...args);
+    pending.add(p);
+    const done = () => void pending.delete(p);
+    p.then(done, done);
+    return p;
+  };
+  const drain = async () => {
+    while (pending.size) await Promise.allSettled([...pending]);
+  };
+  // Each method called on the binding itself: an R2 binding's methods need it as `this`.
+  const through = new Proxy(bucket, {
+    get: (b, name) => (name === "put" ? put : name === "drain" ? drain : typeof (b as any)[name] === "function" ? (b as any)[name].bind(b) : (b as any)[name]),
+  });
+  return through as B & { drain(): Promise<void> };
+}
+
 /** One user's files in the bucket, every key under `prefix` (`users/<Clerk user id>/`), so no path can leave it. */
 export function bucketFiles(bucket: Bucket, prefix: string, saveEveryMs = 15_000): Files {
   const key = (p: string) => {

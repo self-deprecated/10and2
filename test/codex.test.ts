@@ -947,3 +947,17 @@ test("an idle parent thread with an active subagent stays running with subagent 
   assert.equal((await adapter.report(parent)).progress, null);
   assert.ok(changes.some((ids) => ids.includes(parent)));
 });
+
+test("stop interrupts an active Codex turn and refuses an idle thread", async (t) => {
+  let id = "";
+  const { fake, adapter } = await setup(t, { before: (fake, cwd) => { id = fake.thread(cwd, { status: { type: "idle" } }).id; } });
+  assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  assert.equal((await adapter.execute({ kind: "stop", itemId: id }, "stop-idle")).ok, false);
+
+  const turn = fake.begin(id, "Long task");
+  await until(async () => (await adapter.list())[0]!.status === "running");
+  assert.equal(await adapter.check({ kind: "stop", itemId: id }), null);
+  assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id }, "stop-active"), { ok: true });
+  assert.deepEqual(fake.last("turn/interrupt"), { threadId: id, turnId: turn.id });
+  await until(async () => (await adapter.list())[0]!.status === "completed");
+});

@@ -31,7 +31,9 @@ export const GATE = {
     // Stage 2b's: Watching said and stopped by voice, a new call opening with news the app hasn't told, and Face ID's
     // lines by where the phone is (20 November).
     "engine-watching-one": 1, "engine-watching-four": 1, "engine-stop-one": 1, "engine-stop-both": 1, "engine-open-news-one": 1, "engine-open-news-four": 1,
-    "engine-faceid-screen": 1, "engine-faceid-ear": 1, "engine-faceid-locked": 1, "engine-faceid-car": 1, "engine-couldnt-see": 1 },
+    "engine-faceid-screen": 1, "engine-faceid-ear": 1, "engine-faceid-locked": 1, "engine-faceid-car": 1, "engine-couldnt-see": 1,
+    // Decisions & Thread Triage (2 December).
+    "decisions-fastlane": 1, "triage-commit": 1, "triage-hum-no-commit": 1 },
   demo: { "demo-brief": 1, "demo-open": 10, "demo-answer": 1, "demo-upload": 1, "demo-rundown": 1, "demo-tidy": 1, "demo-start": 1, "demo-facts": 1,
     // What a thread is for, more of it, and the user's own words for it noted (17 November).
     "demo-purpose": 1 },

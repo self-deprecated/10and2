@@ -767,3 +767,19 @@ test("a finished parent session with a busy or asking child subagent stays runni
   assert.equal(done.status, "completed");
   assert.equal((await h.adapter.report(parent)).progress, null);
 });
+
+test("stop aborts a busy OpenCode session and refuses an idle one", async (t) => {
+  const h = harness(t);
+  const id = h.db.finished(h.cwd);
+  const fake = await h.tui();
+  await h.adapter.start();
+  assert.match((await h.adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  assert.equal((await h.adapter.execute({ kind: "stop", itemId: id }, "stop-idle")).ok, false);
+
+  fake.state.status = { [id]: { type: "busy" } };
+  await h.adapter.list();
+  assert.equal(await h.adapter.check({ kind: "stop", itemId: id }), null);
+  assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: id }, "stop-busy"), { ok: true });
+  assert.equal(fake.writes().at(-1)?.path, `/session/${id}/abort`);
+  assert.equal((await h.adapter.list())[0]!.status, "completed");
+});

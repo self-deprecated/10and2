@@ -145,8 +145,11 @@ export function boardOf(waits: Wait[], items: WorkItem[], now: number, opts: Boa
   return made(ranked(waits, items, now, opts.offline ?? (() => false)), opts)?.state ?? null;
 }
 
-/** The phone's Live Activity that shows the board: its push token, and Apple's service for it. */
-export type Activity = { token: string; env: "sandbox" | "production"; at: number };
+/**
+ * The phone's Live Activity that shows the board: its push token, and Apple's service for it. `session`: the sign-in
+ * it was registered in (the cloud's; none on Lattice), so it's forgotten when that sign-in ends (`sessionEnded`).
+ */
+export type Activity = { token: string; env: "sandbox" | "production"; at: number; session?: string };
 /**
  * `urgent`: a new reply or question, which Apple delivers at once (priority 10); the rest may wait for a good moment.
  * `stays`: an `end`'s time on the lock screen after it, in ms (0: it goes at once).
@@ -240,11 +243,11 @@ export class Boards {
    * brain doesn't keep a board, or the phone is in the car (`car`: CarPlay's audio is on): it's never something to read
    * while driving, so the End there is as without one (a call-back rings, if it can).
    */
-  async register(token: string, env: "sandbox" | "production", car = false): Promise<BoardState | null> {
+  async register(token: string, env: "sandbox" | "production", car = false, session: string | null = null): Promise<BoardState | null> {
     if (!this.shows() || car) return null;
     const board = await this.board();
     if (!board) return null;
-    this.store.set(ACTIVITY_KEY, JSON.stringify({ token, env, at: this.clock.now() } satisfies Activity));
+    this.store.set(ACTIVITY_KEY, JSON.stringify({ token, env, at: this.clock.now(), ...(session ? { session } : {}) } satisfies Activity));
     this.save({ state: board.state, at: this.clock.now(), news: board.news, held: false });
     // No token in the log, nor any of it (the review of stage 5).
     this.log(`board: an activity to keep current (${env}): ${board.state.board.length} rows`);
@@ -262,6 +265,19 @@ export class Boards {
     this.timer = null;
     this.log("board: no activity to keep current");
     this.scheduled();
+  }
+
+  /**
+   * Sign-in session `session` ended (signed out, or revoked from another device): the activity it registered is
+   * forgotten, as its phone's rings are (ring.ts `sessionEnded`), so a lost phone's lock screen stops getting the board.
+   * One with no session goes at any end: only the cloud ends sessions, and its Worker gives every registration one now,
+   * so it's one registered before they were kept. Whether one was.
+   */
+  sessionEnded(session: string): boolean {
+    const had = this.activity();
+    if (!had || (had.session && had.session !== session)) return false;
+    this.forget();
+    return true;
   }
 
   /** When the board next wants a look, for the cloud's alarm: a change held back, or the refresh. Null without one. */

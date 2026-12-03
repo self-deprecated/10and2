@@ -185,7 +185,7 @@ const climbsAfterDescending = (link: string) => {
  * paths and inside `roots`: realpath would otherwise follow one committed in a project to `\\host\share` or an
  * automounted `/net/host` before containment is checked. A missing piece is left to realpath, which then fails.
  */
-function linksStayInside(path: string, roots: string[]): boolean {
+export function linksStayInside(path: string, roots: string[]): boolean {
   let at = path;
   for (let hops = 0; hops <= 40; hops++) {
     if (NETWORK_PATH.test(at)) return false;

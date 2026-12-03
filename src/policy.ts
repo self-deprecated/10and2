@@ -288,12 +288,12 @@ export function visible(policy: Policy, folder: string | null | undefined, platf
   return policy.projects.some((root) => key(p) === key(root) || key(p).startsWith(key(root.endsWith(sep) ? root : root + sep)));
 }
 
-/** Undoing a snooze or a settle is allowed wherever doing it is: a policy names only the five actions. */
-const UNDOES: Partial<Record<ActionKind, ActionKind>> = { unsnooze: "snooze", unsettle: "settle" };
+/** Actions allowed wherever another policy action is: a policy file names only the five top-level actions. */
+const IMPLIED: Partial<Record<ActionKind, ActionKind>> = { unsnooze: "snooze", unsettle: "settle", stop: "follow_up" };
 
 /** Whether an action is allowed: on this machine, and for `agent` when given (whose own list can only narrow it). */
 export function allows(policy: Policy, kind: ActionKind, agent?: Agent): boolean {
-  const k = UNDOES[kind] ?? kind;
+  const k = IMPLIED[kind] ?? kind;
   const own = agent ? policy.limits?.[agent]?.actions : undefined;
   return policy.actions.includes(k) && (!own || own.includes(k));
 }

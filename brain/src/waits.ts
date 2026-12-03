@@ -409,7 +409,7 @@ export class Waits {
         continue;
       }
       this.waits.set(w.conversationId, w);
-      this.log(`wait ${w.conversationId}: ${w.ready ? `still to call back (${w.ready})` : `waiting again for ${w.items.map((i) => i.handle).join(", ")}`}`);
+      this.log(`wait ${w.conversationId}: ${w.ready ? `still to call back (${w.ready})` : `waiting again for ${w.items.map((i) => i.itemId).join(", ")}`}`);
     }
   }
 
@@ -437,7 +437,7 @@ export class Waits {
     };
     this.waits.set(conversationId, w);
     this.save(w);
-    this.log(`wait ${conversationId}: waiting for ${watched.map((i) => i.handle).join(", ")}`);
+    this.log(`wait ${conversationId}: waiting for ${watched.map((i) => i.itemId).join(", ")}`);
     this.track("wait_started", { conversation_id: conversationId, threads: watched.length, patient: watched.some((i) => i.patient), via: w.auto ? "goodbye" : "wait_for" });
     this.notify();
     // Looked at once now: a reply that came between the follow-up and the wait (`since`) ends it with no report to come.
@@ -729,7 +729,7 @@ export class Waits {
         const settled = settle(it, item, w.startedAt, now, { ...life, watchMs: end - (it.startedAt ?? w.startedAt) });
         // A tests watch's pass mid-run (stage 3.10): the thread is still working, and that's the news.
         if (settled === null && greenNow.has(it.itemId)) {
-          this.log(`wait ${w.conversationId}: ${it.handle}'s tests pass while it's still working`);
+          this.log(`wait ${w.conversationId}: ${it.itemId}'s tests pass while it's still working`);
           return "finished";
         }
         // Its finished run's report not yet that run's: nothing is decided about it yet (stage 3.10).
@@ -791,7 +791,7 @@ export class Waits {
       w.readyAt = now;
       this.save(w);
       changed = true;
-      this.log(`wait ${w.conversationId}: ${w.replies.map((r) => `${r.handle} ${r.outcome}`).join(", ")}`);
+      this.log(`wait ${w.conversationId}: ${w.replies.map((r) => `${r.itemId} ${r.outcome}`).join(", ")}`);
       this.track("wait_ready", { conversation_id: w.conversationId, outcome: w.ready.replace(" ", "_"), wait_s: Math.round((now - w.startedAt) / 1000) });
     }
     if (changed) this.notify();
@@ -848,7 +848,7 @@ export class Waits {
     let changed = false;
     for (const { it, item, mid } of reads) {
       const rep = await this.adapter.report(it.itemId).catch((e) => {
-        this.log(`wait ${w.conversationId}: couldn't read ${it.handle}'s report (${describe(e)})`);
+        this.log(`wait ${w.conversationId}: couldn't read ${it.itemId}'s report (${describe(e)})`);
         return null;
       });
       if (mid) {
@@ -869,7 +869,7 @@ export class Waits {
         changed = true;
         continue;
       }
-      if (!fresh) this.log(`wait ${w.conversationId}: ${it.handle}'s last run's report ${!rep ? "couldn't be read" : rep.checksUnread ? "had checks its computer couldn't read" : "wasn't that run's"}; its test runs aren't known`);
+      if (!fresh) this.log(`wait ${w.conversationId}: ${it.itemId}'s last run's report ${!rep ? "couldn't be read" : rep.checksUnread ? "had checks its computer couldn't read" : "wasn't that run's"}; its test runs aren't known`);
       const ran = { checks: fresh ? (rep!.checks ?? null) : null, readable: fresh };
       got.ran.set(it.itemId, ran);
       it.read = { runAt, ...ran };

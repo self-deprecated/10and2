@@ -17,32 +17,45 @@ import { describe, realClock, Stuck, type Clock, type Timer } from "./util.ts";
 import { notBeforeAt, stillWorking, type Wait, type Waits } from "./waits.ts";
 import { validZone } from "./zone.ts";
 
-/** The phone's VoIP push token, and which of Apple's push services it's for (a development build's is the sandbox). */
-export type Phone = { token: string; env: "sandbox" | "production"; at: number };
+/** Push service environment for a registered phone: Apple's sandbox/production APNs, or Google's FCM on Android. */
+export type PhoneEnv = "sandbox" | "production" | "fcm";
+
+/** The phone's ring push token (Apple VoIP token or Android FCM token) and push service. */
+export type Phone = { token: string; env: PhoneEnv; at: number };
 
 /**
- * The account's phone, one per account, from one install (stage 2a item 6). `token` is the VoIP token, kept under that
- * name so an older brain reads the same record and rings as before; a phone with only notifications has none, and reads
- * as no phone there. `alertToken`: its notifications' token; `notifications`: the app's Notifications switch with iOS's
- * permission granted (iOS hands out an alert token even when it's denied). `tz` and `car`: its zone and whether a 10 & 2
- * call or hold was through CarPlay, kept for stage 3. `writes`: the app registers the write categories (quick replies
- * and Reply…, Fable's 4-K), as each registration of a build that does says; an older build's notifications keep the
- * categories it has (`REPLY`, `QUESTION_OPEN`), so they keep their Call back.
+ * The account's phone, one per account, from one install (stage 2a item 6). `token` is the ring token (VoIP on iOS,
+ * FCM on Android), kept under that name so an older brain reads the same record and rings as before; a phone with only
+ * notifications has none, and reads as no phone there. `alertToken`: its notifications' token; `notifications`: the
+ * app's Notifications switch with OS permission granted (iOS hands out an alert token even when it's denied). `tz` and
+ * `car`: its zone and whether a 10 & 2 call or hold was through CarPlay or Android Auto, kept for stage 3. `writes`:
+ * the app registers the write categories (quick replies and Reply…, Fable's 4-K), as each registration of a build that
+ * does says; an older build's notifications keep the categories it has (`REPLY`, `QUESTION_OPEN`), so they keep their
+ * Call back.
  */
 export type PhoneRecord = {
   token?: string;
-  env: "sandbox" | "production";
+  env: PhoneEnv;
   at: number;
   install?: string;
   alertToken?: string;
+  alertEnv?: "sandbox" | "production";
+  alertInstall?: string;
   notifications?: boolean;
   tz?: string;
   car?: boolean;
   writes?: boolean;
+  /**
+   * The sign-in session that registered it (`sid`, as the Worker verified it), and `alertSession`, the one that
+   * registered a kept iPhone's alerts: when a session ends, what it registered is forgotten (`sessionEnded`), since a
+   * phone signed out from elsewhere can't say so itself (FAB-MOB-4). None on Lattice, which has no sign-in.
+   */
+  session?: string;
+  alertSession?: string;
 };
 
 /** What `POST /api/phone` says: `install` is null from an older phone, which sends only its VoIP token. */
-export type PhoneInput = { install: string | null; env: "sandbox" | "production"; token?: string; alertToken?: string; notifications?: boolean; tz?: string; car?: boolean; writes?: boolean };
+export type PhoneInput = { install: string | null; env: PhoneEnv; token?: string; alertToken?: string; notifications?: boolean; tz?: string; car?: boolean; writes?: boolean; session?: string };
 
 /**
  * What one push asks the phone to show and start. A ring for a line in your rules (stage 3.4: example 11's escalation,
@@ -219,7 +232,7 @@ const TEST_KEY = "ring_test";
 
 const PHONE_KEY = "ring_phone";
 const CAR_KEY = "ring_car_at";
-const ENVS: readonly unknown[] = ["sandbox", "production"];
+const ENVS: readonly unknown[] = ["sandbox", "production", "fcm"];
 
 /**
  * The zone the phone last sent (its record's `tz`), if it's one this runtime knows, else null: where every time said or
@@ -246,6 +259,7 @@ export class Ringer {
   private readonly waits: Waits;
   private readonly store: Store;
   private readonly send: RingSend | null;
+  private readonly canSendEnv: (env: PhoneEnv) => boolean;
   private readonly log: (m: string) => void;
   private readonly track: Track;
   private readonly clock: Clock;
@@ -270,10 +284,11 @@ export class Ringer {
   private closed = false;
 
   /** Without `send` (a brain with no push key), a phone can register but nothing rings. `names`: Privacy's switch. */
-  constructor(deps: { waits: Waits; store: Store; send?: RingSend; log: (m: string) => void; track?: Track; clock?: Clock; names?: () => boolean }) {
+  constructor(deps: { waits: Waits; store: Store; send?: RingSend; canSend?: (env: PhoneEnv) => boolean; log: (m: string) => void; track?: Track; clock?: Clock; names?: () => boolean }) {
     this.waits = deps.waits;
     this.store = deps.store;
     this.send = deps.send ?? null;
+    this.canSendEnv = deps.canSend ?? (() => true);
     this.log = deps.log;
     this.track = deps.track ?? (() => {});
     this.clock = deps.clock ?? realClock;
@@ -310,9 +325,10 @@ export class Ringer {
     return p && typeof p.token === "string" ? (p as Phone) : null;
   }
 
-  /** Whether a wait that's over would ring now: this brain can push, and a phone registered. */
+  /** Whether a wait that's over would ring now: this brain can push to the registered phone's service. */
   canRing(): boolean {
-    return !!this.send && !!this.phone();
+    const p = this.phone();
+    return !!this.send && !!p && this.canSendEnv(p.env);
   }
 
   /** Whether this brain can ring a phone at all (a push key): Lattice can't, so the app offers no Call me back there. */
@@ -323,12 +339,13 @@ export class Ringer {
   /**
    * Calls the registered phone once with `TEST_RING`, `TEST_RING_IN_MS` from now, so the user hears how a call comes
    * through (their Focus, the car, AirPods) before relying on it. At most one each `TEST_RING_EVERY_MS`. The level isn't
-   * asked (Fable's topic 8: every level, never Commute's one a day). A refusal is tracked at once; a call, with Apple's
-   * answer, once it's sent (`tick`).
+   * asked (Fable's topic 8: every level, never Commute's one a day). A refusal is tracked at once; a call, with the push
+   * service's answer, once it's sent (`tick`).
    */
   test(now = this.clock.now()): TestRing {
     const last = this.tested()?.asked;
-    const result: TestRing = !this.send ? "unavailable" : !this.phone() ? "no phone" : last !== undefined && now >= last && now - last < TEST_RING_EVERY_MS ? "too soon" : "ringing";
+    const phone = this.phone();
+    const result: TestRing = !this.send || (phone && !this.canSendEnv(phone.env)) ? "unavailable" : !phone ? "no phone" : last !== undefined && now >= last && now - last < TEST_RING_EVERY_MS ? "too soon" : "ringing";
     if (result !== "ringing") {
       this.log(`ring test: ${result}`);
       this.track("ring_test", { result });
@@ -359,7 +376,7 @@ export class Ringer {
     if (t?.at === undefined || now < t.at) return;
     this.store.set(TEST_KEY, JSON.stringify({ asked: t.asked }));
     const phone = this.phone();
-    const result = !this.send || !phone ? "no phone" : await this.send(phone, TEST_RING).catch((e) => {
+    const result = !this.send || !phone || !this.canSendEnv(phone.env) ? "no phone" : await this.send(phone, TEST_RING).catch((e) => {
       this.log(`ring: couldn't ring (${describe(e)})`);
       return "failed" as const;
     });
@@ -382,11 +399,11 @@ export class Ringer {
   }
 
   /** The phone that rings, replacing any other: one per account for now (the one signed in last). An older phone's way. */
-  register(token: string, env: "sandbox" | "production") {
+  register(token: string, env: PhoneEnv) {
     const had = this.phone();
     if (had?.token === token && had.env === env && !this.record()?.install) return;
     this.keep({ token, env, at: this.clock.now() } satisfies Phone);
-    this.log(`ring: a phone can be rung (${env}, ${token.slice(0, 8)}…)`);
+    this.log(`ring: a phone can be rung (${env})`);
   }
 
   /**
@@ -400,8 +417,25 @@ export class Ringer {
     }
     const had = this.record();
     const now = this.clock.now();
-    const fresh = { ...(p.token ? { token: p.token } : {}), ...(p.alertToken ? { alertToken: p.alertToken } : {}), ...(p.notifications !== undefined ? { notifications: p.notifications } : {}), ...(p.tz ? { tz: p.tz } : {}), ...(p.car !== undefined ? { car: p.car } : {}), ...(p.writes !== undefined ? { writes: p.writes } : {}) };
-    const next: PhoneRecord = had?.install === p.install ? { ...had, env: p.env, at: now, ...fresh } : { env: p.env, at: now, install: p.install, ...fresh };
+    const fresh = { ...(p.token ? { token: p.token } : {}), ...(p.alertToken ? { alertToken: p.alertToken } : {}), ...(p.notifications !== undefined ? { notifications: p.notifications } : {}), ...(p.tz ? { tz: p.tz } : {}), ...(p.car !== undefined ? { car: p.car } : {}), ...(p.writes !== undefined && p.env !== "fcm" ? { writes: p.writes } : {}) };
+    const hadAlertEnv = had?.alertEnv ?? (had && had.env !== "fcm" ? had.env : undefined);
+    // An Android FCM phone registers only for ringing today (Android notifications aren't built yet). Preserve an
+    // existing iPhone's APNs alert registration (including `writes`) so opening Android on a two-phone account doesn't
+    // silence or downgrade iOS notifications.
+    const keptAlerts = p.env === "fcm" && !p.alertToken && had?.alertToken && hadAlertEnv
+      ? { alertToken: had.alertToken, alertEnv: hadAlertEnv, ...(had.alertInstall ?? had.install ? { alertInstall: had.alertInstall ?? had.install } : {}), ...(had.notifications !== undefined ? { notifications: had.notifications } : {}), ...(had.writes !== undefined ? { writes: had.writes } : {}), ...(had.alertSession ?? had.session ? { alertSession: had.alertSession ?? had.session } : {}) }
+      : {};
+    const next: PhoneRecord = had?.install === p.install
+      ? { ...had, env: p.env, at: now, ...fresh }
+      : { env: p.env, at: now, install: p.install, ...fresh, ...keptAlerts };
+    // The session of this registration, whatever an earlier one of this install's said (signed out and in again).
+    if (p.session) next.session = p.session;
+    else delete next.session;
+    if (p.env !== "fcm") {
+      delete next.alertEnv;
+      delete next.alertInstall;
+      delete next.alertSession;
+    }
     if (next.token === undefined) delete next.token;
     if (p.car === true) this.store.set(CAR_KEY, String(now));
     this.keep(next);
@@ -420,16 +454,44 @@ export class Ringer {
   forgetToken(install: string, kind: "voip" | "alert", token: string | null): boolean {
     const had = this.record();
     const has = kind === "voip" ? had?.token : had?.alertToken;
-    if (!had || had.install !== install || !has || (token !== null && has !== token)) return false;
+    const owner = kind === "alert" ? (had?.alertInstall ?? had?.install) : had?.install;
+    if (!had || owner !== install || !has || (token !== null && has !== token)) return false;
     const next: PhoneRecord = { ...had };
-    if (kind === "voip") delete next.token;
-    else {
+    if (kind === "voip") {
+      delete next.token;
+      if (next.alertToken && next.alertEnv) {
+        next.env = next.alertEnv;
+        if (next.alertInstall) next.install = next.alertInstall;
+        if (next.alertSession) next.session = next.alertSession;
+        else delete next.session;
+        delete next.alertEnv;
+        delete next.alertInstall;
+        delete next.alertSession;
+      }
+    } else {
       delete next.alertToken;
+      delete next.alertEnv;
+      delete next.alertInstall;
+      delete next.alertSession;
       next.notifications = false;
     }
     this.keep(next.token || next.alertToken ? next : null);
     this.log(`ring: phone ${install.slice(0, 8)}… forgot its ${kind === "voip" ? "VoIP" : "alert"} token`);
     return true;
+  }
+
+  /**
+   * Sign-in session `session` ended (signed out, or revoked from another device): the tokens it registered are
+   * forgotten, so a lost or shared phone stops getting this account's rings and notifications. Whether anything was.
+   */
+  sessionEnded(session: string): boolean {
+    let had = this.record();
+    let forgot = false;
+    const alertOwner = had?.alertInstall ?? had?.install;
+    if (had?.alertToken && alertOwner && (had.alertSession ?? had.session) === session) forgot = this.forgetToken(alertOwner, "alert", null);
+    had = this.record();
+    if (had?.token && had.install && had.session === session) forgot = this.forgetToken(had.install, "voip", null) || forgot;
+    return forgot;
   }
 
   /**
@@ -466,8 +528,14 @@ export class Ringer {
     if (had.token !== token) return;
     const next: PhoneRecord = { ...had };
     delete next.token;
+    if (next.alertEnv) {
+      next.env = next.alertEnv;
+      if (next.alertInstall) next.install = next.alertInstall;
+      delete next.alertEnv;
+      delete next.alertInstall;
+    }
     this.keep(next);
-    this.log("ring: Apple no longer takes the phone's VoIP token; forgotten, its notifications kept");
+    this.log("ring: push service no longer takes the phone's ring token; forgotten, its notifications kept");
   }
 
   /**
@@ -488,6 +556,8 @@ export class Ringer {
     if (!had || had.alertToken !== token) return;
     const next: PhoneRecord = { ...had };
     delete next.alertToken;
+    delete next.alertEnv;
+    delete next.alertInstall;
     next.notifications = false;
     this.keep(next.token ? next : null);
     this.log("ring: Apple no longer takes the phone's alert token; forgotten");
@@ -542,7 +612,7 @@ export class Ringer {
 
   /** Each ringable wait's time to ring, those already past included, before any backoff. */
   private times(now: number): number[] {
-    if (!this.send || !this.phone()) return [];
+    if (!this.canRing()) return [];
     // A conversation a phone is asking about is left out: the ask's end looks again (`holding`).
     const zone = this.record()?.tz;
     return this.waits.all().filter((w) => this.ringable(w, now)).map((w) => Math.max((w.readyAt ?? now) + RING_GRACE_MS, (this.asked.get(w.conversationId) ?? 0) + RING_GRACE_MS, this.later.get(w) ?? 0, notBeforeAt(w, zone) ?? 0));
@@ -564,7 +634,8 @@ export class Ringer {
 
   private async ring(now: number) {
     await this.sendTest(now);
-    if (!this.send || !this.phone()) return;
+    const send = this.send;
+    if (!send || !this.canRing()) return;
     for (const w of this.waits.all()) {
       // Each ring is awaited: a wait taken or replaced meanwhile isn't the conversation's any more, and is left alone.
       if (this.waits.get(w.conversationId) !== w || !this.ringable(w, now)) continue;
@@ -596,7 +667,7 @@ export class Ringer {
       const at = this.clock.now();
       if (this.waits.get(w.conversationId) !== w || !this.ringable(w, at) || this.early(w, at)) continue;
       const phone = this.phone();
-      if (!phone) return;
+      if (!phone || !this.canSendEnv(phone.env)) return;
       // Its marker (`rungAt`, how an older brain knows it rang) and its attempt rows in one transaction (§3's attempt): a
       // crash can't keep one without the other. With each of its facts rung for already, nothing is claimed or rung.
       const claimed = this.store.db.transaction(() => {
@@ -611,7 +682,7 @@ export class Ringer {
       w.rungAt = at;
       const caller = callerOf(w, this.names());
       const tries = this.retried.get(w) ?? 0;
-      const result = await this.send(phone, { caller, conversationId: w.conversationId }).catch((e) => {
+      const result = await send(phone, { caller, conversationId: w.conversationId }).catch((e) => {
         this.log(`ring: couldn't ring (${describe(e)})`);
         return tries < RING_RETRIES ? ("retry" as const) : ("failed" as const);
       });
@@ -626,7 +697,7 @@ export class Ringer {
         this.log(`ring ${w.conversationId}: not delivered; it's tried again`);
         continue;
       }
-      this.log(`ring ${w.conversationId}: ${caller}: ${result}`);
+      this.log(`ring ${w.conversationId}: ${result}`);
       this.channel?.rang(claimed ?? [], result, this.clock.now());
       this.track("ring_sent", { conversation_id: w.conversationId, result, env: phone.env, wait_s: Math.round((at - w.startedAt) / 1000) });
       if (result === "gone") this.forgetVoip(phone.token);
@@ -640,13 +711,13 @@ export class Ringer {
    */
   async call(into: string | { reachOut: string }, caller: string): Promise<"sent" | "gone" | "failed"> {
     const phone = this.phone();
-    if (!this.send || !phone) return "failed";
+    if (!this.send || !phone || !this.canSendEnv(phone.env)) return "failed";
     const push: Push = typeof into === "string" ? { caller, conversationId: into } : { caller, reachOut: into.reachOut };
     const result = await this.send(phone, push).catch((e) => {
       this.log(`ring: couldn't ring (${describe(e)})`);
       return "failed" as const;
     });
-    this.log(`ring ${push.conversationId ?? push.reachOut}: ${caller}: ${result}`);
+    this.log(`ring ${push.conversationId ?? push.reachOut}: ${result}`);
     if (result === "gone") this.forgetVoip(phone.token);
     return result;
   }

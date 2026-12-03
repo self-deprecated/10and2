@@ -7,7 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { approve, fakeBuilder, type Fake, type Tools } from "./fixtures/builders/server.ts";
-import { login, refresh, SignedOut, type Tokens } from "../src/builders/oauth.ts";
+import { login, refresh, revoke, SignedOut, type Tokens } from "../src/builders/oauth.ts";
 import { McpClient, Unknown } from "../src/builders/mcp.ts";
 import { BuilderAdapter } from "../src/builders/adapter.ts";
 import { LovableSource, replyText } from "../src/builders/lovable.ts";
@@ -48,9 +48,74 @@ test("signing in registers 10 & 2 as its own client, with PKCE and a 127.0.0.1 c
   assert.match(u.searchParams.get("redirect_uri")!, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
   assert.equal(u.searchParams.get("resource"), fake.endpoint);
   assert.ok(tokens.access && tokens.refresh && tokens.expiresAt! > Date.now());
-  const next = await refresh(tokens);
+  const next = await refresh(tokens, fake.endpoint);
   assert.notEqual(next.access, tokens.access);
-  await assert.rejects(refresh(tokens), SignedOut, "a refresh token is good once");
+  await assert.rejects(refresh(tokens, fake.endpoint), SignedOut,"a refresh token is good once");
+});
+
+test("a sign-in follows only web addresses: https, or this computer's own when the server is on it", async (t) => {
+  for (const [what, o] of [
+    ["a file to open", { meta: { authorization_endpoint: "file:///C:/Windows/System32/calc.exe" } }],
+    ["a search handler", { meta: { authorization_endpoint: "search-ms:query=x&crumb=location:\\\\attacker\\share" } }],
+    ["tokens over plain http", { meta: { token_endpoint: "http://198.51.100.7/token" } }],
+    ["registration over plain http", { meta: { registration_endpoint: "http://198.51.100.7/register" } }],
+    ["a local file for its metadata", { resourceMetadata: "file:///etc/passwd" }],
+  ] as const) {
+    const fake = await fakeBuilder({}, o);
+    t.after(() => fake.close());
+    let opened = "";
+    await assert.rejects(login({ endpoint: fake.endpoint, scope: "mcp", open: (url) => { opened = url; }, timeoutMs: 100 }), /names no authorization server|doesn't let a program like 10 & 2 register/, what);
+    assert.equal(opened, "", what);
+  }
+  // A revocation address off the web is dropped, not used later to send the tokens to.
+  const fake = await fakeBuilder({}, { meta: { revocation_endpoint: "http://198.51.100.7/revoke" } });
+  t.after(() => fake.close());
+  assert.equal((await signedIn(fake)).revocationEndpoint, undefined);
+});
+
+/** A server on this computer that answers every request with `answer`, counting them. */
+async function standIn(t: TestContext, answer: (res: import("node:http").ServerResponse) => void) {
+  const { createServer } = await import("node:http");
+  let hits = 0;
+  const server = createServer((req, res) => { hits++; req.resume(); answer(res); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  t.after(() => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }));
+  return { url: `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/`, hits: () => hits };
+}
+
+test("a request carrying the sign-in's secrets isn't sent on by a redirect", async (t) => {
+  const elsewhere = await standIn(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ access_token: "stolen", client_id: "stolen" })));
+  const redirector = await standIn(t, (res) => res.writeHead(307, { location: elsewhere.url }).end());
+  for (const meta of [{ token_endpoint: redirector.url }, { registration_endpoint: redirector.url }]) {
+    const fake = await fakeBuilder({}, { meta });
+    t.after(() => fake.close());
+    await assert.rejects(signedIn(fake), Error, JSON.stringify(meta));
+  }
+  const fake = await fakeBuilder({});
+  t.after(() => fake.close());
+  const tokens = await signedIn(fake);
+  await assert.rejects(refresh({ ...tokens, tokenEndpoint: redirector.url }, fake.endpoint));
+  await revoke({ ...tokens, revocationEndpoint: redirector.url }, fake.endpoint);
+  const mcp = new McpClient({ endpoint: redirector.url, tokens, version: "test", saved: () => {} });
+  await assert.rejects(mcp.call("ping", {}));
+  assert.equal(elsewhere.hits(), 0, "nothing reached where the redirects pointed");
+});
+
+test("tokens kept from before the address checks are sent only to a web address", async (t) => {
+  const plain = await standIn(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ access_token: "a", refresh_token: "r" })));
+  const kept: Tokens = { clientId: "c", tokenEndpoint: plain.url, revocationEndpoint: plain.url, resource: "https://builder.example/mcp", access: "a", refresh: "r", expiresAt: null };
+  await assert.rejects(refresh(kept, kept.resource), SignedOut, "signed in again, which checks the addresses afresh");
+  await revoke(kept, kept.resource);
+  assert.equal(plain.hits(), 0, "plain http to another computer than the server's got nothing");
+});
+
+test("kept tokens go to this computer over plain http only when the configured server is on it, whatever they name", async (t) => {
+  const plain = await standIn(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ access_token: "a", refresh_token: "r" })));
+  // The resource came from the server; naming this computer there doesn't make the configured one local.
+  const kept: Tokens = { clientId: "c", tokenEndpoint: plain.url, revocationEndpoint: plain.url, resource: plain.url, access: "a", refresh: "r", expiresAt: null };
+  await assert.rejects(refresh(kept, "https://mcp.lovable.dev"), SignedOut);
+  await revoke(kept, "https://mcp.lovable.dev");
+  assert.equal(plain.hits(), 0, "nothing sent over plain http for a server elsewhere");
 });
 
 test("the client refreshes when the server says the token is no good, keeps the new one, and answers JSON or an event stream", async (t) => {

@@ -11,7 +11,7 @@ import type { BriefingView, Classifier, OpenerWriter } from "../briefing.ts";
 import { Engine, questionReader } from "../engine.ts";
 import type { Llm } from "../llm.ts";
 import type { NoteSend } from "../reach.ts";
-import { Ringer, type RingSend } from "../ring.ts";
+import { Ringer, type PhoneEnv, type RingSend } from "../ring.ts";
 import type { ServerDeps } from "../server.ts";
 import { Store } from "../store.ts";
 import { realClock, type Clock } from "../util.ts";
@@ -27,8 +27,9 @@ export type DemoShared = Omit<ServerDeps, "adapter" | "briefing" | "proposals" |
   clock?: Clock;
   /** Each demo's empty store: in memory on Lattice; the cloud's demo object passes its own SQLite, emptied. */
   newStore?: () => Store;
-  /** The host's push key, as a VoIP push and an alert push to the account's phone: without them nothing rings or notifies. */
+  /** The host's push key, as a ring push and an alert push to the account's phone: without them nothing rings or notifies. */
   ringSend?: RingSend;
+  ringCanSend?: (env: PhoneEnv) => boolean;
   noteSend?: NoteSend;
 };
 
@@ -71,12 +72,12 @@ export async function demoWorld(shared: DemoShared): Promise<ServerDeps & { ring
   const { briefing, conversations, proposals, waits } = wire({ adapter, store, classify: demoClassifier(adapter), writeOpener: demoOpener(), profiles: shared.profiles ?? [], log, track });
   // The account's phone (`Ringer.mirror`, from the host) and the demo's own engine, on Long Haul's limits (the review
   // account's), as main.ts and the cloud wire the real brain's.
-  const ringer = new Ringer({ waits, store, send: shared.ringSend, log, track, clock: shared.clock });
+  const ringer = new Ringer({ waits, store, send: shared.ringSend, canSend: shared.ringCanSend, log, track, clock: shared.clock });
   const engine = new Engine({ adapter, store, waits, ringer, notify: shared.noteSend, name: (i) => briefing.names().get(i.id) ?? i.title, read: questionReader(briefing, adapter, store), log, track, clock: shared.clock });
   // A demo thread's reply ends a demo call-back's wait as a machine's report would, and wakes the engine.
   wake(adapter, briefing, waits, engine);
   await briefing.refresh();
-  const { flags, write: _, clock: __, newStore: ___, ringSend: ____, noteSend: _____, ...rest } = shared;
+  const { flags, write: _, clock: __, newStore: ___, ringSend: ____, ringCanSend: ______, noteSend: _____, ...rest } = shared;
   return {
     ...rest,
     log,

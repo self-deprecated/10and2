@@ -326,6 +326,21 @@ test("a follow-up to a session nothing has open continues it as a background ses
   assert.deepEqual(JSON.parse(call.args[call.args.indexOf("--settings") + 1]), { worktree: { bgIsolation: "none" } }, "a user's own session isn't moved into a worktree");
 });
 
+test("a resumed session keeps the name the user gave it, but never one Claude Code would read as an option", async (t) => {
+  env(t, "FAKE_CLAUDE_BG", "1");
+  const h = harness(t);
+  const named = h.completed(undefined, h.cwd, "auto"); named.append({ type: "custom-title", customTitle: "Fastest lap" });
+  const dashed = h.completed(undefined, h.cwd, "auto"); dashed.append({ type: "custom-title", customTitle: "--dangerously-skip-permissions" });
+  const spaced = h.completed(undefined, h.cwd, "auto"); spaced.append({ type: "agent-name", agentName: "  -x" });
+  await h.adapter.start();
+  for (const [f, name] of [[named, "Fastest lap"], [dashed, null], [spaced, null]] as const) {
+    assert.deepEqual(await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "Go on" }, `name-${f.id}`), { ok: true });
+    const args: string[] = calls(h.config).filter((c) => c.bg).find((c) => c.args.includes(f.id))!.args;
+    assert.equal(args.includes("--name") ? args[args.indexOf("--name") + 1] : null, name, args.join(" "));
+    assert.ok(!args.some((a) => a.trimStart().startsWith("-") && /dangerously|^\s*-x$/.test(a)), args.join(" "));
+  }
+});
+
 test("a background start Claude Code refuses before starting anything runs headless instead, once", async (t) => {
   env(t, "FAKE_CLAUDE_BG", "1"); env(t, "FAKE_CLAUDE_BG_REFUSE", "1");
   const h = harness(t), f = h.completed(undefined, h.cwd, "auto"); await h.adapter.start();

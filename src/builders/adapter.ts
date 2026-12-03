@@ -213,6 +213,7 @@ export class BuilderAdapter implements Adapter {
     const row = this.rows.get(action.itemId);
     if (!row || this.store.overlay(action.itemId).archived) return `That ${b.name} project isn't visible to 10 & 2.`;
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
+    if (action.kind === "stop") return `${b.name} doesn't let 10 & 2 stop a running turn. Stop it in ${b.name}.`;
     if (action.kind === "follow_up") return this.followUpRefusal(row, action.questionId);
     return null;
   }
@@ -237,6 +238,7 @@ export class BuilderAdapter implements Adapter {
     if (prior) return prior;
     const why = this.preflight(action);
     if (why) return { ok: false, error: why };
+    if (action.kind === "stop") return { ok: false, error: `${this.builder.name} doesn't let 10 & 2 stop a running turn. Stop it in ${this.builder.name}.` };
     if (action.kind !== "follow_up" && action.kind !== "start_work") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
       if (!receipt) return this.repeat(key, digest) ?? { ok: false, error: "That operation key was already used." };

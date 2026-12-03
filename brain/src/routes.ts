@@ -84,13 +84,17 @@ export const ROUTES: Route[] = [
   { method: "POST", path: "/internal/data/export", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/data/restore", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/data/reset", access: "internal", by: "brain", where: "cloud" },
+  { method: "GET", path: "/internal/devices/keep", access: "internal", by: "brain", where: "cloud" },
+  { method: "POST", path: "/internal/devices/keep", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/try-level", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/ops-account", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/labels", access: "internal", by: "brain", where: "cloud" },
+  { method: "POST", path: "/internal/session-ended", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/flag-work", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/close-active", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/analytics-consent", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/call-audio-off", access: "internal", by: "brain", where: "cloud" },
+  { method: "POST", path: "/internal/phone", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/data/tables", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/devices/add", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/credit", access: "internal", by: "brain", where: "cloud" },
@@ -98,6 +102,7 @@ export const ROUTES: Route[] = [
   { method: "POST", path: "/internal/plan", access: "internal", by: "brain", where: "cloud" },
   { method: "POST", path: "/internal/demo-usage", access: "internal", by: "brain", where: "cloud" },
   { method: "GET", path: "/internal/account", access: "internal", by: "brain", where: "cloud" },
+  { method: "GET", path: "/internal/staging", access: "internal", by: "brain", where: "cloud" },
   { method: "GET", path: "/internal/costs", access: "internal", by: "brain", where: "cloud" },
 
   // Webhooks, each by its signature.
@@ -286,6 +291,10 @@ export const ROUTES: Route[] = [
     idempotent: { key: "requestId" },
   },
   {
+    method: "POST", path: "/api/stop", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", requestId: REQUEST_ID }, ids: [body("id", "thread")],
+    idempotent: { key: "requestId" },
+  },
+  {
     method: "POST", path: "/api/reply", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", text: "Run it tonight.", requestId: REQUEST_ID }, ids: [body("id", "thread"), body("keptId", "kept"), body("messageId", "message", { with: { id: "<own:thread>" }, unused: "the brain quotes `quote`, never looks the message up" }),
       // A new thread's prompt with no project (`new:` and {"n":"iso00001"}), started where Drafts' picker says.
       body("placeId", "place", { with: { id: "new:eyJuIjoiaXNvMDAwMDEifQ", requestId: "<fresh>" } }),
@@ -381,6 +390,11 @@ export const ROUTES: Route[] = [
   {
     method: "POST", path: "/api/diagnostics/log", access: "signed_in", by: "brain", where: "both", body: { run: "phone-0123456789", from: 0, text: "one\ntwo" }, ids: [body("run", "run", { with: { from: 2 } })],
     idempotent: { key: "run and from: lines it has already are skipped" },
+  },
+  // A report the user wrote (Settings → Help → Report a problem): each send is another report, so it isn't idempotent.
+  {
+    method: "POST", path: "/api/diagnostics/report", access: "signed_in", by: "brain", where: "both", body: { text: "It said something wrong.", log: "phone-0123456789" },
+    ids: [body("log", "run", { unseen: "the report names the phone's log only when it's the caller's own; nothing answers which" })],
   },
   {
     method: "POST", path: "/api/diagnostics/reading-test", access: "signed_in", by: "brain", where: "both", body: { run: "test-0123456789", from: 0, text: "one\ntwo" }, ids: [body("run", "run", { with: { from: 2 } })],

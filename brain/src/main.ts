@@ -16,6 +16,8 @@ import { ELEVEN_READER } from "./models.ts";
 import { modelClassifier, modelOpener } from "./briefing.ts";
 import { modelBriefingWriter } from "./briefing-reading.ts";
 import { modelRouter, modelSplitter } from "./dictate-split.ts";
+import { modelDecisionExtractor } from "./decisions-extract.ts";
+import { modelTriageCluster } from "./triage.ts";
 import { modelTitler } from "./titles.ts";
 import { modelPurposer } from "./purposes.ts";
 import { modelJudge, modelReader, rulesAI } from "./reader.ts";
@@ -154,7 +156,8 @@ if (cfg.demo === "only") {
   }, 3600_000).unref();
   store.forgetReadings(Date.now() - READINGS_KEPT_MS);
   deps = { ...common, connectors, adapter, briefing, proposals, store, conversations, waits, hangups, flags: flagsIn("flags", store), refresh: () => briefing.refresh(), ringer, engine,
-    dictate: { route: modelRouter(spending("dictate_route"), cfg.openerModel), split: modelSplitter(spending("dictate_split"), cfg.openerModel) } };
+    dictate: { route: modelRouter(spending("dictate_route"), cfg.openerModel), split: modelSplitter(spending("dictate_split"), cfg.openerModel) },
+    decide: { extract: modelDecisionExtractor(spending("decision_extract"), cfg.openerModel), cluster: modelTriageCluster(spending("triage_cluster"), cfg.classifyModel) } };
   closeWork = () => adapter.close();
 }
 const server = startServer(cfg, deps, demo);

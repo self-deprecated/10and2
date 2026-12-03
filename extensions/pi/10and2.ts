@@ -158,6 +158,16 @@ export default function (pi: ExtensionAPI) {
 			q.answer(String(msg.value));
 			return reply({ type: "ack", delivered: "answer" });
 		}
+		if (msg?.type === "abort") {
+			if (!ctx) return reply({ type: "error", error: "no session" });
+			if (ctx.isIdle()) return reply({ type: "error", error: "idle" });
+			try {
+				ctx.abort();
+			} catch (e) {
+				return reply({ type: "error", error: String((e as Error)?.message ?? e) });
+			}
+			return reply({ type: "ack", delivered: "abort" });
+		}
 		reply({ type: "error", error: `unknown type ${msg?.type}` });
 	}
 

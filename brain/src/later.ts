@@ -377,10 +377,10 @@ export class Later {
   constructor(d: LaterDeps) {
     this.d = d;
     this.clock = d.clock ?? realClock;
-    d.adapter.watchLater?.((link, why) => void this.heard(link, why).catch((e) => d.log(`later: ${link.machine}: ${describe(e)}`)));
+    d.adapter.watchLater?.((link, why) => void this.heard(link, why).catch((e) => d.log(`later: a computer: ${describe(e)}`)));
     // A brain started again, or woken from hibernation with its links still up: a set that changed meanwhile goes now.
     queueMicrotask(() => {
-      for (const link of this.links()) if (link.linked()) void this.behind(link).catch((e) => d.log(`later: ${link.machine}: ${describe(e)}`));
+      for (const link of this.links()) if (link.linked()) void this.behind(link).catch((e) => d.log(`later: a computer: ${describe(e)}`));
     });
   }
 
@@ -571,7 +571,7 @@ export class Later {
       this.save(rule);
       write(rule);
     });
-    this.d.log(`later: ${id} set up ${c ? `for when ${c.after.handle} finishes` : `for ${iso(o.at)}`} (${targets.length} ${c ? "step" : "schedule"}${targets.length === 1 ? "" : "s"})`);
+    this.d.log(`later: ${id} set up ${c ? `for when ${c.after.itemId} finishes` : `for ${iso(o.at)}`} (${targets.length} ${c ? "step" : "schedule"}${targets.length === 1 ? "" : "s"})`);
     this.told();
     // A chain whose thread is on another computer is watched here (`judge`, at each report and link); nothing is handed
     // over until it has finished (at the yes already: met, and handed over below). Judged once now the rule is saved: a
@@ -699,12 +699,12 @@ export class Later {
     const set = this.setFor(link.machine, now);
     const answer = await link.set(this.nextSeq(now), set, now);
     if ("lost" in answer) {
-      this.d.log(`later: ${link.machine}: its set was lost on the wire; the reconnect's first set decides`);
+      this.d.log(`later: a computer's set was lost on the wire; the reconnect's first set decides`);
       return answer;
     }
     if ("refused" in answer) {
       this.setSync(link.machine, { hash: null, refused: { code: answer.refused, ...(answer.minutes !== undefined ? { minutes: answer.minutes } : {}), error: answer.error } });
-      this.d.log(`later: ${link.machine} refused its set (${answer.refused}): ${answer.error}`);
+      this.d.log(`later: a computer refused its set (${answer.refused}): ${answer.error}`);
       // Refused for its clock, a stopped one it never took is cancelled now, as one refused for its version is (Fable's
       // ruling on the review of 4-E): this link fires nothing until a set on it is applied, and any set from here on
       // leaves it out. (A stale `seq` says nothing of what it holds, so that waits.)
@@ -886,7 +886,7 @@ export class Later {
           next.step.armed = true;
           next.step.after.lastRunAt = t.done.after?.lastRunAt ?? null;
           next.step.cross = t.machine !== next.machine;
-          this.d.log(`later: ${next.id} armed: ${t.handle} has its message`);
+          this.d.log(`later: ${next.id} armed: ${t.id} has its message`);
           if (next.step.cross) {
             // Its last look, a minute before its watch ends, whether or not a judge can list the threads now.
             next.step.look = rule.until - LAST_LOOK_MS;
@@ -903,7 +903,7 @@ export class Later {
     }
     for (const machine of machines) {
       const link = this.links().find((l) => l.machine === machine);
-      if (link?.linked()) void this.sync(link).catch((e) => this.d.log(`later: ${machine}: ${describe(e)}`));
+      if (link?.linked()) void this.sync(link).catch((e) => this.d.log(`later: a computer: ${describe(e)}`));
     }
     if (watch) void this.judge().catch((e) => this.d.log(`later: chains: ${describe(e)}`));
   }
@@ -941,7 +941,7 @@ export class Later {
     }, this.now());
     rule.chain.tailed = this.now();
     this.save(rule);
-    this.d.log(`later: ${rule.id}: its call-back on ${handle} started (${rule.chain.tail})`);
+    this.d.log(`later: ${rule.id}: its call-back on ${itemId} started (${rule.chain.tail})`);
   }
 
   /** One judging at a time; one asked for meanwhile runs after it. */
@@ -1013,7 +1013,7 @@ export class Later {
           this.save(rule);
           looks = true;
         }
-        if (v === "unread") this.d.log(`later: ${t.id}: ${s.after.handle}'s reply couldn't be read${s.look ? `; looked at again at ${iso(s.look)}` : ""}`);
+        if (v === "unread") this.d.log(`later: ${t.id}: ${s.after.itemId}'s reply couldn't be read${s.look ? `; looked at again at ${iso(s.look)}` : ""}`);
         continue;
       }
       delete s.look;
@@ -1021,7 +1021,7 @@ export class Later {
       if (v === "met") {
         t.step!.met = now;
         machines.add(t.machine);
-        this.d.log(`later: ${t.id}: ${t.step!.after.handle} finished; handed over as due now`);
+        this.d.log(`later: ${t.id}: ${t.step!.after.itemId} finished; handed over as due now`);
       } else {
         this.over(rule, t, { state: "not_sent", at: now, code: v });
         news = true;
@@ -1156,7 +1156,7 @@ export class Later {
     const answers: Promise<unknown>[] = [];
     for (const machine of new Set(rule.targets.filter((t) => t.state !== "done").map((t) => t.machine))) {
       const link = this.links().find((l) => l.machine === machine);
-      if (link?.linked()) answers.push(this.sync(link).catch((e) => this.d.log(`later: ${machine}: ${describe(e)}`)));
+      if (link?.linked()) answers.push(this.sync(link).catch((e) => this.d.log(`later: a computer: ${describe(e)}`)));
     }
     this.told();
     return Promise.all(answers);

@@ -246,7 +246,7 @@ export class CodexAdapter implements Adapter {
   readonly name = "codex";
   /** It reads its threads' test runs (`Report.checks`, docs/launch/engine.md §11 stage 3.10). */
   readonly readsChecks = true;
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   readonly codexHome: string;
   readonly socketPath: string;
   private readonly opts: Options;
@@ -933,6 +933,10 @@ export class CodexAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.thread.cwd)) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && Number.isNaN(Date.parse(action.until))) return "That snooze time isn't valid.";
     if (action.kind === "follow_up") return this.connected() ? this.followUpRefusal(row) : NOT_CONNECTED;
+    if (action.kind === "stop") {
+      if (!this.connected()) return NOT_CONNECTED;
+      return row.thread.status.type === "active" ? null : "That session isn't running right now.";
+    }
     return null;
   }
   private followUpRefusal(row: Row): string | null {
@@ -962,7 +966,7 @@ export class CodexAdapter implements Adapter {
     if (earlier) return earlier;
     const why = this.preflight(action);
     if (why) return { ok: false, error: why };
-    if (action.kind !== "follow_up" && action.kind !== "start_work") {
+    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
       if (!receipt) return this.earlier(key, digest) ?? UNKNOWN;
       this.recompute();
@@ -977,10 +981,10 @@ export class CodexAdapter implements Adapter {
       }
     }
     if (!this.store.begin(key, digest)) return this.earlier(key, digest) ?? UNKNOWN;
-    this.own.add(messageIdFor(key));
+    if (action.kind !== "stop") this.own.add(messageIdFor(key));
     const run = (async (): Promise<Receipt> => {
       try {
-        return this.store.finish(key, action.kind === "start_work" ? await this.startWork(action, key) : await this.followUp(action, key));
+        return this.store.finish(key, action.kind === "start_work" ? await this.startWork(action, key) : action.kind === "stop" ? await this.stopThread(action.itemId) : await this.followUp(action, key));
       } catch (e) {
         this.opts.log(`codex: ${action.kind} failed (${(e as Error).message})`);
         return this.store.finish(key, e instanceof ConnectionError ? UNKNOWN : { ok: false, error: REFUSED });
@@ -994,6 +998,17 @@ export class CodexAdapter implements Adapter {
     const prior = this.store.operation(key);
     if (!prior) return null;
     return prior.hash !== digest ? { ok: false, error: REUSED } : prior.receipt ? JSON.parse(prior.receipt) : UNKNOWN;
+  }
+
+  private async stopThread(id: string): Promise<Receipt> {
+    const rpc = this.rpc!;
+    const timeout = this.opts.acceptanceTimeoutMs ?? 20_000;
+    const r: any = await rpc.request("thread/turns/list", { threadId: id, limit: 1, sortDirection: "desc", itemsView: "notLoaded" }, timeout);
+    const turn = (r?.data ?? [])[0] as Turn | undefined;
+    if (turn?.status !== "inProgress") return { ok: false, error: "That session isn't running right now." };
+    await rpc.request("turn/interrupt", { threadId: id, turnId: turn.id }, timeout);
+    this.touch(id);
+    return { ok: true };
   }
 
   private async followUp(action: Extract<Action, { kind: "follow_up" }>, key: string): Promise<Receipt> {

@@ -62,11 +62,20 @@ export async function runPiTurn(input: NodeJS.ReadableStream = process.stdin): P
       child = spawnCommand(command, [...prefix, ...turnArgs(turn)], { cwd: turn.cwd, stdio: ["pipe", "pipe", "ignore"], env }) as ChildProcessByStdio<Writable, Readable, null>;
     } catch { resolve(NOT_STARTED); return; }
     let started = false, done = false;
-    const end = () => { if (!done) { done = true; child.stdin.end(); } };
+    let killTimer: NodeJS.Timeout | undefined;
+    const end = () => { if (!done) { done = true; clearTimeout(killTimer); child.stdin.end(); } };
     const send = (o: object) => { if (!done) child.stdin.write(JSON.stringify(o) + "\n"); };
+    const abort = () => {
+      if (done) return;
+      try { send({ id: "abort", type: "abort" }); } catch { /* closing */ }
+      killTimer = setTimeout(() => { try { child.kill("SIGTERM"); } catch { /* gone */ } }, 3000);
+      killTimer.unref();
+    };
+    process.once("SIGTERM", abort);
+    process.once("SIGINT", abort);
     child.on("spawn", () => { started = true; });
-    child.on("error", () => { if (!started) resolve(NOT_STARTED); });
-    child.on("exit", (code) => resolve(code ?? 1));
+    child.on("error", () => { process.off("SIGTERM", abort); process.off("SIGINT", abort); clearTimeout(killTimer); if (!started) resolve(NOT_STARTED); });
+    child.on("exit", (code) => { process.off("SIGTERM", abort); process.off("SIGINT", abort); clearTimeout(killTimer); resolve(code ?? 1); });
     child.stdin.on("error", () => {});
     // Records are split on LF only: a JSON string may hold U+2028, which a line reader would split on.
     let buf = Buffer.alloc(0);

@@ -2,7 +2,8 @@
 //  - npm's registry at http://127.0.0.1:4873, serving the 10and2 tarballs in /pkgs; `latest` is the version named in
 //    /run/standin/latest (a scenario changes it to upgrade);
 //  - 10 & 2's cloud at https://10and2.selfdep.com (the connector's default address, pointed here in /etc/hosts, with a
-//    certificate made now): pairing approves at once with one credential, and the link (/connector) goes to
+//    certificate made now): pairing approves at once with one credential, `whoami` (/connector/me) names a made-up
+//    account for it, and the link (/connector) goes to
 //  - the real brain from the package under test (`10and2 brain run`), which accepts that credential and no other.
 // It writes /run/standin/ready once all three answer. Nothing calls a model: the brain's AI address is a closed port.
 import { execFileSync, spawn } from "node:child_process";
@@ -71,6 +72,11 @@ const cloud = https({ key: readFileSync(`${RUN}/key.pem`), cert: readFileSync("/
     return json(200, { deviceCode: "install-test", userCode: "TEST-CODE", verificationUrl: `https://${HOST}/connect?code=TEST-CODE`, expiresIn: 600, interval: 1 });
   }
   if (req.method === "POST" && req.url === "/connector/pair/poll") { log("cloud: approved"); return json(200, { status: "approved", credential }); }
+  if (req.method === "GET" && req.url === "/connector/me") {
+    const ok = req.headers.authorization === `Bearer ${credential}`;
+    log(`cloud: me${ok ? "" : " (wrong credential)"}`);
+    return ok ? json(200, { email: "driver@example.com", machine: "installtest" }) : json(401, { error: "sign_in" });
+  }
   if (req.method === "POST" && req.url === "/connector/revoke") {
     const ok = req.headers.authorization === `Bearer ${credential}`;
     log(`cloud: revoke${ok ? "" : " (wrong credential)"}`);

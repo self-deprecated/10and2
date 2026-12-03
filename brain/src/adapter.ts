@@ -61,6 +61,8 @@ export type WorkItem = {
    * (`g-…`, new each hold). Never answered by a follow-up: only `answerHold` lets it run. Absent from an older connector.
    */
   gate?: Gate;
+  /** Content-hash key into the adapter's project `icons` map (T3-style repo favicon discovery). Absent when none found. */
+  icon?: string;
 };
 
 /**
@@ -217,6 +219,8 @@ export type Action =
   | { kind: "unsnooze"; itemId: string }
   | { kind: "unsettle"; itemId: string }
   | { kind: "archive"; itemId: string }
+  /** Stops a running thread or session (interrupts its active run). */
+  | { kind: "stop"; itemId: string }
   /**
    * `title`: the brain's, made from the prompt (titles.ts). None: the work system names the thread (T3 Code's
    * `generateTitle`; Claude Code by itself). `model`: one of the place's `models` by its `id`, only to a connector whose
@@ -331,6 +335,8 @@ export interface Adapter {
   list(): Promise<WorkItem[]>;
   /** Where `start_work` can start something, as far as the system has said; none while it's unreachable. */
   places?(): Place[];
+  /** Discovered project icons keyed by `WorkItem.icon` hash (small verified raster data URIs). */
+  icons?(): Record<string, string>;
   report(id: string): Promise<Report>;
   /** Every finished run's reply, newest first, when the system keeps them. */
   replies?(id: string): Promise<PastReply[]>;

@@ -91,4 +91,17 @@ test("Gemini CLI: list, read, refuse an open session, continue a closed one, ref
     await sleep(500);
     assert.ok(mock.requests().some((r) => r.texts.some((x) => x.includes("GEMMODEL")) && r.path.includes(`/models/${chosen.id}:`)), `it ran on ${chosen.id}`);
   });
+
+  await t.test("stop: a running Gemini ACP session is cancelled early and an idle one is refused", async () => {
+    await until("it to be idle", async () => (await adapter.list()).find((i) => i.id === id)?.status !== "running", 60_000);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+    assert.deepEqual(await follow("stop-slow", "Slow work SLOW45 STOPGEM"), { ok: true });
+    await until("the slow run to start", () => mock.saw("STOPGEM"), 60_000);
+    await until("it to be running", async () => (await adapter.list()).find((i) => i.id === id)?.status === "running", 30_000);
+    const t0 = Date.now();
+    assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id } as Action, "stop-gem"), { ok: true });
+    await until("it to stop running", async () => (await adapter.list()).find((i) => i.id === id)?.status !== "running", 25_000);
+    assert.ok(Date.now() - t0 < 20_000, `stopped in ${Date.now() - t0} ms (expected well before SLOW45)`);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  });
 });

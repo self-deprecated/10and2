@@ -23,7 +23,8 @@ import type { LaunchProfile } from "../../src/contract.ts";
 import { has, home, inContainer, mockModel, project, sleep, until } from "./lib.ts";
 
 const skip = !inContainer || !has("t3") || !has("claude") ? "runs in the harness container (test/harness/run.sh)" : false;
-const PORT = 3773;
+// Dedicated port so running concurrently with t3.harness.ts (port 3773) in run.sh never collides.
+const PORT = 3774;
 const KEY = "sk-ant-mock-00000000000000000000000000";
 
 test("T3 Code's Claude thread: a force push on the list is held by the thread; Stop it keeps the remote; Let it run lands it", { skip, timeout: 480_000 }, async (t) => {

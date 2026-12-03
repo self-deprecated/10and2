@@ -12,7 +12,7 @@ export type Connection = { prefix: string; name: string; connected: boolean };
  * `rules`: what sends and starts set up for later may do here; `schedules`: what this computer holds for later, always
  * whole (docs/launch/engine.md §5; stage 4a). An older brain ignores both.
  */
-export type View = { items: WorkItem[]; places: Place[]; connections: Connection[]; refusals: Refusals; ceiling: LaunchProfile["runtimeMode"]; rules?: Rules; schedules?: Held[] };
+export type View = { items: WorkItem[]; places: Place[]; icons?: Record<string, string>; connections: Connection[]; refusals: Refusals; ceiling: LaunchProfile["runtimeMode"]; rules?: Rules; schedules?: Held[] };
 /** As `tenandtwo://work` carries it: each place's models named by `catalog`, a key into `catalogs` (`pack`). */
 export type Read = Omit<View, "places"> & { places: WirePlace[]; catalogs: Record<string, CodingModel[]>; rev: string; full: boolean; removed: string[] };
 
@@ -36,7 +36,7 @@ export function pack(places: Place[]): { places: WirePlace[]; catalogs: Record<s
  * The fields the brain's briefing diffs on, what a question waits on, and when you last wrote in it yourself (the
  * engine's stage 3.9: news you've seen is dropped, and Away ends); an updatedAt-only change means nothing to it.
  */
-const briefed = (i: WorkItem) => JSON.stringify([i.status, i.title, i.settled, i.snoozedUntil, i.pendingQuestion, i.questionId ?? null, i.questionKind ?? null, i.lastRunAt ?? null, i.group, i.parentId, i.visitedAt ?? null, i.typed ?? null]);
+const briefed = (i: WorkItem) => JSON.stringify([i.status, i.title, i.settled, i.snoozedUntil, i.pendingQuestion, i.questionId ?? null, i.questionKind ?? null, i.lastRunAt ?? null, i.group, i.parentId, i.visitedAt ?? null, i.typed ?? null, i.icon ?? null]);
 /** Places with their models: a change in any list is a change. */
 const rest = (v: View) => JSON.stringify([v.places, v.connections, v.refusals, v.ceiling, v.rules ?? null, v.schedules ?? null]);
 
@@ -47,6 +47,8 @@ export class Sent {
   rev: string | null = null;
   private items = new Map<string, WorkItem>();
   private others = "";
+  /** Icon hashes already sent on this link so delta reads only carry newly discovered icons. */
+  private sentIcons = new Set<string>();
   /** Ids the work systems said changed (a new reply can leave every listed field alone). */
   private touched = new Set<string>();
 
@@ -72,11 +74,23 @@ export class Sent {
     const now = new Map(v.items.map((i) => [i.id, i]));
     const items = delta ? v.items.filter((i) => this.touched.has(i.id) || JSON.stringify(this.items.get(i.id)) !== JSON.stringify(i)) : v.items;
     const removed = delta ? [...this.items.keys()].filter((id) => !now.has(id)) : [];
+    const referenced = new Set(v.items.map((i) => i.icon).filter((k): k is string => typeof k === "string" && k.length > 0));
+    if (!delta) this.sentIcons.clear();
+    const icons: Record<string, string> = {};
+    for (const key of referenced) {
+      const uri = v.icons?.[key];
+      if (!uri) continue;
+      if (!delta || !this.sentIcons.has(key)) {
+        icons[key] = uri;
+        this.sentIcons.add(key);
+      }
+    }
+    for (const key of [...this.sentIcons]) if (!referenced.has(key)) this.sentIcons.delete(key);
     this.items = now;
     this.others = rest(v);
     this.touched.clear();
     this.rev = `${this.prefix}-${++this.n}`;
-    return { rev: this.rev, full: !delta, items, removed, ...pack(v.places), connections: v.connections, refusals: v.refusals, ceiling: v.ceiling,
+    return { rev: this.rev, full: !delta, items, removed, ...pack(v.places), ...(Object.keys(icons).length ? { icons } : {}), connections: v.connections, refusals: v.refusals, ceiling: v.ceiling,
       ...(v.rules ? { rules: v.rules } : {}), ...(v.schedules ? { schedules: v.schedules } : {}) };
   }
 }

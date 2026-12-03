@@ -79,6 +79,10 @@ export function fakeOpenCode(dbPath: string, state: Partial<State> = {}) {
       }
       return send(204);
     }
+    if ((r = m(/^POST \/session\/([^/]+)\/abort$/))) {
+      delete s.status[r[1]!];
+      return send(200, true);
+    }
     if ((r = m(/^GET \/session\/([^/]+)\/message$/))) return send(200, []);
     if ((r = m(/^DELETE \/session\/([^/]+)$/))) return send(200, true);
     return send(404, { error: `fake has no ${req.method} ${path}` });

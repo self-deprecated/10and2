@@ -12,7 +12,7 @@ export type Claim = "sent" | "started" | "settled" | "snoozed" | "archived" | "k
 
 /** What a change carried out is, as a claim of it: a reply is "sent". */
 export const CLAIM_OF: Record<string, Claim> = {
-  follow_up: "sent", start_work: "started", settle: "settled", settle_subagents: "settled", snooze: "snoozed", archive: "archived",
+  follow_up: "sent", start_work: "started", settle: "settled", settle_subagents: "settled", snooze: "snoozed", archive: "archived", stop: "stopped",
 };
 
 /**

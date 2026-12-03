@@ -77,6 +77,12 @@ async function handle(m) {
     questions.delete(m.questionId); writeRegistry();
     return { type: "ack", id: m.id };
   }
+  if (m?.type === "abort") {
+    if (status === "idle" && !questions.size) return { type: "error", id: m.id, error: "idle" };
+    if (typeof session.abort !== "function") return { type: "error", id: m.id, error: "unsupported" };
+    await session.abort();
+    return { type: "ack", id: m.id };
+  }
   return { type: "error", id: m?.id, error: "unknown request" };
 }
 

@@ -58,7 +58,7 @@ export function modeFlags(mode: RuntimeMode): string[] | null {
 
 export class CursorAdapter implements Adapter {
   readonly name = "cursor";
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   readonly configDir: string;
   readonly dataDir: string;
   private readonly opts: Options;
@@ -276,7 +276,15 @@ export class CursorAdapter implements Adapter {
     if (!row) return "That chat isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
     if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row);
+    if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
+  }
+  private stopRefusal(id: string, row: Row): string | null {
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
+    if (row.item.status !== "running" && row.item.status !== "waiting") return "That chat isn't running right now.";
+    if (row.open) return "It's open in Cursor, where 10 & 2 can't stop it. Stop it there.";
+    return "10 & 2 can't stop that Cursor chat.";
   }
   private followUpRefusal(id: string, row: Row): string | null {
     if (this.store.run(id)) return "10 & 2 is already running that chat, or can't yet tell that its last run ended.";
@@ -299,11 +307,12 @@ export class CursorAdapter implements Adapter {
     if (prior) return prior;
     const why = this.preflight(action);
     if (why) return { ok: false, error: why };
-    if (action.kind !== "follow_up" && action.kind !== "start_work") {
+    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
       if (!receipt) return this.repeat(key, digest) ?? { ok: false, error: "That operation key was already used." };
       this.scan(); return receipt;
     }
+    if (action.kind === "stop") return this.tracked(this.stopChat(action.itemId, key, digest));
     if (action.kind === "follow_up") {
       if (!this.store.begin(key, digest, action.itemId)) return this.repeat(key, digest) ?? { ok: false, error: "10 & 2 is already running that chat." };
       return this.tracked(this.launch(action, key, action.itemId, this.rows.get(action.itemId)!.cwd));
@@ -318,6 +327,20 @@ export class CursorAdapter implements Adapter {
   private async tracked(pending: Promise<Receipt>): Promise<Receipt> {
     this.writes.add(pending);
     try { return await pending; } finally { this.writes.delete(pending); }
+  }
+
+  /** Stops a running Cursor chat started by 10 & 2. */
+  private async stopChat(id: string, key: string, digest: string): Promise<Receipt> {
+    if (!this.store.begin(key, digest)) return this.repeat(key, digest) ?? UNKNOWN;
+    const run = this.store.run(id);
+    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") {
+      try { process.kill(run.pid, process.platform === "win32" ? "SIGTERM" : "SIGINT"); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") return this.store.finish(key, { ok: false, error: "10 & 2 couldn't stop that Cursor chat." }); }
+      this.store.ended(id, run.pid);
+      this.scan();
+      return this.store.finish(key, { ok: true });
+    }
+    return this.store.finish(key, { ok: false, error: "That chat isn't running right now." });
   }
 
   /** New work: a chat made first (`cursor-agent create-chat`, no model call), so its id is known before anything runs. */
@@ -342,8 +365,10 @@ export class CursorAdapter implements Adapter {
   private async launch(action: Extract<Action, { kind: "start_work" | "follow_up" }>, key: string, id: string, cwd: string): Promise<Receipt> {
     const starting = action.kind === "start_work";
     const ceiling = ceilingFor(this.opts.policy, "cursor");
-    // A follow-up runs as the chat last ran, never above the ceiling; new work as its profile asks.
-    const mode: RuntimeMode = starting ? action.profile.runtimeMode : lower(chatSettings(join(this.chatsDir, bucketOf(cwd), id)).runtimeMode ?? ceiling, ceiling);
+    // A follow-up runs as the chat last ran, never above the ceiling; new work as its profile asks. A chat whose
+    // settings can't be read (none yet, or a Cursor release that keeps them differently) runs as Cursor's default, the
+    // least any run here has: the ceiling is the most it may have, not what it's known to have had.
+    const mode: RuntimeMode = starting ? action.profile.runtimeMode : lower(chatSettings(join(this.chatsDir, bucketOf(cwd), id)).runtimeMode ?? "auto-accept-edits", ceiling);
     const flags = modeFlags(mode) ?? [];
     const before = this.chats.get(id)?.projection.asks ?? 0;
     const args = runArgs({ id, flags, plan: starting && action.profile.interactionMode === "plan", model: starting ? action.model : undefined });

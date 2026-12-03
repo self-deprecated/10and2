@@ -110,7 +110,7 @@ export class OpenCodeAdapter implements Adapter {
   readonly name = "opencode";
   /** It reads its threads' test runs (`Report.checks`, docs/launch/engine.md §11 stage 3.10). */
   readonly readsChecks = true;
-  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle"] as const;
+  readonly actions = ["follow_up", "settle", "snooze", "archive", "start_work", "unsnooze", "unsettle", "stop"] as const;
   readonly dbPath: string;
   readonly liveDir: string;
   private readonly opts: Options;
@@ -477,6 +477,13 @@ export class OpenCodeAdapter implements Adapter {
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
     if (action.kind === "follow_up") return this.followUpRefusal(row);
+    if (action.kind === "stop") return this.stopRefusal(row);
+    return null;
+  }
+  private stopRefusal(row: Row): string | null {
+    if (row.item.status !== "running" && row.item.status !== "waiting") return "That session isn't running right now.";
+    if (row.runner) return "It's running in a one-off OpenCode run that 10 & 2 can't stop. Stop it in its terminal.";
+    if (row.unreachable || !row.holder) return UNREACHABLE;
     return null;
   }
   private followUpRefusal(row: Row): string | null {
@@ -513,7 +520,7 @@ export class OpenCodeAdapter implements Adapter {
       const p = this.rows.get(action.itemId)?.pending;
       if (p?.kind !== "question" || p.id !== action.questionId) return { ok: false, error: ANSWERED };
     }
-    if (action.kind !== "follow_up" && action.kind !== "start_work") {
+    if (action.kind !== "follow_up" && action.kind !== "start_work" && action.kind !== "stop") {
       const receipt = this.store.completeOverlay(key, digest, action.itemId, action.kind, new Date(this.now()).toISOString(), action.kind === "snooze" ? action.until : undefined);
       if (!receipt) return this.repeat(key, digest) ?? UNKNOWN;
       void this.safeScan(); return receipt;
@@ -522,6 +529,7 @@ export class OpenCodeAdapter implements Adapter {
     if (!this.store.begin(key, digest)) return this.repeat(key, digest) ?? UNKNOWN;
     if (action.kind === "start_work") return this.tracked(this.startWork(action, key));
     const row = this.rows.get(action.itemId)!;
+    if (action.kind === "stop") return this.tracked(this.abortSession(key, row, row.holder!));
     if (row.pending?.kind === "question") return this.tracked(this.answer(action, key, row.pending));
     if (row.holder) return this.tracked(this.message(action, key, row, row.holder));
     return this.tracked(this.continueInServe(action, key, row));
@@ -540,6 +548,16 @@ export class OpenCodeAdapter implements Adapter {
   /** A call's failure as a receipt: one that never reached OpenCode changed nothing; one lost on the way may have. */
   private failed(key: string, e: unknown, unreached = NOT_REACHED): Receipt {
     return this.finish(key, e instanceof CallError && !e.sent ? { ok: false, error: unreached } : UNKNOWN);
+  }
+
+  /** Stops a running OpenCode session (`POST /session/{id}/abort`). */
+  private async abortSession(key: string, row: Row, ep: Endpoint): Promise<Receipt> {
+    let r;
+    try { r = await call(ep, "POST", `/session/${encodeURIComponent(row.s.id)}/abort`, { directory: row.s.directory }); }
+    catch (e) { return this.failed(key, e); }
+    if (r.status >= 200 && r.status < 300) return this.finish(key, { ok: true });
+    if (r.status >= 400 && r.status < 500) return this.finish(key, { ok: false, error: "OpenCode couldn't stop that session." });
+    return this.finish(key, UNKNOWN);
   }
 
   /**

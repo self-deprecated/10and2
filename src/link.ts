@@ -176,8 +176,10 @@ export class Link {
     const ready = () => this.ready();
     const view = async (): Promise<View> => {
       const a = this.opts.adapter;
+      const items = await a.list();
+      const icons = a.icons();
       const schedules = this.opts.schedules?.view();
-      return { items: await a.list(), places: a.places(), connections: a.connections(), refusals: a.refusals(), ceiling: a.ceiling, rules: a.rules, ...(schedules ? { schedules } : {}) };
+      return { items, places: a.places(), ...(Object.keys(icons).length ? { icons } : {}), connections: a.connections(), refusals: a.refusals(), ceiling: a.ceiling, rules: a.rules, ...(schedules ? { schedules } : {}) };
     };
     /** Looks at the view, and tells the brain to read when something it cares about changed. */
     const check = async () => {

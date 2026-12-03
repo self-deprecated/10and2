@@ -516,3 +516,15 @@ test("an answer to Pi's question is never a person's message (sendLeftOut)", asy
   assert.equal(h.adapter.sendLeftOut(follow(s.id, "SQLite"), "answer"), true);
   assert.equal(h.adapter.sendLeftOut(follow(s.id, "SQLite"), "steer"), false);
 });
+
+test("stop sends abort to a busy open Pi session and refuses an idle one", async (t) => {
+  const h = harness(t), busy = h.completed(), idle = h.completed();
+  const lines = await h.live(busy.id, "busy");
+  await h.live(idle.id, "idle");
+  await h.adapter.start();
+  assert.match((await h.adapter.check({ kind: "stop", itemId: idle.id })) ?? "", /isn't running/);
+  assert.equal(await h.adapter.check({ kind: "stop", itemId: busy.id }), null);
+  assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: busy.id }, "stop-pi"), { ok: true });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].type, "abort");
+});

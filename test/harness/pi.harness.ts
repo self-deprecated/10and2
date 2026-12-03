@@ -158,4 +158,17 @@ test("Pi: list, read, steer idle and busy, answer a question, continue a closed 
     await until("the model to get it", () => mock.saw("Later words LATERONE"), 60_000);
     await until("its reply to be read", async () => (await adapter.report(id)).text === "ACK Later words LATERONE", 60_000);
   });
+
+  await t.test("stop: a running Pi session is aborted early and an idle one is refused", async () => {
+    await until("it to be idle", async () => (await adapter.list()).find((x) => x.id === id)?.status !== "running", 60_000);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+    assert.deepEqual(await follow("stop-slow", "Slow work SLOW45 STOPPI"), { ok: true });
+    await until("the slow turn to start", () => mock.saw("STOPPI"), 60_000);
+    await until("it to be running", async () => (await adapter.list()).find((x) => x.id === id)?.status === "running", 30_000);
+    const t0 = Date.now();
+    assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id } as Action, "stop-pi"), { ok: true });
+    await until("it to stop running", async () => (await adapter.list()).find((x) => x.id === id)?.status !== "running", 25_000);
+    assert.ok(Date.now() - t0 < 20_000, `stopped in ${Date.now() - t0} ms (expected well before SLOW45)`);
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  });
 });

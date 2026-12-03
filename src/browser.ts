@@ -4,9 +4,11 @@ import { spawnCommand, which } from "./command.ts";
 /**
  * What opens `url` here, or null. On Windows its own handler for a link (rundll32), run without a shell, so the `&` in
  * a URL is never read as a command; but not over SSH, which has no desktop: there each try opens nothing and leaves an
- * invisible "How do you want to open this?" (OpenWith.exe) running until it's ended.
+ * invisible "How do you want to open this?" (OpenWith.exe) running until it's ended. Only a web page: each opener
+ * would run a file, a share or another app's scheme just as readily.
  */
 export function opener(url: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string[] | null {
+  if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) return null;
   if (platform === "darwin") return ["open", url];
   if (platform === "linux") return ["xdg-open", url];
   if (platform === "win32" && !env.SSH_CONNECTION && !env.SSH_CLIENT) return ["rundll32", "url.dll,FileProtocolHandler", url];

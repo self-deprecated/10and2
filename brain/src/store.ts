@@ -16,8 +16,14 @@ import { isNotify, type ThreadNotify } from "./follow.ts";
 import { reasonText, type EndReason } from "./voice/endReason.ts";
 import type { CostRow } from "./spend.ts";
 import { parseBatch, type DictateBatch } from "./dictate-items.ts";
+import { markCardTold, parseDecisionWalk, type DecisionWalk, type MemberSnap } from "./decisions.ts";
 import { fromLegacyRundown, markChunkTold, markTold, parseReplyWalk, parseWalk, WALK_KEPT_MS, type ReplyWalk, type Walk } from "./walk.ts";
 export type { Walk, WalkScope } from "./walk.ts";
+
+/** Deep audit threads 10 & 2 started, and the threads each was given (`Store.noteAudit`). */
+const AUDITS_KEY = "audit_threads_v1";
+const AUDIT_KEPT_MS = 30 * 86_400_000;
+const AUDITS_MAX = 50;
 
 /** A `dictate_batches` row as a batch: only one that reads as one (`parseBatch`) under its own id and conversation, never another's. */
 function batchRow(r: { id: string; conversation_id?: string | null; batch: string }): DictateBatch | null {
@@ -80,7 +86,13 @@ export type Proposal = {
    * `confirm`: how the user must agree to it (proposals.ts `Level`); none (a proposal made before levels): the readback
    * heard, then a yes.
    */
-  fields: { message?: string; until?: string; /** The zone `until` was read in (stage 3.8): its lines say it there. */ tz?: string; draftId?: string; /** A Point by Point walkthrough whose bundled answers this sends (deleted once sent). */ walkId?: string; placeId?: string; place?: string; title?: string; profile?: LaunchProfile; model?: { id: string; name: string; said: boolean; provider?: string; /** The user named its provider. */ named?: boolean }; itemId?: string; target?: string; keptId?: string; /** Drafts' Send of several kept replies as one message (`/api/reply` with `parts`): each, claimed in its dictated batch before it goes (`claimBatchItem`). */ keptIds?: string[]; /** A tap on a question's own option (a notification's button): sent only while the thread asks it. */ questionId?: string; confirm?: "none" | "yes" | "readback" | "tap"; /** Carried out by the brain on the user's spoken yes (`VoiceSession.yesHeard`). */ heardYes?: boolean; /** The user's first answer to its readback was a yes or a keep (`VoiceSession.answered`). */ answered?: boolean; /** Stage 4b: set up for later, due then (ms), its readback's time read in `tz`. */ at?: number; /** Its card in Call mode (later-lines.ts `LaterCard`). */ card?: LaterCard; /** Commands that wait: a message for a thread holding a command, which stops it (its readback said so). */ held?: { matched: string; questionId: string }; /** Fable's 4-K: a write from a reply's notification (a quick reply, Reply…), the reach-out of the reply it answers: sent only while that reply is still the thread's latest. */ afterReply?: string; /** How the user agreed to a send (the Timeline's "how each send was approved"): a spoken yes, Send tapped, Face ID, or from a notification on the lock screen. */ approved?: Approved; /** Sent from a notification (`via: lock_screen`): an answer's button, a quick reply, Reply…, Send now. */ noted?: true; /** Not sent because its computer was offline (carryOut's refusal). */ offline?: true;
+  fields: { message?: string; until?: string; /** The zone `until` was read in (stage 3.8): its lines say it there. */ tz?: string; draftId?: string; /** A Point by Point walkthrough whose bundled answers this sends (deleted once sent). */ walkId?: string; placeId?: string; place?: string; title?: string; profile?: LaunchProfile; model?: { id: string; name: string; said: boolean; provider?: string; /** The user named its provider. */ named?: boolean }; itemId?: string; target?: string; keptId?: string; /** Drafts' Send of several kept replies as one message (`/api/reply` with `parts`): each, claimed in its dictated batch before it goes (`claimBatchItem`). */ keptIds?: string[]; /** A tap on a question's own option (a notification's button): sent only while the thread asks it. */ questionId?: string; confirm?: "none" | "yes" | "readback" | "tap"; /** Carried out by the brain on the user's spoken yes (`VoiceSession.yesHeard`). */ heardYes?: boolean; /** When `yesHeard` began carrying out the proposal (ms). */ heardYesAt?: number; /** The user's first answer to its readback was a yes or a keep (`VoiceSession.answered`). */ answered?: boolean; /** Stage 4b: set up for later, due then (ms), its readback's time read in `tz`. */ at?: number; /** Its card in Call mode (later-lines.ts `LaterCard`). */ card?: LaterCard; /** Commands that wait: a message for a thread holding a command, which stops it (its readback said so). */ held?: { matched: string; questionId: string }; /** Fable's 4-K: a write from a reply's notification (a quick reply, Reply…), the reach-out of the reply it answers: sent only while that reply is still the thread's latest. */ afterReply?: string; /** How the user agreed to a send (the Timeline's "how each send was approved"): a spoken yes, Send tapped, Face ID, or from a notification on the lock screen. */ approved?: Approved; /** Sent from a notification (`via: lock_screen`): an answer's button, a quick reply, Reply…, Send now. */ noted?: true; /** Not sent because its computer was offline (carryOut's refusal). */ offline?: true;
+    /** From a Decision Deck (decisions.ts): each thread as it was when decided; one that moved since is left alone at the yes or tap too. */
+    guard?: Record<string, MemberSnap>;
+    /** The Decision Deck whose commit this step is (voice/deck.ts): its pending step settles when this is carried out. */
+    deckWalkId?: string;
+    /** A deep audit thread's start (triage.ts `deepAuditPrompt`): the threads it's given, kept once it starts (`Store.noteAudit`). */
+    audit?: { threadIds: string[]; scope: string };
     /**
      * 4-J, a chain: the thread its first step waits for (its run at the readback, past which a clean finish is the
      * trigger), the time it mustn't go before, the steps after the first, its tail ("and call me when that's done") and
@@ -94,7 +106,7 @@ export type Proposal = {
    * thread's profile and model) unless it's optional, followed by `next` (or a clause break when null), with "the thread
    * called" allowed before the name where `named` says it starts. See `saysHead`.
    */
-  mustHear: { words: string[]; need: number; from: number; head?: string[]; named?: number; where?: string[]; clauses?: { words: string[]; optional: boolean }[]; next?: string | string[] | null; message?: string; sequence?: string[] }[];
+  mustHear: { words: string[]; need: number; from: number; head?: string[]; named?: number; where?: string[]; clauses?: { words: string[]; optional: boolean }[]; next?: string | string[] | null; message?: string; sequence?: string[]; said?: string }[];
   /** Offset into the conversation's assistant transcript when this proposal was made. */
   createdFrom: number;
   expiresAt: number;
@@ -149,6 +161,12 @@ export type KeptReply = {
   id: string; threadId: string; threadName: string; project: string; text: string; note: string | null; draftId: string | null; conversationId: string; keptAt: number;
   /** `faceid`: a send at Face ID every time (Privacy) not tapped in its call, kept so it isn't lost (engine.md §11, 2a item 12). */
   waiting?: "faceid";
+  /** A deep audit's start kept for Face ID (docs/launch/decisions.md): started read-only, and noted as an audit of these threads. */
+  audit?: { threadIds: string[]; scope: string };
+  /** A Decision Deck's answer to one open question, kept for Face ID: sent only while the thread still asks it. */
+  questionId?: string;
+  /** A Decision Deck's thread as it was decided on: one that moved since is left alone when it's sent. */
+  guard?: MemberSnap;
 };
 
 const SCHEMA = `
@@ -198,6 +216,7 @@ CREATE TABLE IF NOT EXISTS costs (
   reasoning INTEGER NOT NULL, seconds REAL NOT NULL, chars INTEGER NOT NULL, retries INTEGER NOT NULL, usd REAL NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS costs_by_day ON costs (day);
 CREATE TABLE IF NOT EXISTS kept_waiting (id TEXT PRIMARY KEY, waiting TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS kept_bound (id TEXT PRIMARY KEY, bound TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS observations (item_id TEXT PRIMARY KEY, obs TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, rule TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_notify (item_id TEXT PRIMARY KEY, notify TEXT NOT NULL, at INTEGER NOT NULL);
@@ -654,6 +673,61 @@ export class Store {
     const next = markChunkTold(w, chunkId);
     if (next !== w) this.saveReplyWalk(id, next, now);
   }
+  /** A Decision Deck (decisions.ts) by id, or null when missing or not one; it shares the `walks` table. */
+  decisionWalk(id: string): DecisionWalk | null {
+    const r = this.db.prepare("SELECT walk FROM walks WHERE id = ?").get(id) as { walk: string } | undefined;
+    return r ? parseDecisionWalk(r.walk) : null;
+  }
+  /** The newest deck untouched for less than `WALK_KEPT_MS` that `match` accepts (any, without it). */
+  activeDecisionWalk(match?: (w: DecisionWalk) => boolean, now = Date.now()): { id: string; walk: DecisionWalk; at: number } | null {
+    this.db.prepare("DELETE FROM walks WHERE at < ?").run(now - WALK_KEPT_MS);
+    const rows = this.db.prepare("SELECT id, walk, at FROM walks ORDER BY at DESC").all() as { id: string; walk: string; at: number }[];
+    for (const r of rows) {
+      const w = parseDecisionWalk(r.walk);
+      if (w && (!match || match(w))) return { id: r.id, walk: w, at: r.at };
+    }
+    return null;
+  }
+  saveDecisionWalk(id: string, walk: DecisionWalk, now = Date.now()) {
+    this.db.prepare("DELETE FROM walks WHERE at < ?").run(now - WALK_KEPT_MS);
+    this.db.prepare("INSERT INTO walks (id, walk, at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET walk = excluded.walk, at = excluded.at").run(id, JSON.stringify(walk), now);
+  }
+  /**
+   * A deep audit thread 10 & 2 started (docs/launch/decisions.md, Tier 2) and the threads it was given: only its reply's
+   * deck may change threads, and only these (`audit_threads_v1`, kept 30 days).
+   */
+  noteAudit(auditThreadId: string, threadIds: string[], startedAt = Date.now()) {
+    const all = this.audits();
+    for (const [k, v] of Object.entries(all)) if (v.startedAt < startedAt - AUDIT_KEPT_MS) delete all[k];
+    delete all[auditThreadId];
+    all[auditThreadId] = { threadIds: [...new Set(threadIds)], startedAt };
+    // The newest `AUDITS_MAX` only.
+    this.set(AUDITS_KEY, JSON.stringify(Object.fromEntries(Object.entries(all).sort((a, b) => a[1].startedAt - b[1].startedAt).slice(-AUDITS_MAX))));
+  }
+  /** The audit thread `itemId` was started as (in the last 30 days), or null for any other thread (whatever its reply says). */
+  auditOf(itemId: string, now = Date.now()): { threadIds: string[]; startedAt: number } | null {
+    const a = this.audits()[itemId];
+    return a && a.startedAt >= now - AUDIT_KEPT_MS ? a : null;
+  }
+  private audits(): Record<string, { threadIds: string[]; startedAt: number }> {
+    try {
+      const v = JSON.parse(this.get(AUDITS_KEY) ?? "{}");
+      const out: Record<string, { threadIds: string[]; startedAt: number }> = {};
+      for (const [k, a] of Object.entries(v && typeof v === "object" ? v as Record<string, any> : {})) {
+        if (a && Array.isArray(a.threadIds) && typeof a.startedAt === "number") out[k] = { threadIds: a.threadIds.filter((x: unknown): x is string => typeof x === "string"), startedAt: a.startedAt };
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+  /** The user has heard card `key` of deck `id` (delivery-gated via `whenSaid`). */
+  toldInDecisionWalk(id: string, key: string, now = Date.now()) {
+    const w = this.decisionWalk(id);
+    if (!w) return;
+    const next = markCardTold(w, key);
+    if (next !== w) this.saveDecisionWalk(id, next, now);
+  }
 
   // --- stars: the threads the user picked to follow in the car ---
   /** `seen`: the latest finished run and open question the user already knows about, so only later ones are news. */
@@ -854,6 +928,10 @@ export class Store {
       // columns, so a rollback still keeps replies (engine.md §11, Rollback).
       if (row.waiting) this.db.prepare("INSERT INTO kept_waiting (id, waiting) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET waiting = excluded.waiting").run(row.id, row.waiting);
       else this.db.prepare("DELETE FROM kept_waiting WHERE id = ?").run(row.id);
+      // What it's bound to (an audit's read-only start, a question, a deck's snapshot), a table of its own for the same reason.
+      const bound = { ...(row.audit ? { audit: row.audit } : {}), ...(row.questionId ? { questionId: row.questionId } : {}), ...(row.guard ? { guard: row.guard } : {}) };
+      if (Object.keys(bound).length) this.db.prepare("INSERT INTO kept_bound (id, bound) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET bound = excluded.bound").run(row.id, JSON.stringify(bound));
+      else this.db.prepare("DELETE FROM kept_bound WHERE id = ?").run(row.id);
     });
     return row;
   }
@@ -877,6 +955,7 @@ export class Store {
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM kept WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM kept_waiting WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM kept_bound WHERE id = ?").run(id);
     });
   }
 
@@ -1268,12 +1347,23 @@ function withCorrections(text: string, corrected: { said: string; note: string }
 }
 
 /** A kept reply with why it waits (`kept_waiting`), when it does. */
-const KEPT = "SELECT k.*, w.waiting AS waiting FROM kept k LEFT JOIN kept_waiting w ON w.id = k.id";
+const KEPT = "SELECT k.*, w.waiting AS waiting, b.bound AS bound FROM kept k LEFT JOIN kept_waiting w ON w.id = k.id LEFT JOIN kept_bound b ON b.id = k.id";
 
 const rowToKept = (r: any): KeptReply => ({
   id: r.id, threadId: r.thread_id, threadName: r.thread_name, project: r.project, text: r.text, note: r.note ?? null, draftId: r.draft_id ?? null,
-  conversationId: r.conversation_id, keptAt: r.kept_at, ...(r.waiting === "faceid" ? { waiting: "faceid" as const } : {}),
+  conversationId: r.conversation_id, keptAt: r.kept_at, ...(r.waiting === "faceid" ? { waiting: "faceid" as const } : {}), ...boundOf(r.bound),
 });
+
+function boundOf(raw: unknown): Pick<KeptReply, "audit" | "questionId" | "guard"> {
+  if (typeof raw !== "string") return {};
+  try {
+    const b = JSON.parse(raw);
+    const audit = b?.audit && Array.isArray(b.audit.threadIds) && typeof b.audit.scope === "string" ? { threadIds: b.audit.threadIds.filter((x: unknown): x is string => typeof x === "string"), scope: b.audit.scope } : null;
+    return { ...(audit ? { audit } : {}), ...(typeof b?.questionId === "string" ? { questionId: b.questionId } : {}), ...(b?.guard && typeof b.guard === "object" ? { guard: b.guard as MemberSnap } : {}) };
+  } catch {
+    return {};
+  }
+}
 
 function rowToProposal(r: any): Proposal {
   return {

@@ -1818,3 +1818,44 @@ test("T3Adapter: a thread with pendingBackgroundTasks stays running with its lat
     t3.close();
   }
 });
+
+test("T3Adapter: stop interrupts a running thread with holdQueue and refuses an idle one", async () => {
+  const commands: any[] = [];
+  const t3 = await fakeT3({
+    onRequest: (f, ws) => {
+      if (f.tag === "orchestration.subscribeShell") {
+        ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: {
+          projects: [{ id: "p1", title: "nix" }],
+          threads: [
+            thread("run1", { status: "running", activeRunId: "r-active" }),
+            thread("idle1", { status: "completed" }),
+          ],
+        } }] }));
+      } else if (f.tag === "orchestration.dispatchCommand") {
+        commands.push(f.payload);
+        exit(ws, f.id, { sequence: 9 });
+      }
+    },
+  });
+  const adapter = new T3Adapter({
+    baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {},
+    auth: { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} },
+  });
+  try {
+    await adapter.start();
+    assert.equal(await adapter.check({ kind: "stop", itemId: "run1" }), null);
+    assert.match((await adapter.check({ kind: "stop", itemId: "idle1" })) ?? "", /isn't running/);
+    assert.deepEqual(await adapter.execute({ kind: "stop", itemId: "run1" }, "stop-1"), { ok: true });
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].type, "run.interrupt");
+    assert.equal(commands[0].threadId, "run1");
+    assert.equal(commands[0].runId, "r-active");
+    assert.equal(commands[0].holdQueue, true);
+    const refused = await adapter.execute({ kind: "stop", itemId: "idle1" }, "stop-2");
+    assert.equal(refused.ok, false);
+    assert.equal(commands.length, 1);
+  } finally {
+    await adapter.close();
+    t3.close();
+  }
+});

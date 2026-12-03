@@ -155,10 +155,17 @@ export function saysHead(spoken: string[], head: string[], next: string | string
           continue;
         }
         while (mark(spoken[k])) k++;
-        if (spoken[k++] !== w) {
-          k = -1;
-          break;
+        if (spoken[k] === w) {
+          k++;
+          continue;
         }
+        // Speech-to-text may split a compound project name into two words: "in T3 Code" for "in t3code" (2 December, eval).
+        if (k + 1 < spoken.length && !mark(spoken[k]) && !mark(spoken[k + 1]) && `${spoken[k]}${spoken[k + 1]}` === w) {
+          k += 2;
+          continue;
+        }
+        k = -1;
+        break;
       }
       if (k >= 0) j = k;
       else if (clause >= 0) j = clause;

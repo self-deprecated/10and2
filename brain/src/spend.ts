@@ -44,7 +44,7 @@ export const SPEECH_PRICES_PER_1K_CHARS: Record<string, number> = { eleven_v4_tu
 export const SPEECH_CHARS_PER_MINUTE = 900;
 
 /** Every operation that pays the provider (cloud/src/costs.ts names the same, with how each is metered). */
-export const OPS = ["call", "backend", "speech", "voice_sample", "rewriter", "briefing_writer", "classifier", "opener", "titler", "purposer", "demo_writer", "rules_reader", "rules_judge", "dictate_route", "dictate_split"] as const;
+export const OPS = ["call", "backend", "speech", "voice_sample", "rewriter", "briefing_writer", "classifier", "opener", "titler", "purposer", "demo_writer", "rules_reader", "rules_judge", "dictate_route", "dictate_split", "decision_extract", "triage_cluster"] as const;
 export type Op = (typeof OPS)[number];
 
 /**
@@ -53,7 +53,7 @@ export type Op = (typeof OPS)[number];
  * rewritten for listening, a new thread's title and a purpose asked for in a call are waited on, and go without the
  * model past the budget.
  */
-export const BACKGROUND: readonly Op[] = ["classifier", "opener", "briefing_writer", "rewriter", "titler", "purposer", "rules_reader", "rules_judge", "dictate_route", "dictate_split"];
+export const BACKGROUND: readonly Op[] = ["classifier", "opener", "briefing_writer", "rewriter", "titler", "purposer", "rules_reader", "rules_judge", "dictate_route", "dictate_split", "decision_extract", "triage_cluster"];
 
 /** A model call's usage, as the provider reports it. */
 export type Spent = {
