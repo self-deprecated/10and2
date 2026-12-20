@@ -323,14 +323,17 @@ test("new work starts headless under a session id from its key, named, in the pl
   assert.deepEqual(await h.adapter.execute({ kind: "start_work", placeId: place, title, message: "Show the fastest lap", profile: build }, "start-1"), started);
   assert.equal(h.calls().filter((c) => c.args).length, 1);
 
-  await h.adapter.execute({ kind: "start_work", placeId: place, message: "Tidy the README", profile: build }, "start-untitled");
-  assert.deepEqual(h.calls().filter((c) => c.args)[1]!.args, ["--mode", "rpc", "--session-id", sessionForKey("start-untitled")]);
+  await h.finished(id);
+  const untitledId = sessionForKey("start-untitled");
+  const untitled = await h.adapter.execute({ kind: "start_work", placeId: place, message: "Tidy the README", profile: build }, "start-untitled");
+  assert.deepEqual(untitled, { ok: true, itemId: untitledId });
+  await h.finished(untitledId);
+  assert.deepEqual(h.calls().filter((c) => c.args)[1]?.args, ["--mode", "rpc", "--session-id", untitledId]);
   assert.equal(h.calls().filter((c) => c.name).length, 1, "untitled work isn't named");
   // It lists no models to 10 & 2 yet, so a start can't name one.
   assert.deepEqual(h.adapter.places()[0]!.models, []);
   assert.deepEqual(await h.adapter.execute({ kind: "start_work", placeId: place, message: "Go", profile: build, model: "anthropic/opus" }, "start-model"), { ok: false, error: "Pi can't start on a chosen model through 10 & 2 yet." });
   assert.equal(h.calls().filter((c) => c.args).length, 2);
-  await h.finished(id, sessionForKey("start-untitled"));
 });
 
 test("on Windows an open Pi is reached only through a pipe of the extension's own form, while its process is alive", (t) => {

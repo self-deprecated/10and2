@@ -34,9 +34,10 @@ export function harness(t: TestContext, opts: Opts = {}) {
   const old = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = agent;
   const logs: string[] = [], clock = { now: Date.now() };
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
-  // A headless turn starts two Nodes (the runner, then the fake Pi), several times slower on Windows.
+  // Starting both the runner and fake Pi can take seconds on Windows. Use PiAdapter's
+  // normal acceptance window unless the test is exercising a specific timeout.
   const options = { agentDir: agent, policy, db: join(root, "pi.db"), stateDir: join(root, "state"), piCommand: nodeCommand(fakePi), nodeBin, entryScript: runner, readCacheMs: 0,
-    now: () => clock.now, log: (s: string) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 3000 * SLOW, days: opts.days };
+    now: () => clock.now, log: (s: string) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs, days: opts.days };
   const adapter = new PiAdapter(options);
   const all = [adapter];
   const servers: { close(): void }[] = [];
@@ -93,10 +94,8 @@ export function harness(t: TestContext, opts: Opts = {}) {
   }
   // Acceptance precedes the detached runner's exit. On Windows the runner holds its
   // working folder open until it exits, even after Pi writes the last message.
-  const finished = (...ids: string[]) => until(async () => {
-    const rows = await adapter.list();
-    return ids.every((id) => rows.some((row) => row.id === id && row.status === "completed"));
-  });
+  const finished = (id: string) => until(async () =>
+    (await adapter.list()).some((row) => row.id === id && row.status === "completed"));
   const calls = (): any[] => { try { return readFileSync(join(agent, "calls.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l)); } catch { return []; } };
   t.after(async () => {
     for (const a of all) await a.close();
