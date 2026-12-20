@@ -185,7 +185,8 @@ test("through Codex's proxy, one that never answers the connection is given up o
   const logs: string[] = [];
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [dir], actions: [], maxRuntimeMode: "auto", claude: false, t3: false, codex: true, opencode: false, pi: false, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
   const adapter = new CodexAdapter({ policy, codexHome: join(dir, "home"), db: join(dir, "codex.db"), log: (m) => logs.push(m), autoStart: false,
-    transport: "proxy", codexCommand: [NODE, silent], connectTimeoutMs: 300 });
+    // Give the child time to start Node and write its pid before the handshake times out.
+    transport: "proxy", codexCommand: [NODE, silent], connectTimeoutMs: 1000 * SLOW });
   // Closed before its folder goes: Windows can't delete the database while it's open.
   t.after(async () => { await adapter.close(); removeDir(dir); });
   await adapter.start();
@@ -977,5 +978,6 @@ test("stop interrupts an active Codex turn and refuses an idle thread", async (t
   assert.equal(await adapter.check({ kind: "stop", itemId: id }), null);
   assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id }, "stop-active"), { ok: true });
   assert.deepEqual(fake.last("turn/interrupt"), { threadId: id, turnId: turn.id });
-  await until(async () => (await adapter.list())[0]!.status === "completed");
+  // The idle notification can arrive before the interrupted turn replaces the previous completed one.
+  await until(async () => (await adapter.list())[0]!.status === "cancelled");
 });

@@ -258,7 +258,7 @@ test("a session nothing has open is continued headless by the runner, in its own
   assert.equal(call.cwd, h.cwd);
   assert.equal(call.headless, "1");
   await until(async () => (await h.adapter.report(s.id)).text === "ACK Now add tests");
-  await until(async () => (await h.adapter.list()).find((i) => i.id === s.id)!.status === "completed");
+  await h.finished(s.id);
   assert.deepEqual(await h.adapter.execute(follow(s.id, "Now add tests"), "closed"), { ok: true });
   assert.equal(h.calls().filter((c) => c.args).length, 1, "the same key never runs twice");
 });
@@ -269,6 +269,7 @@ test("words starting with a slash stay words in a headless turn", async (t) => {
   const h = harness(t), s = h.completed(); await h.adapter.start();
   assert.deepEqual(await h.adapter.execute(follow(s.id, "/compact now"), "slash"), { ok: true });
   assert.equal(h.calls().find((c) => c.prompt)!.prompt, " /compact now");
+  await h.finished(s.id);
 });
 
 test("a headless turn with no evidence in the file is unknown and never repeated", async (t) => {
@@ -280,7 +281,8 @@ test("a headless turn with no evidence in the file is unknown and never repeated
   assert.deepEqual(await h.adapter.execute(follow(s.id, "Lost?"), "unknown"), first);
   await until(() => h.calls().some((c) => c.prompt));
   assert.equal(h.calls().filter((c) => c.args).length, 1);
-  // A restarted connector remembers it too.
+  // Once the runner is gone, the saved receipt alone must prevent a second send after a restart.
+  await h.finished(s.id);
   const again = h.reopen(); await again.start();
   assert.deepEqual(await again.execute(follow(s.id, "Lost?"), "unknown"), first);
 });
@@ -328,6 +330,7 @@ test("new work starts headless under a session id from its key, named, in the pl
   assert.deepEqual(h.adapter.places()[0]!.models, []);
   assert.deepEqual(await h.adapter.execute({ kind: "start_work", placeId: place, message: "Go", profile: build, model: "anthropic/opus" }, "start-model"), { ok: false, error: "Pi can't start on a chosen model through 10 & 2 yet." });
   assert.equal(h.calls().filter((c) => c.args).length, 2);
+  await h.finished(id, sessionForKey("start-untitled"));
 });
 
 test("on Windows an open Pi is reached only through a pipe of the extension's own form, while its process is alive", (t) => {

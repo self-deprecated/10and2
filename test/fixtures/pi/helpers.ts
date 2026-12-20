@@ -91,6 +91,12 @@ export function harness(t: TestContext, opts: Opts = {}) {
       prompt: null, questions: [], socket, piVersion: "1.5.1", updatedAt: new Date(clock.now).toISOString(), ...extra }));
     return lines;
   }
+  // Acceptance precedes the detached runner's exit. On Windows the runner holds its
+  // working folder open until it exits, even after Pi writes the last message.
+  const finished = (...ids: string[]) => until(async () => {
+    const rows = await adapter.list();
+    return ids.every((id) => rows.some((row) => row.id === id && row.status === "completed"));
+  });
   const calls = (): any[] => { try { return readFileSync(join(agent, "calls.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l)); } catch { return []; } };
   t.after(async () => {
     for (const a of all) await a.close();
@@ -99,6 +105,6 @@ export function harness(t: TestContext, opts: Opts = {}) {
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = old;
     await pause(40); removeDir(root);
   });
-  return { root, agent, cwd, adapter, policy, options, clock, logs, session, completed, live, socketFor, calls,
+  return { root, agent, cwd, adapter, policy, options, clock, logs, session, completed, live, socketFor, calls, finished,
     reopen: (more: Partial<Options> = {}) => { const a = new PiAdapter({ ...options, ...more }); all.push(a); return a; } };
 }

@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { TestContext } from "node:test";
 import { ClaudeAdapter, type Options } from "../../../src/claude/adapter.ts";
-import { procStart } from "../../../src/claude/registry.ts";
+import { procStart, readRegistry } from "../../../src/claude/registry.ts";
 import { projectFolder } from "../../../src/claude/transcript.ts";
 import type { Policy } from "../../../src/policy.ts";
 import { ipcPath, nodeCommand, removeDir, SLOW, WINDOWS } from "../platform.ts";
@@ -33,7 +33,17 @@ export function harness(t: TestContext, opts: { policy?: Partial<Policy>; accept
   const logs: string[] = [], clock = { now: Date.now() };
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "auto", claude: true, t3: false, codex: false, opencode: false, pi: false, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   const options = { configDir: config, policy, db: join(root, "db.sqlite"), stateDir: join(root, "state"), hookSocketPath: ipcPath(join(root, "state"), "hooks.sock"), claudeCommand: nodeCommand(fake), readCacheMs: 0, now: () => clock.now, log: (s: string) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 1000 * SLOW, ...opts.adapter };
-  const adapter = new ClaudeAdapter(options);
+  function open() {
+    const a = new ClaudeAdapter(options);
+    if (WINDOWS) {
+      // The registry fixture below names this Node process. Its identity is known even
+      // when tasklist times out on a busy runner. Look up actual children as usual.
+      const images = a["images"];
+      t.mock.method(a as any, "images", (pid: number) => pid === process.pid ? "node.exe" : images(pid));
+    }
+    return a;
+  }
+  const adapter = open();
   const all = [adapter];
   function transcript(id = randomUUID(), atCwd = cwd) {
     const dir = join(config, "projects", projectFolder(atCwd)!); mkdirSync(dir, { recursive: true });
@@ -71,5 +81,6 @@ export function harness(t: TestContext, opts: { policy?: Partial<Policy>; accept
     await pause(40); removeDir(root);
   });
   return { root, config, cwd, adapter, policy, options, clock, logs, transcript, completed, registry,
-    reopen: () => { const a = new ClaudeAdapter(options); all.push(a); return a; } };
+    readRegistry: () => readRegistry(config, undefined, adapter["images"]),
+    reopen: () => { const a = open(); all.push(a); return a; } };
 }

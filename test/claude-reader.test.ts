@@ -5,17 +5,21 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { uptime } from "node:os";
 import { Transcript, projectFolder, t3Cwd } from "../src/claude/transcript.ts";
-import { holderState, pidState, procStart, readRegistry, registrySnapshot, knownVersion, parsePsStart, darwinIdentity, parseTasklist, processImages, parseDarwinPs, listing } from "../src/claude/registry.ts";
+import { holderState, pidState, procStart, registrySnapshot, knownVersion, parsePsStart, darwinIdentity, parseTasklist, processImages, parseDarwinPs, listing } from "../src/claude/registry.ts";
 import { harness, until, pause } from "./fixtures/claude/helpers.ts";
 import { assertPrivate } from "./fixtures/platform.ts";
 
 test("registry validates process identity and refuses stale PID reuse", (t) => {
   const h = harness(t), id = randomUUID();
   h.registry(id, "busy");
-  assert.equal(readRegistry(h.config)[0]?.status, ["linux", "darwin", "win32"].includes(process.platform) ? "busy" : null);
+  assert.equal(h.readRegistry()[0]?.status, ["linux", "darwin", "win32"].includes(process.platform) ? "busy" : null);
+  // A failed Windows listing leaves the holder in place, without a verified status.
+  const [unverified] = registrySnapshot(h.config, undefined, "win32", () => undefined).live;
+  assert.equal(unverified?.verified, false);
+  assert.equal(unverified.status, null);
   // Windows tells a reused pid only by its image (below): this test process is node.exe, as a Claude Code can be.
   h.registry(id, "busy", { procStart: process.platform === "darwin" ? "darwin:0" : "0" });
-  assert.equal(readRegistry(h.config).length, ["linux", "darwin"].includes(process.platform) ? 0 : 1);
+  assert.equal(h.readRegistry().length, ["linux", "darwin"].includes(process.platform) ? 0 : 1);
 });
 
 test("on Windows a pid is Claude Code's by its image, from one tasklist that's listed again for a pid it hasn't seen", () => {
@@ -150,7 +154,7 @@ test("unknown registry versions and missing procStart block writes without guess
   assert.equal((await h.adapter.list())[0]?.pendingQuestion, false);
   assert.match((await h.adapter.check({ kind: "follow_up", itemId: f.id, message: "x" }))!, /terminal/);
   // macOS and Windows still know a Claude Code by its program (ps, tasklist); Linux needs its start.
-  h.registry(f.id, "busy", { procStart: null, procStartFt: null }); assert.equal(readRegistry(h.config)[0]?.status, ["darwin", "win32"].includes(process.platform) ? "busy" : null);
+  h.registry(f.id, "busy", { procStart: null, procStartFt: null }); assert.equal(h.readRegistry()[0]?.status, ["darwin", "win32"].includes(process.platform) ? "busy" : null);
 });
 
 test("partial JSONL and split UTF-8 are read only after the newline, and old bytes are not parsed again", (t) => {
