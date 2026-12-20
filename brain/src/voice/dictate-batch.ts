@@ -335,8 +335,8 @@ export async function dictateBatch(args: any, deps: ToolDeps, ctx: Ctx): Promise
         if (!want.has(i.index) || !undecided(i)) return i;
         const kept = i.keptId ? deps.store.keptReply(i.keptId) : null;
         // The copy in Drafts goes with it: a reply becomes a new thread's prompt there.
-        if (kept) deps.store.keepReply({ ...kept, threadId: placedTarget(kept.threadId, place.id) ?? newThreadTarget({ placeId: place.id, profile: null }), threadName: place.name, project: place.name });
-        return { ...i, kind: "new_thread" as const, placeId: place.id, placeName: place.name, threadId: null, threadName: null };
+        if (kept) deps.store.keepReply({ ...kept, threadId: placedTarget(kept.threadId, place.id) ?? newThreadTarget({ placeId: place.id, profile: null }), threadName: place.name, project: place.name, replyPrompt: undefined });
+        return { ...i, kind: "new_thread" as const, placeId: place.id, placeName: place.name, threadId: null, threadName: null, replyPrompt: undefined };
       });
       const moved = b.items.filter((i) => want.has(i.index));
       if (!moved.length) return { error: "Those have started already, or may have: nothing was moved. Say so." };
@@ -382,7 +382,7 @@ async function startFrom(deps: ToolDeps, ctx: Ctx, at: DictateBatch, queue: numb
     }
     const keptId = i.keptId;
     // Asked: `startSaid` checked the user's own words for these before the queue began.
-    const r = await deps.proposals.sendKept(ctx.conversationId, keptId, ctx.confirm, { project: null, profile: null, model: null, defaults: ctx.newThreadDefaults, asked: true });
+    const r = await deps.proposals.sendKept(ctx.conversationId, keptId, ctx.confirm, { project: null, profile: null, model: null, defaults: ctx.newThreadDefaults, batch: b.id });
     b = deps.store.dictateBatch(b.id) ?? b;
     // Started at once: it's no longer kept. Anything else (a readback, a yes, a tap, a refusal) is said first.
     if (!deps.store.keptReply(keptId)) {

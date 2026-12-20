@@ -42,9 +42,9 @@ export class CopilotSource implements Source {
   private get state() { return join(this.dir, "session-state"); }
   dirs(): string[] { return [this.dir, this.state, ...[...this.readers.values()].map((r) => r.dir)]; }
 
-  private read(id: string): (Found & { holders: number[] }) | null {
+  private read(id: string, purpose?: "setup"): (Found & { holders: number[] }) | null {
     const dir = join(this.state, id);
-    let s = this.readers.get(id);
+    let s = purpose === "setup" ? new CopilotSession(dir) : this.readers.get(id);
     if (!s) { s = new CopilotSession(dir); this.readers.set(id, s); }
     s.read();
     if (s.id !== id || !s.cwd) return null;
@@ -69,7 +69,7 @@ export class CopilotSource implements Source {
     for (const id of this.readers.keys()) if (!ids.includes(id)) this.readers.delete(id);
     return out;
   }
-  find(id: string): Found | null { return uuid.test(id) ? this.read(id) : null; }
+  find(id: string, purpose?: "setup"): Found | null { return uuid.test(id) ? this.read(id, purpose) : null; }
 
   open(found: Found[], own: Set<number>): Set<string> {
     const out = new Set<string>();

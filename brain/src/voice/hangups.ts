@@ -56,7 +56,7 @@ export class Hangups {
   close(sessionId: string) {
     if (this.trying.has(sessionId) || this.closed(sessionId)) return;
     this.trying.set(sessionId, { failures: 0, failedAt: null, timer: null });
-    void this.attempt(sessionId);
+    this.startAttempt(sessionId);
   }
 
   /**
@@ -99,6 +99,23 @@ export class Hangups {
     this.trying.clear();
   }
 
+  private readonly attempts = new Set<Promise<void>>();
+
+  private startAttempt(id: string) {
+    const work = this.attempt(id);
+    this.attempts.add(work);
+    void work.finally(() => this.attempts.delete(work));
+  }
+
+  pendingCount() {
+    return this.trying.size + this.confirmed.size;
+  }
+
+  /** Join current attempts without waiting for the next backoff. */
+  async drain() {
+    while (this.attempts.size) await Promise.allSettled(this.attempts);
+  }
+
   private async attempt(sessionId: string) {
     const t = this.trying.get(sessionId);
     if (!t) return;
@@ -114,7 +131,7 @@ export class Hangups {
       t.failures++;
       t.failedAt ??= Date.now();
       const delay = this.retryMs[Math.min(t.failures - 1, this.retryMs.length - 1)];
-      t.timer = setTimeout(() => void this.attempt(sessionId), delay);
+      t.timer = setTimeout(() => this.startAttempt(sessionId), delay);
       t.timer.unref();
       this.log(`voice ${sessionId}: HANG-UP FAILED (try ${t.failures}): ${describe(e)}. It may still be billing; trying again in ${Math.round(delay / 1000)} s`);
       const status = (e as { status?: unknown }).status;

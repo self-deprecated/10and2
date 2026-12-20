@@ -86,10 +86,10 @@ export class CursorChat {
   constructor(id: string, dir: string) { this.id = id; this.dir = dir; }
 
   /** Reads `meta.json` again and what's new in the transcript. */
-  read(dataDir: string): void {
+  read(dataDir: string, expectedCwd?: string): void {
     this.meta = readMeta(this.dir);
     const cwd = this.meta?.cwd;
-    if (!cwd) return;
+    if (!cwd || (expectedCwd !== undefined && (cwd !== expectedCwd || this.meta?.isSubagent))) return;
     if (!this.path) {
       for (const p of transcriptPaths(dataDir, cwd, this.id)) { try { closeSync(openSync(p, "r")); this.path = p; break; } catch { /* not there */ } }
       if (!this.path) return;

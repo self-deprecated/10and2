@@ -8,11 +8,11 @@
 // anything late can go. A set is applied in one synchronous transaction, and a row becomes `firing` only in the same
 // transaction as the Ledger's record of its dispatch, and only if it's still `waiting` (`Ledger.execute`'s `claim`).
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
-import type { Action, Receipt, WorkItem } from "./contract.ts";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { replyPromptOf, type Action, type Receipt, type WorkItem } from "./contract.ts";
 import { actionHash, type Ledger } from "./ledger.ts";
 import type { How, Local } from "./local.ts";
-import { allows, rulesOf, withinCeiling, type Policy } from "./policy.ts";
+import { ORG_REFUSAL, allows, ceilingRefusal, rulesOf, withinCeiling, type Policy } from "./policy.ts";
 import { actionOf, text } from "./protocol.ts";
 import { describe } from "./util.ts";
 
@@ -41,11 +41,11 @@ export type HeldState = "waiting" | "firing" | "sent" | "not_sent" | "missed" | 
  * Why, as a short code the brain picks its line by (Fable's 4-G), beside the words in `why`. At its time: `asleep` (this
  * computer saw itself sleep), `unreached` (awake, no link to 10 & 2), `busy` (the thread still on the run it was on at
  * the yes, or its subagents working), `app` (its work system not running here, named in `app`). The checks at firing:
- * `wrote`, `ran`, `asking`, `gone`, `settled`, `policy`, `ceiling`, `place`, `refused` (its work system's own refusal).
+ * `wrote`, `ran`, `asking`, `answered`, `gone`, `settled`, `policy`, `ceiling`, `place`, `refused` (its work system's own refusal).
  * A chain's trigger: `working` (it hadn't finished), `failed`, `stopped`, `asked`, `vanished`. A set's entry: `time`,
  * `full`, `invalid`, `conflict`, `version`.
  */
-export type Why = "asleep" | "unreached" | "busy" | "app" | "wrote" | "ran" | "asking" | "gone" | "settled" | "policy" | "ceiling" | "place" | "refused"
+export type Why = "asleep" | "unreached" | "busy" | "app" | "wrote" | "ran" | "asking" | "answered" | "gone" | "settled" | "org" | "policy" | "ceiling" | "place" | "refused"
   | "working" | "failed" | "stopped" | "asked" | "vanished" | "time" | "full" | "invalid" | "conflict" | "version";
 type Reason = { code: Why; why: string; app?: string };
 
@@ -101,6 +101,7 @@ type Extra = {
 };
 type Row = { id: string; v: number | null; device: string; hash: string; body: string; state: string; extra: Extra; set_at: number; done_at: number | null };
 type Verdict = Reason & { hold: boolean };
+type Checked = { after?: Extra["after"]; action?: Action };
 
 const iso = (v: unknown): v is string => typeof v === "string" && v.length <= 64 && Number.isFinite(Date.parse(v));
 const isoOrNull = (v: unknown) => v === null || iso(v);
@@ -136,7 +137,7 @@ export function policyRefusal(policy: Policy, a: Action): Reason | null {
   if (rules === "off") return { code: "policy", why: "This computer isn't set to send messages for later." };
   if (a.kind === "start_work" && rules !== "start") return { code: "policy", why: "This computer isn't set to start threads for later." };
   if (!allows(policy, a.kind)) return { code: "policy", why: `10 & 2 isn't allowed to ${a.kind === "start_work" ? "start new work" : "send messages"} on this computer.` };
-  if (a.kind === "start_work" && !withinCeiling(policy, a.profile)) return { code: "ceiling", why: "This computer doesn't allow that much access for a thread started later." };
+  if (a.kind === "start_work" && !withinCeiling(policy, a.profile)) return { code: "ceiling", why: ceilingRefusal(policy, a.profile) };
   return null;
 }
 
@@ -188,6 +189,11 @@ const STOPPED_SENDING: Receipt = { ok: false, unknown: true, error: "The connect
 export class Schedules {
   private readonly opts: Options;
   private readonly db: DatabaseSync;
+  /** The fixed queries for checks, reads and ticks. All values are bound on each use. */
+  private readonly rowQueries = new Map<string, StatementSync>();
+  private readonly anyRow: StatementSync;
+  private lastViewEmpty = true;
+  private readonly prune: StatementSync;
   private readonly now: () => number;
   private readonly log: (s: string) => void;
   private readonly listeners = new Set<() => void>();
@@ -200,6 +206,7 @@ export class Schedules {
   private lastBeat: number | null = null;
   private ticking = false;
   private again = false;
+  private soon: NodeJS.Immediate | null = null;
   private timer: NodeJS.Timeout | null = null;
   private beats: NodeJS.Timeout | null = null;
   private unwatch: (() => void) | null = null;
@@ -207,6 +214,8 @@ export class Schedules {
   constructor(opts: Options) {
     this.opts = opts;
     this.db = opts.ledger.handle;
+    this.anyRow = this.db.prepare("SELECT 1 FROM schedules LIMIT 1");
+    this.prune = this.db.prepare("DELETE FROM schedules WHERE done_at IS NOT NULL AND done_at < ?");
     this.now = opts.now ?? Date.now;
     this.log = opts.log ?? (() => {});
     const now = this.now();
@@ -220,7 +229,12 @@ export class Schedules {
   private changed() { for (const f of this.listeners) { try { f(); } catch (e) { this.log(`schedules: ${describe(e)}`); } } }
 
   private rows(where: string, ...args: (string | number)[]): Row[] {
-    return (this.db.prepare(`SELECT id, v, device, hash, body, state, extra, set_at, done_at FROM schedules WHERE ${where}`).all(...args) as any[])
+    let query = this.rowQueries.get(where);
+    if (!query) {
+      query = this.db.prepare(`SELECT id, v, device, hash, body, state, extra, set_at, done_at FROM schedules WHERE ${where}`);
+      this.rowQueries.set(where, query);
+    }
+    return (query.all(...args) as any[])
       .map((r) => ({ ...r, extra: (() => { try { return JSON.parse(r.extra) ?? {}; } catch { return {}; } })() }));
   }
   private row(id: string): Row | undefined { return this.rows("id = ?", id)[0]; }
@@ -228,9 +242,32 @@ export class Schedules {
     this.db.prepare(`UPDATE schedules SET state = ?, extra = ?${done ? ", done_at = ?" : ""} WHERE id = ?`).run(...[state, JSON.stringify(extra), ...(done ? [this.now()] : []), id]);
   }
 
+  // Only a fresh read can skip the ordered queries and DELETE. Check the whole table
+  // because the runner also prunes old pairings. A busy view goes straight to the full queries.
+  private empty(): boolean { return this.lastViewEmpty && !this.anyRow.get(); }
+
+  private orgRefusal(s: Schedule): Reason | null {
+    if (this.opts.local.orgRefusal(s.action, true) || ("after" in s.when && this.opts.local.threadBlocked(s.when.after.itemId))) {
+      return { code: "org", why: ORG_REFUSAL };
+    }
+    return null;
+  }
+
+  /** Don't let a queued action survive a prohibition and fire on a later relaxation. */
+  policyChanged() {
+    for (const row of this.rows("device = ? AND v = 1 AND state = 'waiting'", this.opts.device)) {
+      const org = this.orgRefusal(JSON.parse(row.body));
+      if (org) this.finish(row.id, "not_sent", org);
+    }
+    this.poke();
+  }
+
   /** Each row of this pairing, as the view reports it, oldest first. */
   view(): Held[] {
-    return this.rows("device = ? ORDER BY set_at, id", this.opts.device).map((r) => this.held(r));
+    if (this.empty()) return [];
+    const rows = this.rows("device = ? ORDER BY set_at, id", this.opts.device);
+    this.lastViewEmpty = rows.length === 0;
+    return rows.map((r) => this.held(r));
   }
 
   private held(r: Row): Held {
@@ -307,7 +344,7 @@ export class Schedules {
         const s = e.schedule;
         const hash = actionHash(s as unknown as Action);
         if (this.row(s.id)) { refuse({ code: "conflict", why: "That id was already used for something else." }); continue; }
-        const refusal = policyRefusal(this.opts.policy, s.action)
+        const refusal = this.orgRefusal(s) ?? policyRefusal(this.opts.policy, s.action)
           ?? (Date.parse(s.until) <= now ? { code: "time" as const, why: "Its time has passed." } : null)
           ?? (Date.parse(s.until) > now + MAX_AHEAD_MS ? { code: "time" as const, why: "It's more than 3 days ahead." } : null)
           ?? (count >= MAX_HELD ? { code: "full" as const, why: `This computer holds at most ${MAX_HELD} for later.` } : null);
@@ -355,11 +392,12 @@ export class Schedules {
   async tick(): Promise<void> {
     this.beat();
     if (this.ticking) { this.again = true; return; }
+    if (!this.timer && this.empty()) return;
     this.ticking = true;
     try {
       do {
         this.again = false;
-        this.db.prepare("DELETE FROM schedules WHERE done_at IS NOT NULL AND done_at < ?").run(this.now() - KEPT_MS);
+        this.prune.run(this.now() - KEPT_MS);
         const live = this.rows("device = ? AND v = 1 AND state IN ('waiting', 'firing') ORDER BY set_at, id", this.opts.device);
         for (const r of live) {
           if (this.inflight.has(r.id)) continue;
@@ -372,8 +410,12 @@ export class Schedules {
     }
   }
 
-  /** A look soon: a set applied, the link synced, a work system's change. */
-  poke() { if (this.beats) this.arm(0); }
+  /** A new set, link sync or burst of work changes needs one look after this turn. */
+  poke() {
+    if (!this.beats || this.soon) return;
+    this.soon = setImmediate(() => { this.soon = null; void this.tick(); });
+    this.soon.unref?.();
+  }
 
   private async step(id: string) {
     const r = this.row(id);
@@ -467,10 +509,10 @@ export class Schedules {
    * at the next look until its end) or why it's never sent (final), or null to send. `seen` gets the target as it is, a
    * chain's baseline.
    */
-  private async checks(s: Schedule, seen: { after?: Extra["after"] }): Promise<Verdict | null> {
+  private async checks(s: Schedule, seen: Checked): Promise<Verdict | null> {
     const local = this.opts.local;
     const a = s.action;
-    const policy = policyRefusal(this.opts.policy, a);
+    const policy = this.orgRefusal(s) ?? policyRefusal(this.opts.policy, a);
     if (policy) return { ...policy, hold: false };
     const target = a.kind === "start_work" ? a.placeId : (a as { itemId: string }).itemId;
     let ready: boolean;
@@ -491,12 +533,18 @@ export class Schedules {
       if (!g.running && !sameTime(item.lastRunAt, g.lastRunAt)) return { hold: false, code: "ran", why: "It ran again after this was set up." };
       // Holding a command at its time (Commands that wait; Fable's 4-H3): the words would stop it, so never sent.
       if (item.gate) return { hold: false, code: "asking", why: "It's asking something else now." };
-      // Sent now, the words would be taken as the answer to a question it didn't ask at the yes.
-      if (item.pendingQuestion && (item.questionId ?? null) !== g.questionId) return { hold: false, code: "asking", why: "It's asking something else now." };
+      // The guard is from the yes. A new question with no ID can't match an ordinary message's null.
+      if (item.pendingQuestion && (!g.questionId || item.questionId !== g.questionId || item.questionKind === "approval")) {
+        return { hold: false, code: "asking", why: "It's asking something else now." };
+      }
+      if (!item.pendingQuestion && g.questionId) return { hold: false, code: "answered", why: "It's no longer asking that question." };
       if (subagentsBusy(item, items, this.now())) return { hold: true, code: "busy", why: "Its subagents are still working." };
       seen.after = { lastRunAt: item.lastRunAt ?? null, questionId: item.pendingQuestion ? item.questionId ?? null : null };
+      // Bind the live prompt through Local's asynchronous checks and the adapter's last look.
+      // Keep the original action in the ledger so a restart recognizes the same operation.
+      seen.action = { ...a, replyPrompt: replyPromptOf(item) };
     }
-    const refused = await local.check(a);
+    const refused = await local.check(seen.action ?? a);
     return refused ? { hold: false, code: "refused", why: refused } : null;
   }
 
@@ -505,7 +553,7 @@ export class Schedules {
     const local = this.opts.local;
     let verdict: Verdict | null = null;
     let claimed: boolean | undefined;
-    const seen: { after?: Extra["after"] } = {};
+    const seen: Checked = {};
     const how: How = { scheduled: { agreedAt: s.guard.agreedAt, ...("at" in s.when ? { at: toIso(at) } : {}), zone: s.zone } };
     this.inflight.add(s.id);
     try {
@@ -513,7 +561,7 @@ export class Schedules {
         retrySafe: local.retrySafe(s.action),
         refuse: async () => { verdict = await this.checks(s, seen); return verdict ? { ok: false, error: verdict.why } : null; },
         claim: () => (claimed = this.claim(s.id, seen.after)),
-        execute: () => local.dispatch(s.action, s.id, how),
+        execute: () => local.dispatch(seen.action ?? s.action, s.id, how),
         leftOut: () => local.sendLeftOut(s.action, s.id),
       });
       // Stopped while its checks were awaited: nothing was sent or recorded.
@@ -579,7 +627,7 @@ export class Schedules {
     // What the Ledger would send again: a dispatch with no outcome, or one lost as it went, to a work system that dedupes.
     const resend = retrySafe && (state === "dispatching" || state === "unknown");
     if (resend) {
-      if (this.now() > Date.parse(s.until) || policyRefusal(this.opts.policy, s.action)) return this.outcome(s.id, STOPPED_SENDING);
+      if (this.now() > Date.parse(s.until) || this.orgRefusal(s) || policyRefusal(this.opts.policy, s.action)) return this.outcome(s.id, STOPPED_SENDING);
       if (!this.opts.gate()) return;
       if (!(() => { try { return local.ready(target); } catch { return false; } })()) return;
       const pre = await this.checks(s, {});
@@ -589,15 +637,16 @@ export class Schedules {
     }
     let verdict: Verdict | null = null;
     let claimed: boolean | undefined;
+    const seen: Checked = {};
     this.inflight.add(s.id);
     try {
       const receipt = await this.opts.ledger.execute(s.action, s.id, {
         retrySafe,
         ...(resend ? {
-          refuse: async () => { verdict = await this.checks(s, {}); return verdict ? { ok: false, error: verdict.why } : null; },
+          refuse: async () => { verdict = await this.checks(s, seen); return verdict ? { ok: false, error: verdict.why } : null; },
           claim: () => (claimed = this.reclaim(s.id)),
         } : {}),
-        execute: () => local.dispatch(s.action, s.id),
+        execute: () => local.dispatch(seen.action ?? s.action, s.id),
         leftOut: () => local.sendLeftOut(s.action, s.id),
       });
       // Left out of a set (Stop), or the link no longer synced, while the checks were awaited: as that set left it, or
@@ -618,18 +667,15 @@ export class Schedules {
     this.beats = setInterval(() => void this.tick(), TICK_MS);
     this.beats.unref?.();
     this.unwatch = this.opts.local.watch(() => this.poke());
-    this.arm(0);
+    this.poke();
   }
   stop() {
+    if (this.soon) clearImmediate(this.soon);
+    this.soon = null;
     if (this.beats) clearInterval(this.beats);
     if (this.timer) clearTimeout(this.timer);
     this.beats = this.timer = null;
     this.unwatch?.(); this.unwatch = null;
-  }
-  private arm(ms: number) {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => { this.timer = null; void this.tick(); }, Math.max(0, Math.min(ms, TICK_MS)));
-    this.timer.unref?.();
   }
   /** The next look: the soonest time a waiting one is due, at most a tick away. */
   private plan() {
@@ -639,7 +685,12 @@ export class Schedules {
       const s = JSON.parse(r.body) as Schedule;
       return "at" in s.when ? Date.parse(s.when.at) : s.when.notBefore ? Date.parse(s.when.notBefore) : Infinity;
     }).filter((t) => t > now).reduce((a, b) => Math.min(a, b), Infinity);
-    this.arm(Math.min(TICK_MS, next - now));
+    // The heartbeat already covers the next 15 seconds. Only an earlier deadline needs a timer.
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    if (next - now >= TICK_MS) return;
+    this.timer = setTimeout(() => { this.timer = null; void this.tick(); }, next - now);
+    this.timer.unref?.();
   }
 }
 

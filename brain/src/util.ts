@@ -38,12 +38,14 @@ export function limiter(n: number) {
   const waiting: (() => void)[] = [];
   return async <T>(f: () => Promise<T>): Promise<T> => {
     if (active >= n) await new Promise<void>((r) => waiting.push(r));
-    active++;
+    else active++;
     try {
       return await f();
     } finally {
-      active--;
-      waiting.shift()?.();
+      // Hand the slot straight to the waiter. A new caller can arrive before that promise resumes.
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
     }
   };
 }

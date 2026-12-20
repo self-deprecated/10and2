@@ -1,18 +1,27 @@
 // Spoken handles: the names the voice agent uses instead of IDs. A handle is the thread's own title, said aloud,
 // because that's what the user sees in T3; titles can repeat, so uniqueness and resolution are done in code.
 
+// A spoken handle can also include a project or machine with these symbols. Read them the same way everywhere.
+const spelledOut = (s: string) => s.replace(/→|->|=>/g, " to ").replaceAll("&", " and ")
+  .replace(/\b([a-z])(\+\+|#)(?![\p{L}\p{N}])/giu, (_, letter, suffix) => letter + (suffix === "#" ? " sharp" : " plus plus"))
+  .replace(/[*_`#[\]]/g, "");
+
 /** A title as it's said: "Driver iOS → TestFlight (Quartz)" becomes "Driver iOS to TestFlight, Quartz". */
 export function spokenTitle(title: string): string {
-  return title
-    .replace(/\s*(→|->|=>)\s*/g, " to ")
-    .replace(/\s*&\s*/g, " and ")
+  return spelledOut(title)
     .replace(/\s*\(([^)]*)\)/g, ", $1")
-    .replace(/[*_`#[\]\uE000]/g, "")
+    .replaceAll("\uE000", "")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-export const norm = (s: string) => s.toLowerCase().replace(/([ap])\.m\.(?=\W|$)/g, "$1m").replace(/(\d)(am|pm)\b/g, "$1 $2").replace(/\b(\d{1,2}):00(?=\s*(?:am|pm)\b)/g, "$1").replace(/[^a-z0-9]+/g, " ").trim();
+/** Keep accents, writing systems and the combining marks in a word. A spelling in decomposed Unicode is the same word. */
+export const norm = (s: string) => s.normalize("NFC").toLowerCase()
+  // speechTokens may already have split off the last period of “a.m.” as a sentence end.
+  .replace(/(?<!\p{L})([ap])\.m\.?(?=\W|$)/gu, "$1m").replace(/(\d)(am|pm)\b/g, "$1 $2")
+  // Zero padding belongs to the clock. In release numbers, 1.05 and 1.5 can be different releases.
+  .replace(/\b0?(\d{1,2})(?::(\d\d))?(?=\s*(?:am|pm)\b)/g, (_, hour, minute) => minute && minute !== "00" ? hour + " " + Number(minute) : hour)
+  .match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu)?.join(" ") ?? "";
 
 const STOP = new Set(
   "a an and the to of in on for with then that this these those it its is be by at from one ones thread threads please just".split(" "),
@@ -27,9 +36,8 @@ const UNITS = "zero one two three four five six seven eight nine ten eleven twel
 const TENS: Record<string, number> = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
 
 /**
- * Numbers said as words become digits: "thirteen" → 13, "twenty one" → 21. A lone "one" stays a word unless `one` is
- * set: people say "the noctalia one", so naming a thread keeps it, while checking a readback (where every word is the
- * readback's) reads it as 1.
+ * Numbers said as words become digits: "thirteen" → 13, "twenty one" → 21. Search can leave a lone "one"
+ * as filler. Names and readbacks use 1, handling “the noctalia one” separately from “release one”.
  */
 function digits(words: string[], one: boolean): string[] {
   const out: string[] = [];
@@ -41,7 +49,7 @@ function digits(words: string[], one: boolean): string[] {
       let n = u0 * 100;
       i++;
       if (words[i + 1] === "and") i++;
-      const t = TENS[words[i + 1]];
+      const t = Object.hasOwn(TENS, words[i + 1]) ? TENS[words[i + 1]] : 0;
       if (t) {
         n += t;
         i++;
@@ -52,18 +60,32 @@ function digits(words: string[], one: boolean): string[] {
         if (u >= 1) (n += u), i++;
       }
       out.push(String(n));
-    } else if (w in TENS) {
+    } else if (Object.hasOwn(TENS, w)) {
       const u = UNITS.indexOf(words[i + 1]);
       if (u >= 1 && u <= 9) i++;
       out.push(String(TENS[w] + (u >= 1 && u <= 9 ? u : 0)));
     } else if (UNITS.includes(w) && (one || w !== "one")) out.push(String(UNITS.indexOf(w)));
-    else out.push(/^0\d$/.test(w) ? String(Number(w)) : w);
+    else out.push(w);
   }
   return out;
 }
 
 /** The words of a name or of a request, with spoken numbers as digits: "Fix login in proj thirteen" → […, "proj", "13"]. */
 export const tokens = (s: string) => digits(norm(s).split(" ").filter(Boolean), false);
+
+/** Spoken versions use the same words as the written release: "v two point three" and "version 2.3" say "v2 3". */
+function heardWords(s: string): string[] {
+  // Keep a language name indivisible. A shortened "C compiler" can't stand for "C++ compiler".
+  const phrase = norm(s).replace(/\b([a-z]) (sharp|plus plus)\b/g, (_, letter, suffix: string) => letter + suffix.replace(" ", ""));
+  const words = digits(phrase.split(" ").filter(Boolean), true);
+  const out: string[] = [];
+  for (const [i, w] of words.entries()) {
+    if ((w === "point" || w === "dot") && /^v?\d+$/.test(out.at(-1) ?? "") && /^\d+$/.test(words[i + 1])) continue;
+    if (/^\d+$/.test(w) && /^(v|version)$/.test(out.at(-1) ?? "")) out[out.length - 1] = "v" + w;
+    else out.push(w);
+  }
+  return out;
+}
 
 /** Clause marks in speechTokens. Words are lowercase letters and digits only, so no word can equal a mark. */
 const BREAK = ".";
@@ -87,20 +109,20 @@ const START = ">";
 export function speechTokens(s: string): string[] {
   const out: string[] = [];
   // Utterances the voice model starts afresh are also separated where the transcript is recorded (VoiceSession).
-  for (const part of s.split(/([.?!:;]+(?=\s|$|["'”’)])|[.?!]+(?=[A-Z][a-z])|,(?=\s|$)|[–—]+|(?<=[\p{L}\p{N}])-+(?=\s|$)|(?<=\s)-+(?=\s)|\uE000)/u)) {
+  for (const part of spelledOut(s).split(/([.?!:;]+(?=\s|$|["'”’)])|[.?!]+(?=[A-Z][a-z])|[。！？；：]+|[，、]|,(?=\s|$)|[–—]+|(?<=[\p{L}\p{N}])-+(?=\s|$)|(?<=\s)-+(?=\s)|\uE000)/u)) {
     if (!part) continue;
     if (part === UTTERANCE) out.push(START);
-    else if (/^(?:[.?!:;]+|[-–—]+)$/.test(part)) out.push(BREAK);
-    else if (part === ",") out.push(COMMA);
-    else out.push(...digits(norm(part).split(" ").filter(Boolean), true));
+    else if (/^(?:[.?!:;。！？；：]+|[-–—]+)$/.test(part)) out.push(BREAK);
+    else if (/^[,，、]$/.test(part)) out.push(COMMA);
+    else out.push(...heardWords(part));
   }
   return out;
 }
 
 /**
  * A name as heard: its words, numbers as digits, no marks. The one key for "do these names sound the same": handles are
- * made unique under it, and the heard gate compares with it. Symbols and emoji aren't heard, so "Fix C++ compiler" and
- * "Fix C compiler" share a key, and get told apart in their handles instead.
+ * made unique under it, and the heard gate compares with it. Symbols without a spoken form and emoji aren't heard,
+ * so "Ship 🚀" and "Ship" share a key, and get told apart in their handles instead.
  */
 export const sayKey = (s: string) => speechTokens(s).filter((w) => !mark(w)).join(" ");
 
@@ -178,6 +200,14 @@ export function saysHead(spoken: string[], head: string[], next: string | string
     if (after === null) {
       // Only a real sentence end finishes the name; never the end of what's been said so far (the name may go on:
       // "Agent Reel" → "… Dashboard"), nor an utterance start. A comma does only before the readback's own question.
+      // The transcript sometimes puts a period before the project or machine. If it didn't match above,
+      // “Archive API. In billing.” can't count as omitting the project. A list can have a next title starting “In”.
+      if (spoken[j] === BREAK && (named === 1 || (named === undefined && where.length))) {
+        let k = j + 1;
+        while (mark(spoken[k])) k++;
+        if (spoken[k] === "in" || spoken[k] === "on" ||
+          (spoken[k] === "with" && /^(?:no|unknown)$/.test(spoken[k + 1]) && spoken[k + 2] === "project")) continue;
+      }
       if (spoken[j] === BREAK || (spoken[j] === COMMA && spoken[j + 1] === "shall")) return true;
       continue;
     }
@@ -205,9 +235,11 @@ function clauseAt(spoken: string[], at: number, words: string[]): number {
   return k;
 }
 
-/** The words that identify a name, as said (not stemmed). Numbers count, even one digit: "proj 2" is not "proj". */
+const significant = (w: string) => !STOP.has(w) && (w.length > 1 || !/^[a-z]$/.test(w));
+
+/** Search and briefing words. A single ideograph or digit can be the whole name. */
 export function wordsOf(s: string, one = false): string[] {
-  return [...new Set(digits(norm(s).split(" ").filter(Boolean), one).filter((w) => (w.length > 1 || /^\d$/.test(w)) && !STOP.has(w)))];
+  return [...new Set(digits(norm(s).split(" ").filter(Boolean), one).filter(significant))];
 }
 
 /** `wordsOf`, stemmed for comparing. Stem once only: stemming is not idempotent ("release" → "releas" → "rele"). */
@@ -257,7 +289,7 @@ export function tellsAbout(said: string, name: string, group: string, others: st
   // A thread named only by its project's words isn't said by "in <project>", which goes with another thread's name.
   const place = norm(group.split(",")[0] ?? "");
   if (place && keyWords(name, true).every((w) => project.has(w)) && !mentionsThread(` ${norm(said)} `.split(` in ${place} `).join(" "), name, others)) return false;
-  const tokens = digits(norm(said).split(" ").filter(Boolean), true).filter((w) => (w.length > 1 || /^\d$/.test(w)) && !STOP.has(w)).map(stem);
+  const tokens = digits(norm(said).split(" ").filter(Boolean), true).filter(significant).map(stem);
   // Where a name is said: the start of the run of words that has most of it, so "Fix login redirect … Update login
   // screen" finds each name where it is, not at the first "login".
   const at = (n: string) => {
@@ -284,6 +316,10 @@ export function tellsAbout(said: string, name: string, group: string, others: st
 /** Whether `said` names `name` the way the briefing's names are heard: most of its words (all, for up to three). */
 export function mentions(said: string, name: string): boolean {
   const words = keyWords(name, true);
+  if (!words.length) {
+    const key = sayKey(name);
+    return !!key && (" " + sayKey(said) + " ").includes(" " + key + " ");
+  }
   const heard = new Set(keyWords(said, true));
   const need = words.length <= 3 ? words.length : Math.ceil((words.length * 2) / 3);
   return words.filter((w) => heard.has(w)).length >= need;
@@ -297,17 +333,26 @@ export function uniqueHandles(items: Named[]): Map<string, string> {
   const byHandle = new Map<string, Named[]>();
   for (const it of items) {
     const k = sayKey(it.handle);
-    byHandle.set(k, [...(byHandle.get(k) ?? []), it]);
+    const bucket = byHandle.get(k);
+    if (bucket) bucket.push(it);
+    else byHandle.set(k, [it]);
   }
   const taken = new Set<string>();
+  const next = new Map<string, number>();
   for (const group of byHandle.values()) {
     for (const it of group) {
       let h = it.handle.trim() || it.title;
       if (group.length > 1) h = `${h} in ${it.group}`;
-      let n = 2;
       const base = h;
-      while (taken.has(sayKey(h))) h = `${base} ${n++}`;
-      taken.add(sayKey(h));
+      const key = sayKey(base);
+      let candidate = key;
+      let n = next.get(key) ?? 2;
+      while (taken.has(candidate)) {
+        h = `${base} ${n++}`;
+        candidate = sayKey(h);
+      }
+      if (candidate !== key) next.set(key, n);
+      taken.add(candidate);
       out.set(it.id, h);
     }
   }
@@ -328,8 +373,12 @@ export function withGroup(handle: string, group: string, mid = false): string {
 
 export type Resolution = { kind: "match"; item: Named } | { kind: "ambiguous"; options: Named[] } | { kind: "none" };
 
-/** A spoken name as compared exactly, numbers as digits: "the Fix login in proj two thread" → "fix login in proj 2". */
-export const nameKey = (spoken: string) => tokens(spoken).join(" ").replace(/^(the|a) /, "").replace(/ (thread|one)$/, "");
+/** A conversation alias. “Release one” is Release 1. Only a wrapper like “the noctalia one” drops “one”. */
+export function nameKey(spoken: string): string {
+  const key = sayKey(spokenTitle(spoken));
+  const filler = key.endsWith(" 1") && /^the .+ one$/.test(norm(spoken));
+  return (filler ? key.slice(0, -2) : key).replace(/^(the|a) /, "").replace(/ thread$/, "");
+}
 
 const exactly = (spoken: string, items: Named[]) => {
   const key = nameKey(spoken);
@@ -362,11 +411,99 @@ export function pick(spoken: string, open: Named[], settled: Named[], aliasId: s
   return s.kind === "match" ? { kind: "settled", item: s.item } : { kind: "none" };
 }
 
+/** Search can rank near misses. A change needs one name that accounts for *all* the words in the same order. */
+type Destination = Resolution | { kind: "settled"; item: Named } | { kind: "renamed"; item: Named };
+
+const choice = (options: Named[]): Resolution => options.length === 0 ? { kind: "none" }
+  : options.length === 1 ? { kind: "match", item: options[0] } : { kind: "ambiguous", options: options.slice(0, 3) };
+
+// A shortened title can leave words out. It can't borrow words from the project or a number from the middle
+// of a different version (“release 2” for “release 3.2”), reverse a migration, or turn “cache” into “caches”.
+function shortened(query: string, title: string): boolean {
+  if (!query || !title) return false;
+  if (query === title) return true;
+  const words = query.split(" ");
+  if (!words.some((w) => !STOP.has(w))) return false;
+  const parts = title.split(" ");
+  const number = (w: string) => /\p{N}/u.test(w);
+  if (words.some(number) && words.filter(number).join(" ") !== parts.filter(number).join(" ")) return false;
+  // A trailing number alone can be the entire difference between two names ("Clean cache beta" and
+  // "Clean cache beta 2"). A shorter topic like "cache" can still find the thread if it's unique.
+  if (title.startsWith(query + " ") && /^v?\d+(?: \d+)*$/.test(title.slice(query.length + 1))) return false;
+  if ((" " + title + " ").includes(" " + query + " ")) return true;
+  let at = 0;
+  for (const w of parts) {
+    if (w === words[at]) {
+      if (++at === words.length) return true;
+    } else if (at && /^(?:to|from|into|on|in|not|no|without)$/.test(w)) return false;
+  }
+  return false;
+}
+
+/**
+ * An action's destination. The entire title or assigned handle wins over a shorter reference. An explicit
+ * project or machine qualifies a title, never fills gaps in it. “Fix login on Quartz” works even if the
+ * actual handle says “Fix login in expo, on Quartz”. No score, stemming, or arbitrary tie-break.
+ *
+ * A remembered ID may be gone, renamed, or share its former name with somebody else. Never transfer its
+ * name to another ID. A rename can still be used with a fresh readback of its current name.
+ */
+export function pickAction(spoken: string, open: Named[], settled: Named[] = [], aliasId: string | null = null): Destination {
+  const key = sayKey(spokenTitle(spoken));
+  if (!key) return { kind: "none" };
+  const bare = key.replace(/^(?:(?:the|your) thread (?:called|named)|the|a) /, "").replace(/ thread$/, "");
+  const exact = (items: Named[], q: string) => items.filter((n) => sayKey(n.handle) === q || sayKey(spokenTitle(n.title)) === q);
+  const remembered = aliasId && open.find((n) => n.id === aliasId);
+  if (aliasId && !remembered) {
+    const done = settled.find((n) => n.id === aliasId);
+    return done ? { kind: "settled", item: done } : { kind: "none" };
+  }
+  for (const q of new Set([key, bare])) {
+    const matches = exact(open, q);
+    if (matches.length) {
+      if (remembered && !matches.includes(remembered)) return choice([remembered, ...matches]);
+      return choice(matches);
+    }
+    const done = exact(settled, q);
+    if (done.length) return { kind: "settled", item: done[0] };
+  }
+  const filler = /^the .+ one$/.test(norm(spoken)) ? bare.replace(/ 1$/, "") : "";
+  if (remembered) {
+    // afterStart registers these aliases deliberately. An explicit project still has to be current.
+    const fresh = /^(?:(?:the|your) )?new thread(?: in (.+))?$/.exec(key);
+    if ((fresh && (!fresh[1] || projectKeys(remembered.group).includes(fresh[1]))) ||
+      (filler && exact([remembered], filler).length)) return { kind: "match", item: remembered };
+    return { kind: "renamed", item: remembered };
+  }
+  const fits = (n: Named) => {
+    const title = sayKey(spokenTitle(n.title));
+    const handle = sayKey(n.handle);
+    if (!title || !handle) return false;
+    const group = sayKey(n.group);
+    const [, base, machine] = /^(.*), on (.+)$/i.exec(n.group) ?? [];
+    const project = base ? sayKey(base) : group;
+    // A generated “in project 2” is part of the exact handle only. It never gives the title extra words.
+    const names = handle === title || handle.startsWith(title + " in " + group) ? [title] : [title, handle];
+    const inName = (q: string) => names.some((name) => shortened(q, name));
+    const place = bare.replace(/ project$/, "");
+    if (place && (place === project || place === group)) return true;
+    if (inName(bare)) return true;
+    for (const suffix of [" in " + group, " in " + project, ...(machine ? [" on " + sayKey(machine)] : [])]) {
+      if (bare.endsWith(suffix) && inName(bare.slice(0, -suffix.length))) return true;
+    }
+    return !!filler && !/\p{N}/u.test(title) && inName(filler);
+  };
+  const possible = open.filter(fits);
+  if (possible.length) return choice(possible);
+  const done = settled.find(fits);
+  return done ? { kind: "settled", item: done } : { kind: "none" };
+}
+
 /**
  * A project's name as compared with a spoken one: "agent-hearth" and "expo, on Quartz" are said "agent hearth" and
  * "expo on quartz", or just "expo".
  */
-const projectKeys = (group: string) => [nameKey(group), nameKey(group.replace(/, on [\w-]+$/, ""))];
+const projectKeys = (group: string) => [nameKey(group), nameKey(group.replace(/, on .+$/i, ""))];
 
 /**
  * Matches what the user (or the model) called something against the known items. An exact handle or
@@ -376,14 +513,15 @@ const projectKeys = (group: string) => [nameKey(group), nameKey(group.replace(/,
  * to the tighter name.
  */
 export function resolve(spoken: string, items: Named[]): Resolution {
-  const q = keyWords(spoken);
-  if (q.length === 0) return { kind: "none" };
   const key = nameKey(spoken);
+  if (!key) return { kind: "none" };
   for (const field of ["handle", "title"] as const) {
-    const exact = items.filter((it) => norm(it[field]) === key);
+    const exact = items.filter((it) => nameKey(it[field]) === key);
     if (exact.length === 1) return { kind: "match", item: exact[0] };
     if (exact.length > 1) return { kind: "ambiguous", options: exact.slice(0, 3) };
   }
+  const q = keyWords(spoken);
+  if (q.length === 0) return { kind: "none" };
   const scored = items
     .map((it) => {
       const h = new Set(keyWords(it.handle));

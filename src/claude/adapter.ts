@@ -7,16 +7,16 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { createConnection, createServer } from "node:net";
 import type { Server } from "node:net";
 import type { Action, ActionKind, Adapter, FirstAsk, CodingModel, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, ceilingFor, steers, visible, withinCeiling } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
-import { iso, pidState, procStart, readRegistry, registrySnapshot, sessionId, versionAtLeast } from "./registry.ts";
+import { iso, pidState, procStart, readRegistry, registrySnapshot, sessionId, versionAtLeast, windowsImageListing } from "./registry.ts";
 import { modelKey } from "../util.ts";
 import type { Live } from "./registry.ts";
 import { Transcript, projectFolder, t3Cwd, typedUser } from "./transcript.ts";
 import { Store } from "./store.ts";
 import type { ThreadDocContext } from "../documents.ts";
-import { firstAsk, folderOf, gitRoot, group } from "../work.ts";
-import { ANSWERED, choicesOf, goAhead } from "../util.ts";
+import { firstAsk, folderOf, gitRoot, group, worktreeStart } from "../work.ts";
+import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 /** Kept here too, where the tests and Codex found it before it moved (util.ts). */
 export { goAhead };
 import type { Write } from "../typed.ts";
@@ -98,6 +98,13 @@ const NOT_INSTALLED = "Claude couldn't be started. Check that it's installed on 
 const AWAITING_OK = "It's waiting for your OK in that session's terminal. 10 & 2 won't send it again.";
 /** Claude Code's own questions to the user: its question tool, and its plan's "go ahead?" (hooks.ts holds both). */
 const ASKING = ["AskUserQuestion", "ExitPlanMode"];
+/**
+ * How long words for a session whose transcript shows Claude asking wait for 10 & 2's hook to hold the question. The
+ * hook is a process of its own, so it connects a moment after the transcript shows the question, longer on a slow
+ * computer; sent in that moment, the words would go in as a message and leave the question open (the connector's
+ * harness on a loaded machine, 3 December).
+ */
+const HOOK_WAIT_MS = 5000;
 /** An answer to one question (a tap) the hook no longer holds: sent, it would be a message, and leave the question open. */
 const NOT_HELD = "It's asking in its terminal now, where 10 & 2 can't answer it. Answer it there.";
 /**
@@ -252,6 +259,8 @@ export class ClaudeAdapter implements Adapter {
    */
   private unwritten = new Set<string>();
 
+  /** Its own Windows listing of process images (registry.ts `windowsImageListing`). */
+  private readonly images = windowsImageListing();
   constructor(opts: Options) {
     this.opts = opts; this.now = opts.now ?? Date.now;
     this.configDir = resolve(opts.configDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"));
@@ -340,7 +349,7 @@ export class ClaudeAdapter implements Adapter {
   }
   private spawnClaude(args: string[], options: SpawnOptions): ChildProcess { return spawnCommand(...this.claude(args), options); }
   get isLoaded(): boolean { return this.loaded; }
-  connected(): boolean { return this.loaded && !this.closed && !this.closing && this.opts.policy.claude && existsSync(join(this.configDir, "projects")); }
+  connected(): boolean { return this.loaded && !this.closed && !this.closing && this.opts.policy.claude && (existsSync(join(this.configDir, "projects")) || this.roots.size > 0); }
   private schedule = () => {
     if (this.closed || this.closing || this.debounce) return;
     // A running session appends to its transcript many times a second; one scan covers a burst.
@@ -355,9 +364,9 @@ export class ClaudeAdapter implements Adapter {
   private scan(): void {
     if (this.closed) return;
     this.scannedAt = Date.now();
-    const live = readRegistry(this.configDir, this.opts.log);
+    const live = readRegistry(this.configDir, this.opts.log, this.images);
     for (const run of this.store.runs()) {
-      if (run.pid && pidState(run.pid, run.procStart) === "dead") this.store.ended(run.sessionId, run.pid);
+      if (run.pid && pidState(run.pid, run.procStart, process.platform, undefined, this.images) === "dead") this.store.ended(run.sessionId, run.pid);
       const holders = live.filter((l) => l.sessionId === run.sessionId && l.pid !== run.pid);
       if (holders.length && !this.collisions.has(run.sessionId)) {
         this.collisions.add(run.sessionId);
@@ -484,6 +493,10 @@ export class ClaudeAdapter implements Adapter {
       // A visible subfolder must not grant a launch into its hidden repository parent.
       if (root && visible(this.opts.policy, root)) this.roots.set(placeId(root), root);
     }
+    for (const root of registeredPlaces(this.opts.policy)) {
+      const id = placeId(root);
+      if (!this.roots.has(id)) this.roots.set(id, root);
+    }
   }
   private trusted: { mtimeMs: number; folders: string[] } | null = null;
   /**
@@ -513,7 +526,7 @@ export class ClaudeAdapter implements Adapter {
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => { const g = gitRoot(r.cwd); return g !== null && placeId(g) === id; }).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: this.models }));
+      activeAt: [...this.rows.values()].filter((r) => placeId(gitRoot(r.cwd) ?? r.cwd) === id).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: this.models }));
   }
   async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   /** What a person typed in a session, as its transcript says (transcript.ts `personWrote`): `WorkItem.typed`. */
@@ -530,7 +543,19 @@ export class ClaudeAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.cwd)) return null;
     return { agent: "claude", cwd: row.cwd, projectRoot: gitRoot(row.cwd) ?? row.cwd, extraPaths: row.transcript.writtenDocs };
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
+    if (purpose === "setup") {
+      // Check just the chosen transcript, without reusing a projection across a rewrite
+      // or scanning other sessions (which can also release a held hook).
+      const { transcript, cwd } = this.row(id);
+      if (!transcript.path) return { text: "", question: null };
+      const fresh = new Transcript(transcript.path);
+      fresh.read(HEAD_BYTES);
+      if (!fresh.offset || this.leftOut(fresh, id)) throw new Error("That session isn't visible to 10 & 2.");
+      fresh.read();
+      if (fresh.cwd !== cwd || fresh.t3 || fresh.sidechain || this.leftOut(fresh, id)) throw new Error("That session isn't visible to 10 & 2.");
+      return { text: fresh.reply?.text ?? "", question: null };
+    }
     this.fresh(); const r = this.row(id), t = r.transcript, last = t.reply, held = this.asks.get(id);
     // A held command: what it would run and since when (Commands that wait). 10 & 2 never allows it itself.
     const gate = this.gates.get(id);
@@ -564,7 +589,7 @@ export class ClaudeAdapter implements Adapter {
     if (action.kind === "start_work") {
       if (action.title?.trimStart().startsWith("-")) return "A session title must not start with a dash.";
       if (!this.roots.has(action.placeId)) return "That project isn't visible to 10 & 2.";
-      if (!withinCeiling(this.opts.policy, action.profile, "claude")) return "That launch profile exceeds this machine's permission ceiling.";
+      if (!withinCeiling(this.opts.policy, action.profile, "claude")) return ceilingRefusal(this.opts.policy, action.profile, "claude", "Claude Code");
       // Claude Code takes any `--model` and fails only once the session calls it, after it counts as started.
       if (action.model !== undefined && !this.models.some((m) => m.id === action.model)) return NO_SUCH_MODEL;
       if (action.profile.workspace === "worktree" && !this.worktrees) return "10 & 2 hasn't verified headless Claude worktrees with this Claude version. Choose the project checkout profile.";
@@ -576,6 +601,10 @@ export class ClaudeAdapter implements Adapter {
     }
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
+    if (action.kind === "follow_up") {
+      const moved = promptRefusal(action, row.item);
+      if (moved) return moved;
+    }
     if (action.kind === "snooze" && !iso(action.until)) return "That snooze time isn't valid.";
     // A tap answers the question it was for, as this scan sees it, and only through the hook holding it. Execute's last
     // preflight is this, just before the route is chosen.
@@ -587,7 +616,7 @@ export class ClaudeAdapter implements Adapter {
       if (row.item.questionId !== action.questionId) return ANSWERED;
       if (!this.asks.has(action.itemId)) return NOT_HELD;
     }
-    if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row, registrySnapshot(this.configDir, this.opts.log).uncertain);
+    if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row, registrySnapshot(this.configDir, this.opts.log, process.platform, this.images).uncertain);
     if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
   }
@@ -612,7 +641,7 @@ export class ClaudeAdapter implements Adapter {
     if (this.gates.has(id)) return null;
     if (row.item.status !== "running" && row.item.status !== "waiting") return "That session isn't running right now.";
     const run = this.store.run(id);
-    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") return null;
+    if (run && run.pid !== null && pidState(run.pid, run.procStart, process.platform, undefined, this.images) === "verified") return null;
     if (this.bgJob(id)) return null;
     if (row.live.length) return "It's open in a Claude Code terminal, where 10 & 2 can't stop it. Press Escape there to stop it.";
     return "10 & 2 can't stop that Claude Code session.";
@@ -631,7 +660,7 @@ export class ClaudeAdapter implements Adapter {
   /** Follow-ups this machine would refuse right now, per session, from the last scan; checked again on execute. */
   refusals(): Record<string, { follow_up?: string }> {
     if (!this.loaded || this.closed || !allows(this.opts.policy, "follow_up", "claude")) return {};
-    const uncertain = registrySnapshot(this.configDir, this.opts.log).uncertain;
+    const uncertain = registrySnapshot(this.configDir, this.opts.log, process.platform, this.images).uncertain;
     const out: Record<string, { follow_up?: string }> = {};
     for (const [id, row] of this.rows) {
       const why = this.followUpRefusal(id, row, uncertain);
@@ -645,6 +674,8 @@ export class ClaudeAdapter implements Adapter {
     const digest = hash(JSON.stringify(action));
     const prior = this.store.operation(key);
     if (prior) return prior.hash !== digest ? { ok: false, error: "That operation key was already used for different words or settings." } : prior.receipt ? JSON.parse(prior.receipt) : UNKNOWN;
+    // Before the checks, so they see the question held, or not.
+    if (action.kind === "follow_up" && action.questionId === undefined) await this.heldSoon(action.itemId);
     const why = await this.check(action);
     if (why) return { ok: false, error: why };
     // Another call may have reserved this key while preflight yielded. Its outcome is never a second dispatch.
@@ -661,7 +692,7 @@ export class ClaudeAdapter implements Adapter {
     if (action.kind === "stop") return this.tracked(this.stopSession(action.itemId, key, digest));
     const id = action.kind === "start_work" ? sessionForKey(key) : action.itemId;
     // Re-read after the asynchronous preflight. Claude itself does not lock out terminal holders.
-    const holders = registrySnapshot(this.configDir, this.opts.log);
+    const holders = registrySnapshot(this.configDir, this.opts.log, process.platform, this.images);
     if (action.kind === "follow_up") {
       if (this.gates.has(id)) return this.tracked(this.stopHeld(action, key, digest));
       const ask = this.asks.get(id);
@@ -684,6 +715,17 @@ export class ClaudeAdapter implements Adapter {
       return existing ? existing.hash !== digest ? { ok: false, error: "That operation key was already used for different words or settings." } : existing.receipt ? JSON.parse(existing.receipt) : UNKNOWN : { ok: false, error: "10 & 2 is already running that session." };
     }
     return this.tracked(this.background ? this.launchBackground(action, key, id) : this.launch(action, key, id));
+  }
+
+  /** Until the hook holds the question the session's transcript shows Claude asking, for up to HOOK_WAIT_MS. */
+  private async heldSoon(id: string): Promise<void> {
+    if (!answers(this.opts.policy, "claude")) return;
+    for (const end = Date.now() + HOOK_WAIT_MS; !this.asks.has(id) && !this.gates.has(id) && !this.closing && Date.now() < end; ) {
+      this.fresh();
+      const t = this.rows.get(id)?.transcript;
+      if (!t?.asking && !(t?.tool && !t.tool.done && ASKING.includes(t.tool.name))) return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
   }
 
   private async tracked(pending: Promise<Receipt>): Promise<Receipt> {
@@ -745,7 +787,7 @@ export class ClaudeAdapter implements Adapter {
     let stoppedGate = false;
     if (this.gates.has(id)) stoppedGate = await this.gates.stopWith(id, "Stopped from 10 & 2.");
     const run = this.store.run(id);
-    if (run && run.pid !== null && pidState(run.pid, run.procStart) === "verified") {
+    if (run && run.pid !== null && pidState(run.pid, run.procStart, process.platform, undefined, this.images) === "verified") {
       try { process.kill(run.pid, process.platform === "win32" ? "SIGTERM" : "SIGINT"); }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") return this.store.finish(key, { ok: false, error: "10 & 2 couldn't stop that Claude Code session." }); }
       this.store.ended(id, run.pid);
@@ -822,9 +864,9 @@ export class ClaudeAdapter implements Adapter {
     // that starts with a dash would be read as another option, and isn't passed (preflight refuses such a new title).
     const given = starting ? action.title : this.rows.get(id)?.transcript.named ? this.rows.get(id)?.transcript.title ?? undefined : undefined;
     const name = given?.trimStart().startsWith("-") ? undefined : given;
-    const worktree = starting && action.profile.workspace === "worktree" ? `10and2-${id.slice(0, 13)}` : null;
-    // Without a worktree profile it stays where it is: Claude Code would otherwise move a background session into a
-    // worktree before its first edit, a user's own session included.
+    const worktree = starting && action.profile.workspace === "worktree" && (await worktreeStart(cwd, "HEAD")) !== null ? `10and2-${id.slice(0, 13)}` : null;
+    // Without a worktree profile (or in an empty repo with no commits yet), it stays where it is: Claude Code would
+    // otherwise move a background session into a worktree before its first edit, or fail on an unborn HEAD.
     const args = ["--bg", "--permission-mode", mode, ...(name ? ["--name", name] : []),
       ...(worktree ? ["--worktree", worktree] : ["--settings", JSON.stringify({ worktree: { bgIsolation: "none" } })]),
       ...(starting && action.model ? ["--model", action.model] : []), ...(starting ? [] : ["--resume", id]), "--", action.message];
@@ -896,7 +938,7 @@ export class ClaudeAdapter implements Adapter {
       "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages"];
     // With no title, Claude Code names the session itself.
     if (action.kind === "start_work" && action.title) args.push(`--name=${action.title}`);
-    const worktreeName = action.kind === "start_work" && action.profile.workspace === "worktree" ? `10and2-${id.slice(0, 13)}` : null;
+    const worktreeName = action.kind === "start_work" && action.profile.workspace === "worktree" && (await worktreeStart(cwd, "HEAD")) !== null ? `10and2-${id.slice(0, 13)}` : null;
     if (worktreeName) args.push("--worktree", worktreeName);
     // A refused background start comes here too, so the model it asked for goes with it.
     if (action.kind === "start_work" && action.model) args.push("--model", action.model);
@@ -930,7 +972,7 @@ export class ClaudeAdapter implements Adapter {
     }
     closeSync(out); closeSync(err);
     const pid = child.pid;
-    if (pid) this.store.started(id, pid, procStart(pid));
+    if (pid) this.store.started(id, pid, procStart(pid, process.platform, this.images));
     else this.store.ended(id);
     let failed = false, exited = false;
     child.on("error", () => { failed = true; exited = true; if (!this.closed) this.store.ended(id); });

@@ -1,6 +1,44 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { redactText, redactOutbound } from "../src/redact.ts";
+import { maskedSpans, redactText, redactOutbound } from "../src/redact.ts";
+
+test("repeated redaction keeps routing ids intact and only shares immutable names", () => {
+  const secret = "sk-abcdefghijklmnop";
+  const place = Object.freeze({ name: secret, id: secret, activeAt: null });
+  const first = redactOutbound(place);
+  assert.deepEqual(first, { name: "[REDACTED]", id: secret, activeAt: null });
+  assert.ok(Object.isFrozen(first));
+  assert.equal(redactOutbound(place), first);
+  assert.equal(redactOutbound(place, "contents"), place, "pre-encoded resource contents stay intact");
+  let name = "Project";
+  const getter = Object.freeze({ get name() { return name; } });
+  const nested = Object.freeze({ name, place: { name } });
+  assert.deepEqual(redactOutbound(getter), { name });
+  assert.deepEqual(redactOutbound(nested), nested);
+  name = nested.place.name = secret;
+  assert.deepEqual(redactOutbound(getter), { name: "[REDACTED]" });
+  assert.deepEqual(redactOutbound(nested), { name: "Project", place: { name: "[REDACTED]" } });
+  for (let n = 0; n < 3; n++) {
+    const text = `${secret} and ${secret}`;
+    assert.deepEqual(maskedSpans(text), [secret, secret]);
+    assert.equal(redactText("None here"), "None here");
+    assert.equal(redactText(text), "[REDACTED] and [REDACTED]");
+  }
+});
+
+test("group names are masked and marked on the wire, without touching the id or source", () => {
+  const threadGroup = Object.freeze({ id: "g", name: "Launch sk-abcdefghijklmnop" });
+  const sent = { threadGroup: { id: "g", name: "Launch [REDACTED]", redacted: true } };
+  assert.deepEqual(redactOutbound(threadGroup), { id: "g", name: "Launch [REDACTED]" });
+  assert.deepEqual(redactOutbound({ threadGroup }), sent);
+  assert.deepEqual(redactOutbound({ threadGroup }), sent);
+  assert.equal(threadGroup.name, "Launch sk-abcdefghijklmnop");
+  assert.deepEqual(redactOutbound({ threadGroup: { id: "g", name: "東京" } }), { threadGroup: { id: "g", name: "東京" } });
+  const long = "x".repeat(69) + " password=a";
+  assert.equal(long.length, 80);
+  assert.deepEqual(redactOutbound({ threadGroup: { id: "g", name: long } }),
+    { threadGroup: { id: "g", name: "[REDACTED]", redacted: true } });
+});
 
 test("common API credentials, JWTs, private keys and assignments are redacted", () => {
   for (const secret of ["sk-proj-abcdefghijklmnop", "ghp_abcdefghijklmnop", "xoxb-1234567890-abcdefgh", "AKIAABCDEFGHIJKLMNOP", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature123", "-----BEGIN " + "RSA PRIVATE KEY-----\nprivate material\n-----END RSA PRIVATE KEY-----", "-----BEGIN " + "PRIVATE KEY-----\ntruncated private material"]) {

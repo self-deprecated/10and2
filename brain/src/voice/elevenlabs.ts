@@ -8,7 +8,8 @@ import { aacEncoder } from "./aac/aac.ts";
 import { elevenVoice } from "./voices.ts";
 import type { SpeechUsed } from "./speech.ts";
 
-const API = "https://api.elevenlabs.io/v1";
+/** ElevenLabs' API, or `ELEVENLABS_BASE_URL`: tests point it at a stand-in, as `OPENAI_BASE_URL` does for the provider. */
+const api = () => process.env.ELEVENLABS_BASE_URL || "https://api.elevenlabs.io/v1";
 
 /** Reads `text` in the ElevenLabs voice of `voice`'s sex, as AAC. */
 export type ElevenSynthesize = (text: string, voice: string) => Promise<Buffer>;
@@ -19,7 +20,7 @@ export type ElevenSynthesize = (text: string, voice: string) => Promise<Buffer>;
  */
 export function elevenLabsSpeech(apiKey: string, aac: WebAssembly.Module, spent?: (u: SpeechUsed) => void, fetcher: typeof fetch = fetch): ElevenSynthesize {
   return async (text, voice) => {
-    const res = await fetcher(`${API}/text-to-speech/${elevenVoice(voice).id}?output_format=pcm_24000`, {
+    const res = await fetcher(`${api()}/text-to-speech/${elevenVoice(voice).id}?output_format=pcm_24000`, {
       method: "POST",
       headers: { "xi-api-key": apiKey, "content-type": "application/json" },
       body: JSON.stringify({ text, model_id: ELEVEN_READER }),
@@ -27,12 +28,14 @@ export function elevenLabsSpeech(apiKey: string, aac: WebAssembly.Module, spent?
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
+      let quotaExceeded = false;
       let detail = body.slice(0, 200);
       try {
         const d = JSON.parse(body)?.detail;
+        quotaExceeded = d?.status === "quota_exceeded";
         detail = typeof d === "string" ? d : (d?.message ?? d?.status ?? detail);
       } catch {}
-      throw Object.assign(new Error(`the ElevenLabs reading voice failed (${res.status}: ${detail})`), { status: res.status });
+      throw Object.assign(new Error(`the ElevenLabs reading voice failed (${res.status}: ${detail})`), { status: res.status, quotaExceeded, retryAfter: res.headers.get("retry-after") });
     }
     const pcm = Buffer.from(await res.arrayBuffer());
     if (!pcm.length) throw new Error("the ElevenLabs reading voice made no audio");
@@ -71,7 +74,7 @@ export async function elevenLabsHasCredits(apiKey: string, log: (m: string) => v
     const budget = b;
     budget.asking = (async () => {
       try {
-        const res = await fetcher(`${API}/user/subscription`, { headers: { "xi-api-key": apiKey }, signal: AbortSignal.timeout(5_000) });
+        const res = await fetcher(`${api()}/user/subscription`, { headers: { "xi-api-key": apiKey }, signal: AbortSignal.timeout(5_000) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const s = await res.json() as { character_count?: number; character_limit?: number };
         if (typeof s.character_count !== "number" || typeof s.character_limit !== "number") throw new Error("no credit count");

@@ -4,11 +4,27 @@
 
 export type ItemStatus = "running" | "waiting" | "completed" | "failed" | "cancelled" | "idle";
 
+/** A user-named collection of threads. Its id spans projects and machines, within one account. */
+export type ThreadGroup = { id: string; name: string; redacted?: true };
+export type GroupCapability = { enabled: boolean; canEdit: boolean };
+
+/** Project only these fields from an untrusted shell row, connector view or saved snapshot. */
+export function readThreadGroup(value: unknown): ThreadGroup | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== "object") return undefined;
+  const { id, name, redacted } = value as Partial<ThreadGroup>;
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) ||
+      typeof name !== "string" || !name.trim() || name.length > 80 || /\p{Cc}/u.test(name)) return undefined;
+  return { id, name, ...(redacted === true ? { redacted } : {}) };
+}
+
 export type WorkItem = {
   id: string;
   title: string;
   /** What the item belongs to, spoken as-is ("nix", "screen-gate"). */
   group: string;
+  /** Separate from the project. Null means known ungrouped. Absent when unavailable or disabled. */
+  threadGroup?: ThreadGroup | null;
   /**
    * On a computer that isn't the brain's own, `group` says which ("expo, on Quartz"): the project alone ("expo") and
    * the computer as it's said ("Quartz"). Unset otherwise: the group is the project.
@@ -73,6 +89,24 @@ export type WorkItem = {
  */
 export type Gate = { command: string; matched: string; since: string };
 
+/** What a follow-up would answer (or stop) in the work system. Null means there was no prompt.
+ * A missing snapshot on an older draft carries no such assertion. Never store the question text. */
+export type ReplyPrompt = { kind: "input" | "approval" | "held" | "unknown"; id: string | null } | null;
+export const replyPromptOf = (item: WorkItem): ReplyPrompt => item.pendingQuestion || item.gate
+  ? { kind: item.gate ? "held" : item.questionKind ?? "unknown", id: item.questionId ?? null }
+  : null;
+export const sameReplyPrompt = (a: ReplyPrompt | undefined, b: ReplyPrompt | undefined) =>
+  a === b || (!!a && !!b && a.kind === b.kind && a.id === b.id);
+
+/** Preserve an explicit "no question" across storage and the link. Don't forward any other fields. */
+export function readReplyPrompt(value: unknown): ReplyPrompt | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== "object") return undefined;
+  const { kind, id } = value as Partial<NonNullable<ReplyPrompt>>;
+  if (kind !== "input" && kind !== "approval" && kind !== "held" && kind !== "unknown") return undefined;
+  return id === null || typeof id === "string" ? { kind, id } : undefined;
+}
+
 /**
  * One kind of check a run ran on the computer (its tests, a build or a lint), from the commands' exit codes or their
  * runner's own summary read there, never the agent's words (docs/launch/engine.md §11 stage 3.10; spike/run-receipts).
@@ -125,6 +159,84 @@ export type DocSummary = {
 /** The redacted text of a linked document fetched through `read_document`. */
 export type DocumentText = { id: string; name: string; text: string; contentHash: string };
 
+/** Query parameters for `read_usage` (coding-agent token spend and/or live provider quota limits). */
+export type UsageQuery = {
+  kind: "tokens" | "limits" | "all";
+  /** Inclusive start day ("YYYY-MM-DD") for token/cost summary; defaults to today in `timeZone`. */
+  sinceDay?: string;
+  /** Inclusive end day ("YYYY-MM-DD") for token/cost summary; defaults to `sinceDay`. */
+  untilDay?: string;
+  /** IANA time zone for day bucketing; defaults to the machine's own time zone. */
+  timeZone?: string;
+  /** Force a fresh probe of live provider quota limits before reading. */
+  refresh?: boolean;
+};
+
+/** One timed or spend-based quota window reported by a provider or quota hub. */
+export type UsageWindow = {
+  id: string;
+  kind: "session" | "weekly" | "monthly" | "other";
+  label: string;
+  usedPercent: number;
+  resetsAt?: string;
+  windowDurationMins?: number;
+};
+
+/** Live quota / rate-limit state for one provider instance or external quota-hub account. */
+export type UsageLimitAccount = {
+  provider: string;
+  driver?: string;
+  source?: string;
+  plan?: string;
+  /** Opaque hashed credential identity for cross-machine deduplication (never raw credentials). */
+  accountKey?: string;
+  checkedAt?: string;
+  windows: UsageWindow[];
+  zeroSpendCap?: boolean;
+  resetCredits?: { availableCount: number; nextExpiresAt?: string };
+  needsUsageAccess?: boolean;
+  unavailable?: { reason: string; message?: string };
+};
+
+/** One day × provider × model token/cost rollup from local coding-agent transcripts. */
+export type UsageTokenBucket = {
+  day: string;
+  provider: string;
+  model: string;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  costUsd: number;
+  cacheSavingsUsd: number;
+  sessions: number;
+};
+
+/** Opaque per-source dedupe metadata (paths are hashed on the machine and never leave it). */
+export type UsageDedupeSource = {
+  key: string;
+  provider: string;
+  status: "ok" | "missing" | "partial" | "failed";
+  distinctSessions: number;
+  refreshing?: boolean;
+};
+
+/** One machine's coding-agent usage snapshot (token spend and/or live quota limits). */
+export type UsageSnapshot = {
+  machine?: string;
+  readAt: string;
+  timeZone: string;
+  sinceDay: string;
+  untilDay: string;
+  buckets?: UsageTokenBucket[];
+  sources?: UsageDedupeSource[];
+  accessRequests?: string[];
+  summaryError?: string;
+  limits?: UsageLimitAccount[];
+  limitsError?: string;
+};
+
 export type Report = {
   /** The agent's last reply from a finished run, untrimmed. */
   text: string;
@@ -172,6 +284,28 @@ export type Report = {
   gate?: Gate;
   /** Prose documents linked by the reply (when the machine's connector opted into document reading). */
   docs?: DocSummary[];
+  /** Additive state declared by the agent through `10and2 done` (docs/launch/agent-cli.md); expires on next run. */
+  declared?: DeclaredHint;
+};
+
+/** Setup checks only the last finished reply. No question, progress text or other metadata can substitute.
+ * Only a connector checking the source locally can confirm this. */
+export type SetupResult = "read" | "empty" | "failed";
+export function checkReport(report: unknown): SetupResult {
+  if (!report || typeof report !== "object" || Object.hasOwn(report, "error")) return "failed";
+  const { text, question } = report as Partial<Report>;
+  if (typeof text !== "string" || (question !== null && typeof question !== "string")) return "failed";
+  return text.trim() ? "read" : "empty";
+}
+
+/** Additive hints declared by an agent through `10and2 done`; never lowers a failure or overrides receipts. */
+export type DeclaredHint = {
+  summary?: string;
+  yours?: string;
+  held?: string;
+  docId?: string;
+  runId?: string | null;
+  at: string;
 };
 
 /**
@@ -210,10 +344,10 @@ export type LaunchProfile = {
 
 export type Action =
   /**
-   * `questionId`: an answer to that question only (a tap on one of its `choices`). The computer sends it only while the
+   * `questionId`: an answer to that question only (a tap or a reply to a known input prompt). The computer sends it only while the
    * thread asks that question by the work system's latest view, so an answer to one question never answers the next.
    */
-  | { kind: "follow_up"; itemId: string; message: string; questionId?: string }
+  | { kind: "follow_up"; itemId: string; message: string; questionId?: string; /** Checked again on the computer after permissions. */ replyPrompt?: ReplyPrompt }
   | { kind: "settle"; itemId: string }
   | { kind: "snooze"; itemId: string; until: string }
   /** Undoing a snooze or a settle: only from a tap on the phone, never by voice. */
@@ -295,6 +429,71 @@ export type SetAnswer = { held: Held[] } | { refused: "stale" | "clock"; error: 
 /** What a computer lets sends and starts set up for later do there (its policy's `rules`, `10and2 agents`). */
 export type LaterRules = "off" | "send" | "start";
 
+/** Coarse, privacy-safe reason a CLI `--call` didn't ring (docs/launch/agent-cli.md §3). */
+export type SignalReason = "outside_hours" | "not_allowed" | "in_call" | "no_push";
+
+/** One local agent/script CLI signal (`10and2 ask|tell|done`, docs/launch/agent-cli.md). */
+export type CliSignal = {
+  id: string;
+  verb: "ask" | "tell" | "done";
+  /** Bound thread id on this machine, if bound; absent for standalone scripts (`--source`). */
+  threadId?: string;
+  /** Validated slug for standalone scripts (`^[a-z0-9][a-z0-9-]{0,31}$`). */
+  source?: string;
+  /** Headline or question (redacted, length-capped). */
+  text: string;
+  /** Up to 3 choice labels for `ask` (indexed 0..2). */
+  choices?: string[];
+  /** True when `ask --confirm` was used (Yes/No; No exits 1). */
+  confirm?: true;
+  yours?: string;
+  held?: string;
+  docId?: string;
+  detail?: string;
+  wantsCall?: true;
+  /** Whether the owning thread can receive an async `follow_up` answer after the CLI exits. */
+  steerable: boolean;
+  /** State of the signal on the connector: open/pending, handed off to thread, answered, or cancelled/expired. */
+  state: "open" | "handed_off" | "answered" | "cancelled" | "expired";
+  createdAt: string;
+  expiresAt: string;
+};
+
+/** Brain → connector delivery receipt for one CLI signal (`ack_signal`). */
+export type SignalAck = {
+  id: string;
+  status: "delivered" | "pending" | "cancelled";
+  channel: "call" | "ring" | "notification" | "kept";
+  quiet?: boolean;
+  rang: boolean;
+  downgraded?: boolean;
+  reason?: SignalReason;
+  note?: string;
+};
+
+/** Brain → connector user answer for one CLI `ask` signal (`answer_signal`). */
+export type SignalAnswer = {
+  id: string;
+  questionId: string;
+  answer: string;
+  choiceIndex?: number;
+  by: "tap" | "reply" | "voice" | "cancel";
+};
+
+/** One computer's signal channel, as an adapter spanning machines exposes it to the brain. */
+export type SignalLink = {
+  /** Authenticated device id (used for authorization & state keys, never display label). */
+  deviceId: string;
+  machine: string;
+  prefix: string;
+  tool: boolean;
+  signals: CliSignal[];
+  signalsRev: number;
+  linked(): boolean;
+  ackSignal(ack: SignalAck): Promise<Receipt>;
+  answerSignal(ans: SignalAnswer): Promise<Receipt>;
+};
+
 /**
  * A computer that can be handed sends and starts for later (stage 4b), as the adapter spanning it knows it: its name as
  * it's said ("Quartz"), what its ids carry before their own ("Quartz|", none for the brain's own machine on Lattice),
@@ -311,6 +510,8 @@ export type LaterLink = {
   ceiling: LaunchProfile["runtimeMode"];
   held: Held[];
   linked(): boolean;
+  /** A restriction imposed by the organization, which local settings cannot lift. */
+  orgRefusal?(action: Action): string | null;
   allows(action: Action): string | null;
   set(seq: number, schedules: Schedule[], now: number): Promise<SetAnswer>;
 };
@@ -334,6 +535,8 @@ export interface Adapter {
   link?(itemId: string): Link | null;
   /** Every live (not archived or deleted) item. */
   list(): Promise<WorkItem[]>;
+  /** The latest membership, including edits that don't wake the briefing or change a reply. */
+  threadGroupOf?(itemId: string): WorkItem["threadGroup"];
   /** Where `start_work` can start something, as far as the system has said; none while it's unreachable. */
   places?(): Place[];
   /** Discovered project icons keyed by `WorkItem.icon` hash (small verified raster data URIs). */
@@ -345,6 +548,8 @@ export interface Adapter {
   firstAsk?(id: string): Promise<FirstAsk | null>;
   /** A linked document's redacted text, by thread and opaque doc id, or null when unsupported or unavailable. */
   readDocument?(itemId: string, docId: string): Promise<DocumentText | null>;
+  /** Coding-agent token spend and/or live provider quota limits across connected machines, or null when unsupported. */
+  readUsage?(query: UsageQuery): Promise<UsageSnapshot[] | null>;
   /**
    * The time zone (IANA, "Europe/Copenhagen") of the computer holding `itemId`, as it reports it (connectors 0.10.0 on),
    * or null when unknown: what "yesterday at 8 AM" is said in.
@@ -378,5 +583,11 @@ export interface Adapter {
    * reports (a refusal is sent again then, and what it holds is read).
    */
   watchLater?(l: (link: LaterLink, why: "linked" | "report") => void): () => void;
+  /** Computers advertising CLI signals (`ack_signal` / `answer_signal`); none from older connectors. */
+  signalLinks?(): SignalLink[];
+  /** Calls back when a computer's CLI signals revision changes or it links. */
+  watchSignals?(l: (link: SignalLink, why: "linked" | "signals") => void): () => void;
+  /** Paired devices (`deviceId` + spoken `name`), when known by the adapter. */
+  devices?(): { deviceId: string; name: string }[];
   close(): Promise<void>;
 }

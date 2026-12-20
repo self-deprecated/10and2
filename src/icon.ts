@@ -2,7 +2,7 @@
 // then standard favicon/app-icon candidate paths. Only small verified raster images (PNG, WebP, JPEG, or a PNG/BMP
 // frame extracted from an ICO) leave the machine, as a data URI keyed by content hash.
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, opendirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { deflateSync } from "node:zlib";
 import { linksStayInside } from "./documents.ts";
@@ -15,6 +15,16 @@ const MAX_READ_BYTES = 512 * 1024;
 const MAX_TEXT_BYTES = 128 * 1024;
 /** How long a project root's discovered icon (or absence) stays cached before re-checking disk. */
 const CACHE_MS = 5 * 60_000;
+
+function realpath(path: string): string {
+  if (process.platform === "linux") return realpathSync.native(path);
+  if (process.platform === "win32") {
+    // Let Windows confirm a plain path in one call. Keep the usual spelling and link
+    // resolution on mapped drives, aliases and filesystems without final paths by handle.
+    try { if (realpathSync.native(path) === path) return path; } catch { /* use Node's walk */ }
+  }
+  return realpathSync(path);
+}
 
 const HTML_SOURCES = [
   "index.html",
@@ -218,15 +228,15 @@ export function iconTarget(realRoot: string, relOrAbs: string, p: Pick<typeof im
   return !rel || rel.startsWith("..") || p.isAbsolute(rel) ? null : full;
 }
 
-function inside(realRoot: string, candidatePath: string): string | null {
+function inside(realRoot: string, candidatePath: string, maxBytes: number): string | null {
   try {
     // A symlink committed in the project could point at a share too: follow them one by one, as documents are.
     if (!linksStayInside(candidatePath, [realRoot])) return null;
-    const real = realpathSync(candidatePath);
+    const real = realpath(candidatePath);
     const rel = relative(realRoot, real);
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
     const st = statSync(real);
-    return st.isFile() ? real : null;
+    return st.isFile() && st.size > 0 && st.size <= maxBytes ? real : null;
   } catch {
     return null;
   }
@@ -235,11 +245,9 @@ function inside(realRoot: string, candidatePath: string): string | null {
 function readIconFile(realRoot: string, relOrAbs: string): DiscoveredIcon | null {
   const full = iconTarget(realRoot, relOrAbs);
   if (!full) return null;
-  const real = inside(realRoot, full);
+  const real = inside(realRoot, full, MAX_READ_BYTES);
   if (!real) return null;
   try {
-    const st = statSync(real);
-    if (st.size === 0 || st.size > MAX_READ_BYTES) return null;
     const dataUri = toIconDataUri(readFileSync(real));
     if (!dataUri) return null;
     const key = createHash("sha256").update(dataUri).digest("hex").slice(0, 12);
@@ -250,10 +258,9 @@ function readIconFile(realRoot: string, relOrAbs: string): DiscoveredIcon | null
 }
 
 function t3ConfigIconPath(realRoot: string): string | null {
-  const cfgPath = inside(realRoot, join(realRoot, "t3.json"));
+  const cfgPath = inside(realRoot, join(realRoot, "t3.json"), MAX_TEXT_BYTES);
   if (!cfgPath) return null;
   try {
-    if (statSync(cfgPath).size > MAX_TEXT_BYTES) return null;
     const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
     const raw = typeof parsed.iconPath === "string" ? parsed.iconPath : typeof parsed.faviconPath === "string" ? parsed.faviconPath : null;
     const trimmed = raw?.trim();
@@ -281,13 +288,13 @@ export function htmlIconHrefs(html: string): string[] {
   return out;
 }
 
-function htmlCandidates(realRoot: string): string[] {
+function htmlCandidates(realRoot: string, present: (path: string) => boolean): string[] {
   const out: string[] = [];
   for (const relHtml of HTML_SOURCES) {
-    const htmlPath = inside(realRoot, join(realRoot, relHtml));
+    if (!present(relHtml)) continue;
+    const htmlPath = inside(realRoot, join(realRoot, relHtml), MAX_TEXT_BYTES);
     if (!htmlPath) continue;
     try {
-      if (statSync(htmlPath).size > MAX_TEXT_BYTES) continue;
       const html = readFileSync(htmlPath, "utf8");
       const htmlDir = dirname(htmlPath);
       for (const href of htmlIconHrefs(html)) {
@@ -303,25 +310,65 @@ function htmlCandidates(realRoot: string): string[] {
   return out;
 }
 
+// On Windows one batch of directory entries is cheaper than a dozen negative lstat calls.
+// Only use a complete batch. A long or unreadable directory still gets the individual probes.
+function smallDirectory(root: string): Set<string> | undefined {
+  if (process.platform !== "win32") return;
+  const limit = 32;
+  try {
+    const dir = opendirSync(root, { bufferSize: limit });
+    try {
+      const names = new Set<string>();
+      for (let n = 0; n < limit; n++) {
+        const entry = dir.readSync();
+        if (!entry) return names;
+        // All built-in names are ASCII. Leave other case mappings to the filesystem.
+        if (/[^\x00-\x7f]/.test(entry.name)) return;
+        names.add(entry.name.toLowerCase());
+      }
+    } finally { dir.closeSync(); }
+  } catch { /* a folder can be searchable but not listable */ }
+}
+
 /** Discovers a project's raster icon from its repository root, following T3 Code's lookup order. */
 export function discoverProjectIcon(root: string): DiscoveredIcon | null {
   let realRoot: string;
+  let names: Set<string> | undefined;
   try {
-    realRoot = realpathSync(root);
-    if (!statSync(realRoot).isDirectory()) return null;
+    realRoot = realpath(root);
+    if (/^[\\/]{2}/.test(realRoot)) return null;
+    names = smallDirectory(realRoot);
+    if (!names && !statSync(realRoot).isDirectory()) return null;
   } catch {
     return null;
   }
-  const fromT3 = t3ConfigIconPath(realRoot);
+  // Most roots have no web project. Probe the first component of each built-in path once,
+  // without following links. Every hit and every path supplied by a repository still goes
+  // through the normal checks, including each hop through a symlink.
+  const entries = new Map<string, boolean>();
+  const present = (path: string) => {
+    const slash = path.indexOf("/");
+    const name = slash < 0 ? path : path.slice(0, slash);
+    if (names) return names.has(name);
+    let found = entries.get(name);
+    if (found === undefined) {
+      try { found = !!lstatSync(join(realRoot, name), { throwIfNoEntry: false }); }
+      catch { found = false; }
+      entries.set(name, found);
+    }
+    return found;
+  };
+  const fromT3 = present("t3.json") && t3ConfigIconPath(realRoot);
   if (fromT3) {
     const found = readIconFile(realRoot, fromT3);
     if (found) return found;
   }
-  for (const candidate of htmlCandidates(realRoot)) {
+  for (const candidate of htmlCandidates(realRoot, present)) {
     const found = readIconFile(realRoot, candidate);
     if (found) return found;
   }
   for (const candidate of FAVICON_CANDIDATES) {
+    if (!present(candidate)) continue;
     const found = readIconFile(realRoot, candidate);
     if (found) return found;
   }
@@ -336,8 +383,10 @@ export class ProjectIcons {
     this.now = now;
   }
   forRoot(root: string): DiscoveredIcon | null {
-    const key = resolve(root);
-    const hit = this.cache.get(key);
+    // Keys are always resolved absolute paths. Most callers already have one.
+    const direct = this.cache.get(root);
+    const key = direct ? root : resolve(root);
+    const hit = direct ?? this.cache.get(key);
     const t = this.now();
     if (hit && t - hit.at < CACHE_MS) return hit.icon;
     const icon = discoverProjectIcon(key);

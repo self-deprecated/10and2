@@ -2,6 +2,12 @@
 // what was said, anything from a thread, a path or an error's message. Runs on Node and in a Durable Object alike: it
 // uses only fetch, crypto.randomUUID and timers, and `flush()` gives a DO a promise for `ctx.waitUntil()`.
 
+/** The opaque per-ring id shared by the phone, Worker and brain. Ignore malformed or combined headers. */
+export function callbackTraceId(headers: Headers): string | undefined {
+  const id = headers.get("x-callback-trace-id");
+  return id && /^[a-zA-Z0-9_-]{1,64}$/.test(id) ? id : undefined;
+}
+
 export type Value = string | number | boolean | null | string[];
 export type Props = Record<string, Value | undefined>;
 /** Sends one event for whoever this brain is serving (§5's events). */

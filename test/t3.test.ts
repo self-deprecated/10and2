@@ -166,6 +166,7 @@ test("T3Adapter: lists from the shell, ignores thread-less snapshots, reports ch
   let runStatus = "running";
   let shellSocket: WebSocket | null = null;
   let shellId = -1;
+  const original = thread("a", { lastVisitedAt: "2026-10-16T07:00:00Z", latestUserAuthoredMessageAt: "2026-10-16T06:50:00Z" });
   const t3 = await fakeT3({
     onRequest: (f, ws) => {
       if (f.tag === "orchestration.subscribeShell") {
@@ -174,7 +175,7 @@ test("T3Adapter: lists from the shell, ignores thread-less snapshots, reports ch
         ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: {
           projects: [{ id: "p1", title: "nix" }],
           threads: [
-            thread("a", { lastVisitedAt: "2026-10-16T07:00:00Z", latestUserAuthoredMessageAt: "2026-10-16T06:50:00Z" }),
+            original,
             thread("kid", { lineage: { parentThreadId: "a", relationshipToParent: "subagent" } }),
             thread("gone", { archivedAt: "2026-10-01T00:00:00Z" }),
           ],
@@ -227,7 +228,7 @@ test("T3Adapter: lists from the shell, ignores thread-less snapshots, reports ch
     adapter.watch((ids, urgent) => changes.push([ids, urgent]));
     const push = (v: unknown) => shellSocket!.send(JSON.stringify({ _tag: "Chunk", requestId: shellId, values: [v] }));
     push({ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "nix" }], threads: [] } }); // project refresh only
-    push({ kind: "thread.updated", location: "active", thread: thread("a", { updatedAt: "2026-10-16T08:05:00Z" }) }); // churn only
+    push({ kind: "thread.updated", location: "active", thread: { ...original, updatedAt: "2026-10-16T08:05:00Z" } }); // churn only
     push({ kind: "thread.updated", location: "active", thread: thread("a", { status: "running", pendingRuntimeRequest: { id: "r1", kind: "user_input" } }) });
     await new Promise((r) => setTimeout(r, 100));
     assert.equal((await adapter.list()).length, 2, "a thread-less snapshot must not wipe the list");
@@ -299,7 +300,7 @@ test("T3Adapter: when a thread started, and its first ask: the user's own, compl
     },
   });
   const auth = { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} };
-  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
+  const adapter = new T3Adapter({ now: () => Date.parse("2026-11-16T16:00:00Z"), baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
   try {
     await adapter.start();
     assert.deepEqual((await adapter.list()).map((i) => [i.id, i.createdAt]), [["short", "2026-11-16T15:00:00.000Z"], ["long", "2026-11-01T09:00:00.000Z"], ["uncounted", null], ["agent", "2026-11-16T14:58:00.000Z"]]);
@@ -474,7 +475,7 @@ test("T3Adapter: a dropped socket mid-command is unknown; a rejected session sto
     },
   });
   const auth = { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} };
-  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
+  const adapter = new T3Adapter({ now: () => Date.parse("2026-10-16T09:00:00Z"), baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
   try {
     await adapter.start();
     const r = await adapter.execute({ kind: "settle", itemId: "a" }, "P-1:a");
@@ -487,7 +488,7 @@ test("T3Adapter: a dropped socket mid-command is unknown; a rejected session sto
   }
 
   const t3b = await fakeT3({ onRequest: () => {}, tokens: new Set(["other"]) });
-  const rejected = new T3Adapter({ baseUrl: t3b.base, cli: ["t3"], label: "test", log: () => {}, auth });
+  const rejected = new T3Adapter({ now: () => Date.parse("2026-10-16T09:00:00Z"), baseUrl: t3b.base, cli: ["t3"], label: "test", log: () => {}, auth });
   try {
     await assert.rejects(rejected.start(), /refused the connector's session/);
     assert.deepEqual(await rejected.execute({ kind: "settle", itemId: "a" }, "k"), { ok: false, error: "10 & 2's access to T3 was revoked." });
@@ -588,7 +589,7 @@ test("T3Adapter: places are the shell's projects; a launch uses the project's mo
     },
   });
   const auth = { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} };
-  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
+  const adapter = new T3Adapter({ now: () => Date.parse("2026-10-16T09:00:00Z"), baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
   try {
     await adapter.start();
     // With the end of its checkout's path and its repository's name: other names for it (brain/src/places.ts).
@@ -770,6 +771,102 @@ test("T3Adapter: a machine with no threads yet is loaded, and its first thread s
   }
 });
 
+test("thread groups follow this connection's Labs stream, including renames, resets and a late model config", async () => {
+  const shell: ((v: unknown) => void)[] = [], settings: ((v: unknown) => void)[] = [];
+  let delayedConfig: () => void = () => {};
+  let stopConfig: () => void = () => {};
+  const group = { id: "shared_1", name: "Launch" };
+  const threads = [
+    thread("a", { group: { ...group, icon: { kind: "emoji", value: "🚀" } } }), thread("b"),
+    thread("c", { group: { id: "invalid!", name: "No" } }),
+    thread("hidden", { projectId: "p2", group: { id: "private", name: "Hidden" } }),
+    thread("gone", { group, archivedAt: "2026-10-16T08:00:00Z" }),
+  ];
+  const t3 = await fakeT3({ onRequest(f, ws) {
+    const send = (v: unknown) => ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [v] }));
+    if (f.tag === "orchestration.subscribeShell") {
+      shell.push(send);
+      send({ kind: "snapshot", snapshot: {
+        projects: [{ id: "p1", title: "work", workspaceRoot: "/work" }, { id: "p2", title: "private", workspaceRoot: "/private" }],
+        threads,
+      } });
+    } else if (f.tag === "subscribeServerConfig") {
+      assert.deepEqual(f.payload, { omitKeybindings: true });
+      settings.push(send);
+      stopConfig = () => exit(ws, f.id, undefined);
+    } else if (f.tag === "server.getConfig") {
+      delayedConfig = () => exit(ws, f.id, { settings: { threadGroupsEnabled: true } });
+    }
+  } });
+  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {},
+    visible: (root) => root === "/work",
+    auth: { issue: async () => ({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }), revoke: async () => {} } });
+  const local = new Local([{ prefix: "", adapter }], parsePolicy(JSON.stringify({ brain: "ws://127.0.0.1:1/connector", projects: "*", actions: ["follow_up"] })));
+  const until = async (condition: () => boolean) => {
+    for (let n = 0; n < 300 && !condition(); n++) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(condition());
+  };
+  try {
+    await adapter.start();
+    await until(() => settings.length === 1);
+    const initial = await local.view();
+    assert.deepEqual(initial.items.map((i) => i.id), ["a", "b", "c"]);
+    assert.ok(initial.items.every((i) => !("threadGroup" in i)));
+    assert.deepEqual(initial.connections[0]?.threadGroups, { enabled: false, canEdit: false });
+    const changes: string[][] = [];
+    adapter.watch((ids) => changes.push(ids));
+    settings[0]!({ type: "snapshot", config: { settings: { threadGroupsEnabled: true } } });
+    await until(() => adapter.threadGroups.enabled);
+    const on = await local.view();
+    assert.deepEqual(on.items.map((i) => i.threadGroup), [group, null, undefined]);
+    assert.equal(on.items[0]?.group, "work");
+    assert.deepEqual(on.connections[0]?.threadGroups, { enabled: true, canEdit: false });
+    local.setCeiling({ agents: [] });
+    assert.deepEqual((await local.view()).connections, []);
+    assert.deepEqual((await local.view()).items, []);
+    local.setCeiling({ projects: [] });
+    assert.deepEqual((await local.view()).items, []);
+    local.setCeiling({});
+    assert.deepEqual((await local.view()).items[0]?.threadGroup, group);
+    shell[0]!({ kind: "thread.updated", thread: thread("a", { group: { ...group, name: "東京" } }) });
+    await until(() => changes.length === 2);
+    assert.equal((await local.view()).items[0]?.threadGroup?.name, "東京");
+    assert.deepEqual(on.items[0]?.threadGroup, group, "the previous snapshot stays immutable");
+    settings[0]!({ type: "settingsUpdated", payload: { settings: { threadGroupsEnabled: false } } });
+    delayedConfig();
+    await until(() => !adapter.threadGroups.enabled);
+    assert.ok((await local.view()).items.every((i) => !("threadGroup" in i)));
+    assert.ok(changes.length >= 3 && changes.every((ids) => !ids.length), "a model catalog refresh can also notify, but no forced reads of reports");
+    settings[0]!({ type: "settingsUpdated", payload: { settings: { threadGroupsEnabled: true } } });
+    await until(() => adapter.threadGroups.enabled);
+    assert.equal((await local.view()).items[0]?.threadGroup?.name, "東京");
+    changes.length = 0;
+    shell[0]!({ kind: "snapshot", snapshot: { threads } });
+    await until(() => changes.length > 0);
+    assert.ok(changes.every((ids) => !ids.length), "a snapshot can rename a group without touching reports");
+    assert.deepEqual((await local.view()).items[0]?.threadGroup, group);
+    shell[0]!({ kind: "thread.updated", thread: thread("a", {
+      group: { ...group, name: "Ship" }, latestRunCompletedAt: "2026-10-16T08:05:00Z",
+    }) });
+    await until(() => changes.some((ids) => ids.includes("a")));
+    assert.equal((await local.view()).items[0]?.threadGroup?.name, "Ship");
+    t3.sockets[0]!.terminate();
+    await until(() => !adapter.connected());
+    assert.equal((await local.view()).items[0]?.threadGroup, undefined);
+    await until(() => settings.length === 2);
+    assert.equal((await local.view()).items[0]?.threadGroup, undefined);
+    settings[1]!({ type: "snapshot", config: { settings: { threadGroupsEnabled: true } } });
+    await until(() => adapter.threadGroups.enabled);
+    stopConfig();
+    await until(() => !adapter.threadGroups.enabled);
+    assert.equal(adapter.connected(), true, "an older or interrupted settings stream leaves the shell up");
+    assert.equal((await local.view()).items[0]?.threadGroup, undefined);
+  } finally {
+    await adapter.close();
+    t3.close();
+  }
+});
+
 test("T3 connection freshness waits for each connection's snapshot, including an empty reconnect", async () => {
   let push: (v: unknown) => void = () => {};
   let endStream: () => void = () => {};
@@ -796,6 +893,8 @@ test("T3 connection freshness waits for each connection's snapshot, including an
     push({ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "nix" }], threads: [thread("a")] } });
     await started;
     assert.equal(adapter.connected(), true);
+    const health: boolean[] = [];
+    adapter.watch((ids) => { if (!ids.length) health.push(adapter.connected()); });
     endStream();
     await until(() => !adapter.connected());
     assert.equal(adapter.isLoaded, true, "cached data remains loaded while disconnected");
@@ -804,6 +903,7 @@ test("T3 connection freshness waits for each connection's snapshot, including an
     push({ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "nix" }], threads: [] } });
     await until(() => adapter.connected());
     assert.deepEqual(await adapter.list(), [], "an empty first snapshot clears the old connection's threads");
+    assert.deepEqual(health, [false, true]);
   } finally {
     await adapter.close();
     t3.close();
@@ -899,6 +999,9 @@ test("T3's question has its own options as choices, and a tap answers that reque
   assert.equal((await adapter.report("done")).choices, null);
   assert.deepEqual(Object.fromEntries((await adapter.list()).map((i) => [i.id, i.questionKind])), { ask: "input", ok: "approval", busy: undefined, done: undefined });
   const tap = (questionId: string, message = "Rebase (later)") => ({ kind: "follow_up" as const, itemId: "ask", message, questionId });
+  const ordinary = { kind: "follow_up", itemId: "ask", message: "Rebase", replyPrompt: null } as const;
+  assert.equal((await adapter.execute(ordinary, "P-plain")).ok, false, "a message mustn't become an answer");
+  assert.equal((await adapter.execute({ ...ordinary, replyPrompt: { kind: "held", id: "r1" } }, "P-held")).ok, false);
   assert.deepEqual(await adapter.execute(tap("r0"), "T-1:ask"), { ok: false, error: ANSWERED }, "T3 holds another request now");
   assert.deepEqual(commands, []);
   assert.deepEqual(await adapter.execute(tap("r1"), "T-2:ask"), { ok: true });
@@ -1056,7 +1159,7 @@ test("T3's CLI mints and revokes the session with plain words only, which even t
   await revokeSession(cli, session.sessionId);
   const said = readFileSync(calls, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
   assert.deepEqual(said, [
-    ["auth", "session", "issue", "--json", "--ttl", "24h", "--label", "10and2-connector", "--scope", "orchestration:read", "--scope", "orchestration:operate"],
+    ["auth", "session", "issue", "--json", "--ttl", "24h", "--label", "10and2-connector", "--scope", "orchestration:read", "--scope", "orchestration:operate", "--scope", "diagnostics:read"],
     ["auth", "session", "revoke", "6f1c2d3e-0a4b-4c5d-8e9f-0123456789ab"],
   ]);
 
@@ -1208,7 +1311,7 @@ async function configuredT3(config: () => unknown) {
     },
   });
   const auth = { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} };
-  const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
+  const adapter = new T3Adapter({ now: () => Date.parse("2026-11-21T02:00:00Z"), baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth });
   return { t3, adapter, launches, reads: () => configReads };
 }
 
@@ -1416,6 +1519,8 @@ test("receipts: a report carries its run's checks, from command_execution exits 
   const adapter = new T3Adapter({ baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {}, auth: { issue: async () => ({ token: "good", sessionId: "s", expiresAt: new Date(Date.now() + 86400000).toISOString() }), revoke: async () => {} } });
   try {
     await adapter.start();
+    assert.deepEqual(await adapter.report("t1", "setup"), { text: "All done!", question: null });
+    assert.deepEqual(fetched, [], "checking a reply never fetches individual commands or their output");
     const report = await adapter.report("t1");
     assert.equal(report.text, "All done!");
     const edited = { edited: true as const };
@@ -1858,4 +1963,193 @@ test("T3Adapter: stop interrupts a running thread with holdQueue and refuses an 
     await adapter.close();
     t3.close();
   }
+});
+
+test("T3Adapter: usage reads token summaries and live provider + hub quota limits without leaking local paths or emails", async () => {
+  const seen: { tag: string; payload: any }[] = [];
+  const t3 = await fakeT3({
+    onRequest: (f, ws) => {
+      seen.push({ tag: f.tag, payload: f.payload });
+      if (f.tag === "orchestration.subscribeShell") {
+        ws.send(JSON.stringify({ _tag: "Chunk", requestId: f.id, values: [{ kind: "snapshot", snapshot: { projects: [{ id: "p1", title: "driver" }], threads: [] } }] }));
+      } else if (f.tag === "server.getConfig") {
+        exit(ws, f.id, {
+          settings: {},
+          providers: [
+            {
+              instanceId: "claudeAgent",
+              driver: "claudeAgent",
+              status: "ready",
+              usageLimits: {
+                checkedAt: "2026-12-09T22:00:00.000Z",
+                credentialFingerprint: "raw-oauth-fingerprint-secret",
+                windows: [
+                  { id: "five_hour", kind: "session", label: "Session", usedPercent: 32, resetsAt: "2026-12-10T01:00:00.000Z", windowDurationMins: 300 },
+                  { id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 64.5, resetsAt: "2026-12-13T00:00:00.000Z", windowDurationMins: 10080 },
+                ],
+                resetCredits: { availableCount: 1, nextExpiresAt: "2026-12-31T00:00:00.000Z" },
+              },
+            },
+          ],
+        });
+      } else if (f.tag === "server.refreshProviders") {
+        exit(ws, f.id, { providers: [] });
+      } else if (f.tag === "subscribeServerConfig") {
+        ws.send(JSON.stringify({
+          _tag: "Chunk",
+          requestId: f.id,
+          values: [
+            { version: 1, type: "snapshot", config: {} },
+            {
+              version: 1,
+              type: "usageLimitSourcesUpdated",
+              payload: {
+                sources: [
+                  {
+                    id: "hub-1",
+                    kind: "cliproxy",
+                    label: "Lattice Hub",
+                    checkedAt: "2026-12-09T22:00:00.000Z",
+                    accounts: [
+                      {
+                        id: "acc-1",
+                        driver: "codex",
+                        email: "private@example.com",
+                        plan: "Pro",
+                        usageLimits: {
+                          checkedAt: "2026-12-09T22:00:00.000Z",
+                          windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 25, resetsAt: "2026-12-14T00:00:00.000Z", windowDurationMins: 10080 }],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        }));
+      } else if (f.tag === "server.getUsageSummary") {
+        exit(ws, f.id, {
+          contractVersion: 6,
+          readAt: "2026-12-09T22:00:00.000Z",
+          timeZone: f.payload.timeZone,
+          sinceDay: f.payload.sinceDay,
+          untilDay: f.payload.untilDay,
+          buckets: [
+            {
+              day: "2026-12-09",
+              provider: "claude",
+              model: "claude-opus-4-6",
+              sourcePath: "/home/alice/.claude/projects/secret-repo/transcript.jsonl",
+              totals: { uncachedInputTokens: 100_000, cachedInputTokens: 900_000, cacheCreationTokens: 50_000, outputTokens: 20_000, reasoningTokens: 5_000 },
+              costUsd: 4.25,
+              cacheSavingsUsd: 11.5,
+              costSource: "modelPriced",
+              records: 42,
+              unpricedRecords: 0,
+              sessions: 3,
+            },
+          ],
+          sources: [
+            {
+              fingerprint: { hostId: "lattice", provider: "claude", resolvedHomePath: "/home/alice/.claude", volumeId: "dev:123", physicalSourceId: "phys-1" },
+              status: "ok",
+              scannedFiles: 5,
+              skippedFiles: 0,
+              malformedRecords: 0,
+              distinctSessions: 3,
+            },
+          ],
+          accessRequests: [{ instanceId: "cursor", driver: "cursor", provider: "cursor", paths: ["/home/alice/.cursor"] }],
+          pricing: { status: "fresh", source: "litellm", fetchedAt: "2026-12-09T00:00:00.000Z", knownModels: 200 },
+          scanDurationMs: 18,
+        });
+      }
+    },
+  });
+  const adapter = new T3Adapter({
+    baseUrl: t3.base, cli: ["t3"], label: "test", log: () => {},
+    auth: { issue: async () => ({ token: "good", sessionId: "s1", expiresAt: new Date(Date.now() + 86_400_000).toISOString() }), revoke: async () => {} },
+  });
+  try {
+    await adapter.start();
+    const snap = await adapter.usage({ kind: "all", sinceDay: "2026-12-09", untilDay: "2026-12-09", timeZone: "Europe/Copenhagen", refresh: true });
+    assert.equal(snap.sinceDay, "2026-12-09");
+    assert.equal(snap.untilDay, "2026-12-09");
+    assert.equal(snap.timeZone, "Europe/Copenhagen");
+    assert.equal(snap.buckets?.length, 1);
+    assert.equal(snap.buckets![0]!.provider, "Claude");
+    assert.equal(snap.buckets![0]!.uncachedInputTokens, 100_000);
+    assert.equal(snap.buckets![0]!.cachedInputTokens, 900_000);
+    assert.equal(snap.buckets![0]!.costUsd, 4.25);
+    assert.deepEqual(snap.accessRequests, ["Cursor"]);
+    assert.equal(snap.sources?.length, 1);
+    assert.match(snap.sources![0]!.key, /^[0-9a-f]{16}$/);
+
+    assert.equal(snap.limits?.length, 2);
+    const claude = snap.limits!.find((a) => a.provider === "Claude")!;
+    assert.equal(claude.windows.length, 2);
+    assert.equal(claude.windows[1]!.usedPercent, 64.5);
+    assert.equal(claude.resetCredits?.availableCount, 1);
+    assert.match(claude.accountKey ?? "", /^[0-9a-f]{16}$/);
+
+    const hub = snap.limits!.find((a) => a.source === "Lattice Hub")!;
+    assert.equal(hub.provider, "Codex");
+    assert.equal(hub.plan, "Pro");
+    assert.equal(hub.windows[0]!.usedPercent, 25);
+
+    // Privacy: no raw paths, emails, or credential fingerprints leave the machine.
+    const wire = JSON.stringify(snap);
+    assert.doesNotMatch(wire, /\/home\/alice/);
+    assert.doesNotMatch(wire, /private@example\.com/);
+    assert.doesNotMatch(wire, /raw-oauth-fingerprint-secret/);
+
+    // Refresh flag triggers server.refreshProviders({ limitsOnly: true, fresh: true }) and awaitRefresh on getUsageSummary.
+    assert.ok(seen.some((r) => r.tag === "server.refreshProviders" && r.payload?.limitsOnly === true && r.payload?.fresh === true));
+    assert.ok(seen.some((r) => r.tag === "server.getUsageSummary" && r.payload?.awaitRefresh === true));
+  } finally {
+    await adapter.close();
+    t3.close();
+  }
+});
+
+test("T3 resolves visibility by project and still follows running subagents and the newest provider", async () => {
+  const projects = [
+    { id: "p1", title: "Alpha", workspaceRoot: "/work/alpha" },
+    { id: "p2", title: "Beta", workspaceRoot: "/work/beta" },
+    { id: "p3", title: "Hidden", workspaceRoot: "/secret/gamma" },
+  ];
+  const threads = Array.from({ length: 300 }, (_, i) => thread(`t-${i}`, {
+    projectId: `p${i % 3 + 1}`, pendingBackgroundTasks: [], modelSelection: { instanceId: "claudeAgent", model: "opus" },
+  }));
+  const sub = thread("sub", { status: "running", lineage: { parentThreadId: "parent", relationshipToParent: "subagent" } });
+  threads.push(thread("parent"), sub);
+  let calls = 0;
+  const policy = parsePolicy(JSON.stringify({ brain: "ws://127.0.0.1:9/connector", projects: "*", actions: ["follow_up", "start_work"] }));
+  const adapter = new T3Adapter({ now: () => Date.parse("2026-12-01T04:00:00Z"), cli: ["t3"], label: "test", log: () => {}, policy,
+    visible: (root) => { calls++; return root.startsWith("/work/"); } });
+  const shell = (event: object) => (adapter as any).onShell(event);
+  (adapter as any).config = { settings: { projectSettingsFolded: true }, providers: [
+    { instanceId: "claudeAgent", driver: "claudeAgent", status: "ready", models: [{ slug: "opus", name: "Opus" }] },
+    { instanceId: "codex", driver: "codex", status: "ready", models: [{ slug: "gpt-5", name: "GPT 5" }] },
+  ] };
+  shell({ kind: "snapshot", snapshot: { projects, threads } });
+  assert.ok(calls <= 6, "two passes over the projects at most");
+  calls = 0;
+  const items = await adapter.list();
+  assert.equal(items.length, 202);
+  assert.equal(calls, 3);
+  assert.equal(items.find((i) => i.id === "parent")?.status, "running");
+  calls = 0;
+  assert.deepEqual(adapter.refusals(), {});
+  assert.equal(adapter.iconRoot("t-1"), "/work/beta");
+  assert.equal(calls, 0);
+
+  for (let k = 0; k < 20; k++) shell({ kind: "thread.updated", thread: { ...threads[0], updatedAt: `2026-12-01T02:00:${String(k).padStart(2, "0")}Z` } });
+  assert.ok(calls <= 20, "a thread update must not recheck all threads");
+  shell({ kind: "thread.updated", thread: { ...sub, status: "completed" } });
+  assert.equal((await adapter.list()).find((i) => i.id === "parent")?.status, "completed");
+  shell({ kind: "thread.updated", thread: { ...threads[0], updatedAt: "2026-12-01T03:00:00Z", modelSelection: { instanceId: "codex", model: "gpt-5" } } });
+  assert.equal(adapter.places()[0]?.models?.[0]?.id, "codex:gpt-5");
+  await adapter.close();
 });

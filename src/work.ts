@@ -9,14 +9,14 @@ import { execFileCommand } from "./command.ts";
 const AGENT_WORKTREE = /^(.*?)[/\\]\.(?:claude|codex|opencode|pi|gemini|copilot|cursor)[/\\]worktrees[/\\][^/\\]+(?:[/\\]|$)/;
 
 /**
- * The nearest folder at or above `cwd` with a `.git` (a checkout or a worktree), or null. A coding agent's own worktree
- * inside its project counts as that project, so it isn't offered as a project of its own.
+ * The nearest folder at or above `cwd` with a `.git` or `.jj` (a git checkout/worktree or Jujutsu repository), or null.
+ * A coding agent's own worktree inside its project counts as that project, so it isn't offered as a project of its own.
  */
 export function gitRoot(cwd: string): string | null {
   const inner = AGENT_WORKTREE.exec(resolve(cwd));
   if (inner && inner[1]) return gitRoot(inner[1]);
   for (let p = resolve(cwd);; p = dirname(p)) {
-    if (existsSync(join(p, ".git"))) return p;
+    if (existsSync(join(p, ".git")) || existsSync(join(p, ".jj"))) return p;
     if (dirname(p) === p) return null;
   }
 }
@@ -57,8 +57,9 @@ export function group(cwd: string): string {
 
 /**
  * Where a new worktree of the project in `root` starts, given the policy's `worktreeBase`: null when the folder isn't in
- * a git repository, which has nothing to branch, so the work runs in the folder itself; "HEAD" when the repository has
- * no branch of that name here or from origin (a project whose main branch is named otherwise); else `base`.
+ * a git repository or has no commits yet (an unborn `HEAD`, e.g. a fresh `git init` or `jj git init`), which has nothing
+ * to branch, so the work runs in the folder itself; "HEAD" when the repository has no branch of that name here or from
+ * origin (a project whose main branch is named otherwise); else `base`.
  */
 export async function worktreeStart(root: string, base: string): Promise<string | null> {
   // "error": git didn't run (not on this PATH), which says nothing about the folder; the agent's own git decides then.
@@ -68,9 +69,9 @@ export async function worktreeStart(root: string, base: string): Promise<string 
   const inside = await run("rev-parse", "--is-inside-work-tree");
   if (inside === "no") return null;
   if (inside === "error") return base;
-  if (base === "HEAD") return base;
   const has = (ref: string) => ok("rev-parse", "--verify", "--quiet", `${ref}^{commit}`);
-  return await has(`refs/remotes/origin/${base}`) || await has(`refs/heads/${base}`) ? base : "HEAD";
+  if (base !== "HEAD" && (await has(`refs/remotes/origin/${base}`) || await has(`refs/heads/${base}`))) return base;
+  return await has("HEAD") ? "HEAD" : null;
 }
 
 const git = (root: string, ...args: string[]) => new Promise<string | null>((done) =>

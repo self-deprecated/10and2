@@ -8,6 +8,8 @@ import { cardText, GIST_MAX, MORE_MAX, optionLabel, safeName, TITLE_MAX, type De
 import { capCards, fenced, MODEL_THREADS, type DecisionModel } from "./decisions-extract.ts";
 import { dataText } from "./dictate-split.ts";
 import { parseWalkSince } from "./walk.ts";
+import { exactKey } from "./project-scope.ts";
+export { exactKey, projectKey, scopeName } from "./project-scope.ts";
 
 /** An open thread as triage sees it, from the briefing's card and the work item. */
 export type TriageThread = {
@@ -37,22 +39,6 @@ export type TriageThread = {
 const DAY = 86_400_000;
 /** Untouched this long, a thread is stale in a sweep that didn't say how long. */
 export const STALE_DAYS = 3;
-export const projectKey = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-/** A project's or computer's name compared exactly, its punctuation kept: "Mac-1" is never "Mac1". */
-export const exactKey = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
-
-/**
- * The one name of `names` a spoken scope means: its exact name, else the only one it sounds like (punctuation and
- * spaces aside, "mac 1" for "Mac-1"). Null when none; an error, to ask which, when it sounds like several.
- */
-export function scopeName(said: string, names: readonly string[]): { name: string } | { error: string } | null {
-  const all = [...new Set(names.filter(Boolean))];
-  const exact = all.filter((n) => exactKey(n) === exactKey(said));
-  if (exact.length) return { name: exact[0]! };
-  const loose = all.filter((n) => projectKey(n) === projectKey(said));
-  if (loose.length === 1) return { name: loose[0]! };
-  return loose.length ? { error: `"${said}" could be ${loose.join(" or ")}. Ask which they mean.` } : null;
-}
 /** The computer a thread's group names ("driver, on Quartz"), when it names one. */
 const machineOfGroup = (group: string) => /,\s*on\s+([^,]+)$/i.exec(group)?.[1] ?? null;
 const WORD_NUMBERS: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, fourteen: 14, thirty: 30 };
@@ -144,7 +130,7 @@ export function overlapsInCode(threads: readonly TriageThread[]): { refs: string
     for (let j = i + 1; j < threads.length; j++) {
       const a = threads[i]!;
       const b = threads[j]!;
-      if (projectKey(a.project) !== projectKey(b.project)) continue;
+      if (exactKey(a.project) !== exactKey(b.project)) continue;
       const wa = words(a);
       const shared = [...words(b)].filter((w) => wa.has(w));
       if (shared.length >= 2) parent.set(root(b.ref), root(a.ref));
@@ -201,8 +187,8 @@ export async function clusterThreads(model: DecisionModel | null | undefined, th
       const refs = (Array.isArray(c?.threads) ? c.threads : []).filter((r: unknown): r is string => typeof r === "string" && byRef.has(r) && !used.has(r));
       const unique = [...new Set<string>(refs)].slice(0, 6);
       if (unique.length < 2) continue;
-      const project = projectKey(byRef.get(unique[0]!)!.project);
-      if (unique.some((r) => projectKey(byRef.get(r)!.project) !== project)) continue;
+      const project = exactKey(byRef.get(unique[0]!)!.project);
+      if (unique.some((r) => exactKey(byRef.get(r)!.project) !== project)) continue;
       for (const r of unique) used.add(r);
       const newest = unique.map((r) => byRef.get(r)!).sort((a, b) => b.lastAt - a.lastAt)[0]!;
       clusters.push({ refs: unique, survivor: typeof c.survivor === "string" && unique.includes(c.survivor) ? c.survivor : newest.ref, why: cardText(c.why, 120) ?? "" });

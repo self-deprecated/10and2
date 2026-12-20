@@ -42,6 +42,27 @@ export function digestOf(words: string): string {
 }
 
 /**
+ * Index once per list. An unclaimed new-work send can belong to any thread with a first message. When
+ * a follow-up competes for it, keep ledger order on ties. The indexed sends share typedOf's claims.
+ */
+export function indexSends(sends: Sent[]) {
+  const byItem = new Map<string, Sent[]>();
+  const unclaimed: Sent[] = [];
+  for (const s of sends) {
+    const item = s.item ?? s.found?.item;
+    if (item === undefined) { unclaimed.push(s); continue; }
+    const group = byItem.get(item);
+    if (group) group.push(s);
+    else byItem.set(item, [s]);
+  }
+  return (id: string, writes: readonly Write[]) => {
+    const own = byItem.get(id);
+    if (unclaimed.length && writes.some((w) => w.first)) return own ? sends : unclaimed;
+    return own ?? [];
+  };
+}
+
+/**
  * `WorkItem.typed` for one thread from its writes and 10 & 2's sends: each send takes the first write after it with its
  * words, in its thread (new work: only a thread's first message, in a thread made as it was sent, `NEW_WORK_MS`, by
  * `createdAt` or else that message's time), once; the rest are yours. `at`: the newest of yours;
@@ -51,6 +72,7 @@ export function digestOf(words: string): string {
  * 45ec9eccdf6f, F5: "Continue" typed 20 messages on was taken for 10 & 2's, and Away stayed on).
  */
 export function typedOf(item: string, writes: readonly Write[], sends: readonly Sent[], claim?: (key: string, found: Found) => void, createdAt?: string | null): { at: string | null; desk: string | null } {
+  if (writes.length === 0) return { at: null, desk: null };
   const ordered = [...writes].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const taken = new Set<Write>();
   const mine = sends.filter((s) => s.item === null || s.item === item);

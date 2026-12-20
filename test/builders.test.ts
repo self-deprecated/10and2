@@ -10,12 +10,14 @@ import { approve, fakeBuilder, type Fake, type Tools } from "./fixtures/builders
 import { login, refresh, revoke, SignedOut, type Tokens } from "../src/builders/oauth.ts";
 import { McpClient, Unknown } from "../src/builders/mcp.ts";
 import { BuilderAdapter } from "../src/builders/adapter.ts";
+import { Local } from "../src/local.ts";
 import { LovableSource, replyText } from "../src/builders/lovable.ts";
 import { answerTo, V0Source } from "../src/builders/v0.ts";
 import type { Policy } from "../src/policy.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
 import { removeDir } from "./fixtures/platform.ts";
 
+const NOW = Date.UTC(2026, 10, 29, 12, 0, 0);
 const build: LaunchProfile = { name: "Build", runtimeMode: "full-access", workspace: "root", interactionMode: "default" };
 const policyFor = (agent: "lovable" | "v0", o: Partial<Policy> = {}): Policy => ({ brain: "wss://unused.invalid/connector", projects: [], actions: ["follow_up", "settle", "snooze", "archive", "start_work"],
   maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: false, [agent]: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...o });
@@ -24,16 +26,16 @@ async function signedIn(fake: Fake): Promise<Tokens> {
   return login({ endpoint: fake.endpoint, scope: "mcp", open: (url) => { void approve(url); } });
 }
 
-async function harness(t: TestContext, agent: "lovable" | "v0", tools: Tools, o: { policy?: Partial<Policy>; sse?: boolean } = {}) {
+async function harness(t: TestContext, agent: "lovable" | "v0", tools: Tools, o: { policy?: Partial<Policy>; sse?: boolean; now?: () => number } = {}) {
   const fake = await fakeBuilder(tools, { sse: o.sse });
   const dir = mkdtempSync(join(tmpdir(), `10and2-${agent}-`));
   const saved: Tokens[] = [];
   const mcp = new McpClient({ endpoint: fake.endpoint, tokens: await signedIn(fake), version: "test", saved: (t) => { saved.push(t); } });
   const builder = agent === "lovable" ? new LovableSource(mcp) : new V0Source(mcp);
-  const adapter = new BuilderAdapter({ policy: policyFor(agent, o.policy), builder, db: join(dir, `${agent}.db`), log: () => {}, busyMs: 3_600_000, idleMs: 3_600_000 });
+  const adapter = new BuilderAdapter({ policy: policyFor(agent, o.policy), builder, db: join(dir, `${agent}.db`), log: () => {}, now: o.now ?? (() => NOW), busyMs: 3_600_000, idleMs: 3_600_000 });
   t.after(async () => { await adapter.close(); await fake.close(); removeDir(dir); });
   await adapter.start();
-  return { fake, adapter, saved };
+  return { fake, adapter, builder, saved };
 }
 
 // ---- Sign-in and the client ----
@@ -175,6 +177,37 @@ function lovable(o: { awaiting?: any; running?: boolean } = {}) {
   return { state, tools };
 }
 
+test("an empty builder announces a workspace rename, an outage and recovery, once each", async (t) => {
+  const { tools, state } = lovable();
+  state.projects.length = 0;
+  const { adapter, builder } = await harness(t, "lovable", tools);
+  const changes: [string[], boolean][] = [];
+  adapter.watch((ids) => changes.push([ids, adapter.connected()]));
+  const renamed = async () => [{ ...ws, name: "Renamed" }];
+  builder.places = renamed;
+  await adapter.poll();
+  assert.equal(adapter.places()[0]?.name, "Renamed");
+  builder.places = async () => { throw new Error("offline"); };
+  await adapter.poll();
+  await adapter.poll();
+  builder.places = renamed;
+  await adapter.poll();
+  await adapter.poll();
+  assert.deepEqual(changes, [[[], true], [[], false], [[], true]]);
+});
+
+test("setup requires a current builder read even when the last reply is still available", async (t) => {
+  const { adapter, builder } = await harness(t, "lovable", lovable().tools);
+  const local = new Local([{ prefix: "lovable", adapter }], policyFor("lovable"));
+  const read = builder.read.bind(builder);
+  assert.equal(await local.checkReply("lovable:p1"), "read");
+  builder.read = async () => { throw new Error("offline"); };
+  assert.equal(await local.checkReply("lovable:p1"), "failed");
+  assert.match((await local.report("lovable:p1")).text, /Your to-do list is ready/);
+  builder.read = read;
+  assert.equal(await local.checkReply("lovable:p1"), "read");
+});
+
 test("Lovable: a project is a thread, its reply read without Lovable's markup, its workspace a place", async (t) => {
   const { tools } = lovable();
   const { adapter } = await harness(t, "lovable", tools);
@@ -268,7 +301,7 @@ test("Lovable: settle, snooze and archive are kept on this computer", async (t) 
   const { adapter } = await harness(t, "lovable", tools);
   assert.deepEqual(await adapter.execute({ kind: "settle", itemId: "p1" }, "a"), { ok: true });
   assert.equal((await adapter.list())[0]!.settled, true);
-  const until = new Date(Date.now() + 3_600_000).toISOString();
+  const until = new Date(NOW + 3_600_000).toISOString();
   assert.deepEqual(await adapter.execute({ kind: "snooze", itemId: "p1", until }, "b"), { ok: true });
   assert.equal((await adapter.list())[0]!.snoozedUntil, until);
   assert.deepEqual(await adapter.execute({ kind: "archive", itemId: "p1" }, "c"), { ok: true });
@@ -382,4 +415,10 @@ test("signed out, a builder's threads stay as last read and each action says how
   assert.equal((await adapter.list()).length, 1);
   const r = await adapter.execute({ kind: "follow_up", itemId: "c1", message: "More." }, "k");
   assert.match(r.ok === false ? r.error : "", /signed out of v0\. Run 10and2 v0 login/);
+});
+
+test("a builder thread older than the 14-day visibility window is left out until it moves", async (t) => {
+  const { tools } = lovable();
+  const { adapter } = await harness(t, "lovable", tools, { now: () => NOW + 15 * 86_400_000 });
+  assert.deepEqual(await adapter.list(), []);
 });

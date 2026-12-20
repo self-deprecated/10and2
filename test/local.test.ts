@@ -123,3 +123,69 @@ test("each item says whether its work system's test runs are read: true where th
   const adapter = new Local([{ prefix: "", adapter: reads }, { prefix: "pi", adapter: not }], policy);
   assert.deepEqual((await adapter.list()).map((i) => [i.id, i.testRuns]), [["a", true], ["pi:b", false]]);
 });
+
+test("Local.list skips sends() when no item has personWrites and indexes sends once when writes exist", async () => {
+  let sendsCalls = 0;
+  const writes = new Map<string, { at: string; digest: string; desk: boolean }[]>();
+  const fake = Object.assign(new FakeAdapter([item("a"), item("b"), item("c")]), {
+    personWrites: (id: string) => writes.get(id) ?? [],
+  });
+  const local = new Local([{ prefix: "", adapter: fake }], policy, () => {
+    sendsCalls++;
+    return [{ key: "k1", item: "b", digest: "d1", at: Date.parse("2026-12-01T10:00:00Z"), found: null }];
+  });
+
+  // With empty writes on every item, sends() is not queried at all and typed is still { at: null, desk: null }.
+  const first = await local.list();
+  assert.equal(sendsCalls, 0);
+  assert.deepEqual(first.map((i) => i.typed), [{ at: null, desk: null }, { at: null, desk: null }, { at: null, desk: null }]);
+
+  // Once an item has writes, sends() is queried once and matched accurately.
+  writes.set("a", [{ at: "2026-12-01T10:05:00Z", digest: "user-msg", desk: true }]);
+  writes.set("b", [{ at: "2026-12-01T10:01:00Z", digest: "d1", desk: false }]);
+  const second = await local.list();
+  assert.equal(sendsCalls, 1);
+  assert.deepEqual(second.find((i) => i.id === "a")?.typed, { at: "2026-12-01T10:05:00Z", desk: "2026-12-01T10:05:00Z" });
+  assert.deepEqual(second.find((i) => i.id === "b")?.typed, { at: null, desk: null });
+});
+
+test("equally timed new work and a follow-up claim messages in ledger order", async () => {
+  const at = "2026-12-01T10:00:00Z";
+  const fake = Object.assign(new FakeAdapter([item("a"), item("b")]), {
+    personWrites: () => [{ at, digest: "same", desk: true, first: true }],
+  });
+  const found: string[] = [];
+  const local = new Local([{ prefix: "", adapter: fake }], policy, () => [
+    { key: "follow", item: "a", digest: "same", at: Date.parse(at) },
+    { key: "start", item: null, digest: "same", at: Date.parse(at) },
+  ], (key, f) => found.push(key + "-" + f.item));
+  assert.deepEqual((await local.list()).map((i) => i.typed?.at), [null, null]);
+  assert.deepEqual(found, ["follow-a", "start-b"]);
+});
+
+test("macOS privacy checks only list places where this process can start work", async (t) => {
+  const calls: string[] = [];
+  const remote = new FakeAdapter([]);
+  remote.places = () => { calls.push("remote"); return remote.placeList; };
+  const launcher = Object.assign(new FakeAdapter([]), {
+    workFolder(kind: string, id: string) { calls.push(kind + " " + id); return null; },
+  });
+  const local = new Local([{ prefix: "", adapter: remote }, { prefix: "cli", adapter: launcher }], policy);
+  t.after(() => local.close());
+  assert.deepEqual(await local.privacy(), []);
+  assert.deepEqual(calls, process.platform === "darwin" ? ["start_work p-proj"] : []);
+});
+
+test("an empty restricted project list exposes just a setup hint, never a path", async () => {
+  const entry = { prefix: "", adapter: new FakeAdapter([]) };
+  const privatePath = "/canary/private-folder";
+  const limited = await new Local([entry], { ...policy, projects: [privatePath] }).view();
+  assert.equal(limited.limitedProjects, true);
+  assert.ok(!JSON.stringify(limited).includes(privatePath));
+  const managed = new Local([entry], { ...policy });
+  assert.equal((await managed.view()).limitedProjects, undefined);
+  managed.setCeiling({ projects: [] });
+  assert.equal((await managed.view()).limitedProjects, true);
+  managed.setCeiling({});
+  assert.equal((await managed.view()).limitedProjects, undefined);
+});

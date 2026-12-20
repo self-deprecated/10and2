@@ -11,14 +11,14 @@ import { basename, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, ceilingFor, steers, visible, withinCeiling, RUNTIME_MODES, type Policy, type RuntimeMode } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling, RUNTIME_MODES, type Policy, type RuntimeMode } from "../policy.ts";
 import { talk, type Question } from "../pi/bridge.ts";
 import { answersFor } from "../claude/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
-import { describe } from "../util.ts";
+import { describe, promptRefusal } from "../util.ts";
 import type { Projection } from "./session.ts";
 import { AcpClient } from "./rpc.ts";
 import type { Settings, Turn } from "./turn.ts";
@@ -51,7 +51,7 @@ export interface Source {
   /** Sessions changed since `sinceMs`, and those in `also` whenever they changed. */
   sessions(sinceMs: number, also: Set<string>): Found[];
   /** One session, wherever it is (new work's, once the agent has named it). */
-  find(id: string): Found | null;
+  find(id: string, purpose?: "setup"): Found | null;
   /** Which of these are open in the agent itself now (a terminal, an editor), apart from Driver's own runs (`own` pids). */
   open(found: Found[], own: Set<number>): Set<string>;
   /** `open` is a guess from when sessions were last written (Gemini's), so what Driver's own last run wrote can look open. */
@@ -231,6 +231,8 @@ export class AcpAdapter implements Adapter {
       const p = f.projection, isOpen = !!live || (open.has(f.id) && !running.has(f.id) && !(ranAt !== null && f.mtimeMs <= ranAt + 3000));
       const question = live?.questions[0] ? questionText(live.questions[0]) : f.question;
       const pending = isOpen && !!question;
+      // The extension can ask the same words twice. Include its own ID when it has one.
+      const questionKey = live?.questions[0] ? JSON.stringify([f.id, live.questions[0].questionId, question]) : f.id + question;
       const busy = running.has(f.id) || (live ? live.status === "busy" : isOpen && p.unanswered);
       const updatedAt = [p.updatedAt, new Date(f.mtimeMs).toISOString()].filter((x): x is string => !!x).sort().at(-1)!;
       if (!isOpen && !running.has(f.id) && Date.parse(updatedAt) < cutoff) continue;
@@ -242,7 +244,7 @@ export class AcpAdapter implements Adapter {
         status: pending ? "waiting" : busy ? "running" : p.status,
         updatedAt, settled: !!overlay.settledAt && !newer(overlay.settledAt),
         snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !pending && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
-        parentId: null, pendingQuestion: pending, questionId: pending ? hash(f.id + question).slice(0, 16) : null,
+        parentId: null, pendingQuestion: pending, questionId: pending ? hash(questionKey).slice(0, 16) : null,
         lastRunAt, wroteAt: p.wroteAt, createdAt: f.createdAt,
       };
       next.set(f.id, { found: f, open: isOpen, live, item });
@@ -253,6 +255,10 @@ export class AcpAdapter implements Adapter {
       const root = gitRoot(row.found.cwd);
       // A visible subfolder must not grant a launch into its hidden repository parent.
       if (root && visible(policy, root)) this.roots.set(hash(root).slice(0, 12), root);
+    }
+    for (const root of registeredPlaces(policy)) {
+      const id = hash(root).slice(0, 12);
+      if (!this.roots.has(id)) this.roots.set(id, root);
     }
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
@@ -284,7 +290,7 @@ export class AcpAdapter implements Adapter {
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => gitRoot(r.found.cwd) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null,
+      activeAt: [...this.rows.values()].filter((r) => (gitRoot(r.found.cwd) ?? r.found.cwd) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null,
       models: this.models.map((m) => ({ ...m })) }));
   }
   async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
@@ -298,7 +304,14 @@ export class AcpAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.found.cwd)) return null;
     return { agent: this.source.agent, cwd: row.found.cwd, projectRoot: gitRoot(row.found.cwd) ?? row.found.cwd, sessionDir: row.found.sessionDir ?? null };
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
+    if (purpose === "setup") {
+      // Check just the chosen session, without a projection retained across read errors.
+      const { cwd } = this.row(id).found;
+      const fresh = this.source.find(id, purpose);
+      if (!fresh?.started || fresh.cwd !== cwd) throw new Error("That session couldn't be read.");
+      return { text: fresh.projection.replies[0]?.text ?? "", question: null };
+    }
     this.fresh();
     const r = this.row(id), p = r.found.projection, last = p.replies[0] ?? null;
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: r.item.pendingQuestion ? (r.live?.questions[0] ? questionText(r.live.questions[0]) : r.found.question) : null,
@@ -319,7 +332,7 @@ export class AcpAdapter implements Adapter {
     if (!allows(policy, action.kind, agent)) return "This machine's local policy doesn't allow that action.";
     if (action.kind === "start_work") {
       if (!this.roots.has(action.placeId)) return "That project isn't visible to 10 & 2.";
-      if (!withinCeiling(policy, action.profile, agent)) return `The ${action.profile.name} profile asks for more access than this machine allows for ${name}.`;
+      if (!withinCeiling(policy, action.profile, agent)) return ceilingRefusal(policy, action.profile, agent, name);
       const worktrees = join(this.roots.get(action.placeId)!, this.source.worktrees);
       if (action.profile.workspace === "worktree" && existsSync(worktrees) && !visible(policy, worktrees)) return "That project's worktree folder is outside 10 & 2's visible folders.";
       return null;
@@ -327,7 +340,7 @@ export class AcpAdapter implements Adapter {
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
-    if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row);
+    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(action.itemId, row);
     if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
   }

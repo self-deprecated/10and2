@@ -2,7 +2,7 @@
 // (fixtures/acp/agent.mjs) continuing and starting sessions through the detached runner, and what a launch sets.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -147,6 +147,9 @@ test("a Copilot session a terminal holds is open, even just after 10 & 2's own r
   // ...and the user resumes it in a terminal, whose Copilot holds its lock before writing anything.
   writeFileSync(join(dir, `inuse.${process.pid}.lock`), String(process.pid));
   assert.match(await adapter.check(follow(id, "x")) ?? "", /open in Copilot CLI/);
+  assert.equal((await adapter.report(id, "setup")).text, "Hello.");
+  unlinkSync(join(dir, "events.jsonl"));
+  await assert.rejects(adapter.report(id, "setup"), { message: "That session couldn't be read." });
 });
 
 test("a launch's mode and approvals: exact for new work, kept where the ceiling allows and lowered where it doesn't", () => {
@@ -245,6 +248,14 @@ function harness(t: TestContext, opts: Opts = {}) {
 }
 const follow = (itemId: string, message: string): Action => ({ kind: "follow_up", itemId, message });
 const profile = (p: Partial<LaunchProfile> = {}): LaunchProfile => ({ name: "Build", workspace: "root", runtimeMode: "full-access", interactionMode: "default", ...p });
+
+test("a setup read checks the current Gemini session, even just after a scan", async (t) => {
+  const h = harness(t), s = h.session("Ask", "Canary");
+  await h.adapter.start();
+  assert.equal((await h.adapter.report(s.id, "setup")).text, "Canary");
+  unlinkSync(s.path);
+  await assert.rejects(h.adapter.report(s.id, "setup"), { message: "That session couldn't be read." });
+});
 
 test("Gemini through ACP: listed and read; a closed session continued; new work started on a chosen model; tidy kept here", async (t) => {
   const h = harness(t), s = h.session("Fix the flaky test", "Fixed it: the clock was real.");
@@ -373,6 +384,13 @@ test("through 10 & 2's Copilot extension, an open session is sent to (steered wh
   const [w] = await adapter.list();
   assert.equal(w!.status, "waiting"); assert.equal(w!.pendingQuestion, true);
   assert.equal((await adapter.report(id)).question, "Which one? Options: Alpha / Beta.");
+  assert.equal((await adapter.execute({ kind: "follow_up", itemId: id, message: "Alpha", replyPrompt: null }, "unseen")).ok, false);
+  entry({ status: "waiting", questions: [{ questionId: "q2", title: "Which one?", options: ["Alpha", "Beta"] }] });
+  const prompt = { kind: "unknown", id: w!.questionId! } as const;
+  assert.notEqual((await adapter.list())[0]!.questionId, prompt.id);
+  assert.equal((await adapter.execute({ kind: "follow_up", itemId: id, message: "Alpha", replyPrompt: prompt }, "changed")).ok, false);
+  assert.equal(got.length, 1, "same words, different question");
+  entry({ status: "waiting", questions: [{ questionId: "q1", title: "Which one?", options: ["Alpha", "Beta"] }] });
   assert.deepEqual(await adapter.execute(follow(id, "beta please"), "l2"), { ok: true });
   assert.deepEqual({ type: got[1].type, questionId: got[1].questionId, value: got[1].value }, { type: "answer", questionId: "q1", value: "Beta" });
   assert.deepEqual(await adapter.execute(follow(id, "taken"), "l3"), { ok: false, error: "That question was already answered in Copilot CLI." });

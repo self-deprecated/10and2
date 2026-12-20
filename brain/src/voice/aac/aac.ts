@@ -38,8 +38,11 @@ const instanceOf = (module: WebAssembly.Module) => {
   return x;
 };
 
+/** Default speech bitrate for reading aloud (32 kbps mono 24 kHz AAC-LC ≈ 240 KB/min). */
+export const READING_BITRATE = 32_000;
+
 /** One stream's encoder. */
-export function aacEncoder(module: WebAssembly.Module, rate = 24_000, bitrate = 64_000): AacEncoder {
+export function aacEncoder(module: WebAssembly.Module, rate = 24_000, bitrate = READING_BITRATE): AacEncoder {
   const x = instanceOf(module);
   const enc = x.aac_open(rate, bitrate);
   if (!enc) throw new Error("couldn't start the AAC encoder");

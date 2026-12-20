@@ -7,12 +7,14 @@ import { Readable } from "node:stream";
 import type { Files } from "./files.ts";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { attachConnectors, type ConnectorMachine } from "./connectors.ts";
 import type { Config } from "./config.ts";
 import { defaults, MAX_MINUTES_CAP, type Settings } from "./settings.ts";
 import type { Beat, CallEvent, Calls } from "./calls.ts";
-import { headTail, offlineOf, setStaleAfterDays, staleAfterDays, staleAfterOf } from "./briefing.ts";
-import { TAP, type KeptReply, type Proposal, type Seen, type Store } from "./store.ts";
+import { headTail, homeNeedsYou, offlineOf, questionKey, setStaleAfterDays, staleAfterDays, staleAfterOf, type BriefingView } from "./briefing.ts";
+import { TAP, type KeptReply, type Proposal, type Seen, type Store, type TodoItem } from "./store.ts";
+import { cleanTodoProject, projectFromThread, todoProjects } from "./todos.ts";
 import { driftOf, type MemberSnap } from "./decisions.ts";
 import { markRead, newReplies, syncVisits } from "./reads.ts";
 import { WatchedReplies } from "./updates.ts";
@@ -29,34 +31,37 @@ import { followNewFrom, followNewOf, isNotify, notifyOf, setFollowNew } from "./
 import { NOT_FROM_NOTE } from "./levels.ts";
 import { wakeWordOf } from "./voice/wakeWord.ts";
 import { callBackHangUpOf, newThreadPromptOf, threadNamesOf, type CallBackHangUp, type NewThreadPrompt, type ThreadNames } from "./voice/prompts.ts";
-import { attachSession, createWebRtcSession, type LiveConn, type OpenSocket } from "./voice/live.ts";
+import { attachSession, createWebRtcSession, type LiveConn, type OpenSocket, type SessionAnswer, type ProviderTiming } from "./voice/live.ts";
 import { ROLL_LATE } from "./voice/endPolicy.ts";
 import { endsCall, type EndReason } from "./voice/endReason.ts";
 import type { Hangups } from "./voice/hangups.ts";
 import type { Recordings } from "./voice/recording.ts";
-import { REPORT_SESSION, type Flags } from "./flags.ts";
-import { buildSessionConfig, heldTold, resolveStartupPolicy, VoiceSession, type Conversations, type Greeting, type KeptDraft, type Opening, type OpeningNews, type ReadOut } from "./voice/session.ts";
+import { REPORT_SESSION, REPORT_SOURCES, type Flags, type ReportSource } from "./flags.ts";
+import { buildSessionConfig, heldTold, RECALL_DAYS, resolveStartupPolicy, VoiceSession, type Conversations, type Greeting, type KeptDraft, type Opening, type OpeningNews, type ReadOut } from "./voice/session.ts";
 import { CallView, type CallRecord } from "./voice/callview.ts";
-import { describe, spokenHost } from "./util.ts";
+import { describe, realClock, spokenHost, type Clock, type Timer } from "./util.ts";
 import { LET_RUN, NO_LONGER as HELD_NO_LONGER, toldNo } from "./held-lines.ts";
-import type { Receipt } from "./adapter.ts";
+import { watermark } from "./callback-reports.ts";
+import { replyPromptOf, sameReplyPrompt, type Receipt, type ReplyPrompt, type Report, type WorkItem } from "./adapter.ts";
+import { currentGroup, threadGroups } from "./thread-groups.ts";
 import { offlineFor } from "./offline.ts";
 import { passOver, passReplied, testsFirst, testsOf, type PassRun } from "./receipts.ts";
 import { newThreadDefaultsOf, placeParts, spokenPlaces, type NewThreadDefaults } from "./places.ts";
 import { codingModels } from "./thread-models.ts";
-import type { ConsentHolder, Props } from "./analytics.ts";
+import { callbackTraceId, type ConsentHolder, type Props } from "./analytics.ts";
 import { recentDrives, summarize, summaryText } from "./drives.ts";
-import { assemble, dictatedParts, DRAFT_MAX, draftStateOf, isNewThread, mentionedPlaces, newThreadName, newThreadTarget, parseDraft, parseNewThread, placedTarget, REPLY_PARTS_MAX, tappedReplies, tappedReply, tappedWords, wordCount, type Draft, type NewThread } from "./drafts.ts";
+import { assemble, dictatedParts, DRAFT_MAX, draftStateOf, isNewThread, isQuestionKey, mentionedPlaces, newThreadName, newThreadTarget, parseDraft, parseNewThread, placedTarget, REPLY_PARTS_MAX, tappedReplies, tappedReply, tappedWords, wordCount, type Draft, type NewThread } from "./drafts.ts";
 import { ANSWERED as ANSWERED_NOTE, approvedOf, confirmOf, MOVED_ON, parseUntil, placeOptions, READBACK_ALL, RETRY_MS, tapVia, trackChange, WRITE_OFFLINE, type ConfirmLevels, type KeepReplies, type TapAction } from "./proposals.ts";
 import { accessLine } from "./later-lines.ts";
 import { SHOWN, timeline, timelineQuery } from "./timeline.ts";
 import { vocabularyRoute } from "./vocabulary.ts";
 import type { RecordSpend } from "./spend.ts";
-import { keepsThroughStop, TEST_RING, TEST_RING_IN_MS, type PhoneInput, type Ringer } from "./ring.ts";
+import { keepsThroughStop, savePhoneZone, TEST_RING, TEST_RING_IN_MS, type PhoneInput, type Ringer } from "./ring.ts";
 import type { Choices, Engine } from "./engine.ts";
 import type { Boards } from "./board.ts";
 import { armable, CARD, SHEET, SIRI_NOTES_OFF, WHENS } from "./watch-card.ts";
 import { helloNews, notWrittenLine, type ReachOut } from "./reach.ts";
+import { isAgentTimedReachOut, readAgentRing, resumeAgentRing, saveAgentRing, SignalRouter, validateAgentRingPatch } from "./agent-ring.ts";
 import { headOf } from "./rules.ts";
 import { AUTO_PREFIX, checkSpec, parseRule, RULE_OPTIONS, specFromSheet, type SpecContext } from "./automations.ts";
 import type { LoopMode, Wait } from "./waits.ts";
@@ -64,11 +69,12 @@ import { spokenLength, validZone } from "./zone.ts";
 import { confirmUnder, privacyFrom, privacyOf, setPrivacy } from "./privacy.ts";
 import { isAt, NO_LONGER_WAITING, type At } from "./faceid.ts";
 import { rulesRoute } from "./rules-routes.ts";
-import { batchProject, DICTATE_AT_ONCE, DICTATION_MAX, routeDictation, selected as batchSelected, splitGishgallop, type BatchItem, type DictateBatch, type DictateModel, type RouteThread } from "./dictate-split.ts";
+import { batchProject, DICTATE_AT_ONCE, DICTATION_MAX, RECENT_MS, routeDictation, selected as batchSelected, splitGishgallop, type BatchItem, type DictateBatch, type DictateModel, type RecentAct, type RouteThread } from "./dictate-split.ts";
 import { claimItems, settleItem, stalled, type StartOutcome } from "./dictate-items.ts";
 import { cleanTitle } from "./titles.ts";
 import { skillsRoute } from "./skills-routes.ts";
 import { preferencesRoute } from "./preferences.ts";
+import { contextOf, contextRoute } from "./user-context.ts";
 
 /**
  * What a 503 says while the reading voice is switched off (settings `readingEngine`): the phone reads it in its own
@@ -79,16 +85,22 @@ export const READING_OFF = "The natural voice is off for now; your phone's voice
 /** A session request that can't go ahead, for a reason the phone shows the user. */
 class Refused extends Error {}
 
+export const stagedCallback = (body: { mode?: unknown; staged?: unknown } | null) => body?.mode === "callback" && body.staged === true;
+export const CALL_IN_PROGRESS = "A call is already in progress.";
+
 /** Answering the test call as a call (a phone that doesn't know it): refused, real or demo, with this. */
-const TEST_CALL_ANSWERED = "That was a test call. Call me back is working.";
+const TEST_CALL_ANSWERED = "That was a test call. Ring Me Back is working.";
 
 export type ServerDeps = ToolDeps & {
+  clock?: Clock;
   conversations: Conversations;
   connectors?: ConnectorMachine[];
   /** Records every session as OpenAI creates it, and hangs it up until OpenAI confirms it's over. */
   hangups: Hangups;
   log: (m: string) => void;
   refresh: () => Promise<void>;
+  /** Keep an unfinished refresh alive after an early answer on a host that can suspend between requests. */
+  waitUntil?: (work: Promise<void>) => void;
   /** Records each session's events, when recording is on. */
   recordings?: Recordings;
   /**
@@ -106,7 +118,7 @@ export type ServerDeps = ToolDeps & {
    */
   dictate?: { route?: DictateModel; split?: DictateModel };
   /** Creates the GPT-Live session; tests swap in a fake. */
-  createSession?: typeof createWebRtcSession;
+  createSession?: (...args: Parameters<typeof createWebRtcSession>) => Promise<SessionAnswer & Partial<ProviderTiming>>;
   /** Attaches the sideband to a session that exists (after a restart, `reattach`); tests swap in a fake. */
   attachSession?: (sessionId: string, log: (m: string) => void, track: { close: (id: string) => void }, openSocket: OpenSocket) => Promise<LiveConn>;
   /** Which brain this is (`brainRev`): reported with the state, and in each session's recording, flags and log. */
@@ -156,14 +168,33 @@ export type ServerDeps = ToolDeps & {
    * `Level.fastMode`): without, the phone's Fast mode is ignored. Lattice has none, so it's always allowed there.
    */
   fastMode?: () => boolean;
+  /**
+   * The account's context file (user-context.ts) where this world's store doesn't keep it: the cloud's Demo object, as
+   * the account's brain sent it with the call. Without, the account's own store's (`api`'s `own`, Lattice's demo too).
+   */
+  userContext?: () => string;
 };
+
+/** An older phone's Memory window (`memoryDays`) as the days a call recalls: 0 to 30, as Memory kept them. */
+const legacyRecallDays = (days: unknown) => Math.min(Math.max(Math.round(Number(days)) || 0, 0), 30);
+
+/**
+ * The days a session recalls: as kept; for one kept before Memory was taken out (9 December), its `memoryDays` (0 for
+ * Memory off); for one kept between, `recall` false for none; else `RECALL_DAYS`.
+ */
+export const recallDaysOf = (made: { recallDays?: number; recall?: boolean; memoryDays?: number }) =>
+  made.recallDays ?? (made.memoryDays !== undefined ? legacyRecallDays(made.memoryDays) : made.recall === false ? 0 : RECALL_DAYS);
 
 /** Makes a fresh demo world: each demo starts from the same workspace. */
 export type DemoWorlds = () => Promise<ServerDeps & { close(): Promise<void> }>;
 
+type CloudTiming = { authMs?: number; doPreambleMs?: number; otherWorld?: Promise<"idle" | "busy" | "unavailable"> };
+type RequestTiming = CloudTiming & { arrival: number };
+type OpeningTiming = RequestTiming & { traceId?: string; queueMs: number; caughtUpMs: number; openingReadsMs: number };
+
 /** One world's API (the real brain's, or a demo's): every `/api/` route, past the access checks. */
 type Api = {
-  handle(req: Request, url: URL, body?: any): Promise<Response>;
+  handle(req: Request, url: URL, timing: RequestTiming, body?: any): Promise<Response>;
   /** Ends its live session, if any: another world's is starting (one person, one live session). */
   closeActive(): void;
   /** After a restart: takes back the session the last run left live, if it can; returns the ids it took. */
@@ -172,8 +203,10 @@ type Api = {
   knows(id: string): boolean;
   /** The live session in memory, for the registry's heartbeat; null when there's none. */
   heartbeat(): Beat | null;
-  /** Ends session `id` if it's the live one (staff, from Ops); never another, such as the user's next call. */
-  closeSession(id: string): "ended" | "not_current";
+  busy(): boolean;
+  canEvict(): boolean;
+  /** Ends only session `id`, for staff or a start whose SDP couldn't be delivered. */
+  closeSession(id: string, reason?: "stopped_before_start"): "ended" | "not_current";
   close(): Promise<void>;
 };
 
@@ -182,8 +215,6 @@ const GONE = "That thread isn't open any more.";
 /** Room for a dictated reply (drafts.ts `DRAFT_MAX`) alongside the SDP offer. */
 const MAX_BODY = 128 * 1024;
 const CONVERSATION_ID = /^[\w-]{8,64}$/;
-/** How long the phone's memory setting keeps notes when a client doesn't say (the desk page, older apps). */
-const DEFAULT_MEMORY_DAYS = 3;
 /** How far back `GET /api/usage` counts. */
 const USAGE_DAYS = 30;
 /**
@@ -193,15 +224,49 @@ const USAGE_DAYS = 30;
 const REJOIN_MS = 30 * 60_000;
 /** How long a refresh may hold the request before the caller gets the briefing as it stands. */
 const REFRESH_WAIT_MS = 10_000;
+/** A nearly finished refresh can answer just once, without an extra trip for the phone. */
+const QUESTION_GRACE_MS = 80;
+/** Prefer a summary with answer buttons. A lone question might otherwise wait for every other report. */
+const PREVIEW_GRACE_MS = 300;
 /** How long bringing the briefing up to date (`Briefing.catchUp`, no model call) may hold a call's start. */
 const CATCH_UP_MS = 3_000;
+/** The provider's WebRTC initialization minimum, used when a staged session ends without a usage count. */
+const STAGED_FALLBACK_BILLED_S = 15;
 
 /** What an error's status means, for the phone's logic (docs/launch/contracts.md §1); `error` is for people. */
-const CODES: Record<number, string> = { 400: "bad_request", 401: "sign_in", 402: "out_of_credits", 403: "forbidden", 404: "not_found", 409: "refused", 429: "slow_down" };
+const CODES: Record<number, string> = { 400: "bad_request", 401: "sign_in", 402: "out_of_credits", 403: "forbidden", 404: "not_found", 409: "refused", 410: "expired", 429: "slow_down" };
 
 function send(status: number, body: unknown): Response {
   const coded = status >= 400 && body && typeof body === "object" && !("code" in body) ? { ...body, code: CODES[status] ?? "server" } : body;
   return new Response(JSON.stringify(coded), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+
+/** Strong ETag for a serialized JSON payload (first 16 hex chars of SHA-256). */
+export function etagOf(text: string): string {
+  return `"${createHash("sha256").update(text).digest("hex").slice(0, 16)}"`;
+}
+
+/** Whether `If-None-Match` matches `etag` (handles exact, weak `W/`, and comma-separated tag lists). */
+export function matchesEtag(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const want = etag.replace(/^W\//, "");
+  return header.split(",").some((part) => {
+    const t = part.trim();
+    return t === "*" || t.replace(/^W\//, "") === want;
+  });
+}
+
+/**
+ * JSON response with an `ETag` and `Cache-Control: private, no-cache`, answering `304 Not Modified` when the
+ * caller's `If-None-Match` matches. Pass `etagInput` when a volatile field (such as `ageMs`) should not bust the ETag.
+ */
+export function sendConditional(req: Request, status: number, body: unknown, etagInput?: unknown): Response {
+  const text = JSON.stringify(body);
+  const etag = etagOf(etagInput === undefined ? text : JSON.stringify(etagInput));
+  if (status === 200 && matchesEtag(req.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers: { etag, "cache-control": "private, no-cache", vary: "accept-encoding" } });
+  }
+  return new Response(text, { status, headers: { "content-type": "application/json", etag, "cache-control": "private, no-cache", vary: "accept-encoding" } });
 }
 
 /**
@@ -211,7 +276,7 @@ function send(status: number, body: unknown): Response {
 export function choicesOf(body: any): Choices | string {
   const c: Choices = {};
   if (body.when !== undefined) {
-    if (!(WHENS as readonly unknown[]).includes(body.when)) return "when must be replies, tests, fails or trouble";
+    if (!(WHENS as readonly unknown[]).includes(body.when) && body.when !== "declared_done") return "when must be replies, tests, fails, trouble or declared_done";
     c.when = body.when;
   }
   if (body.then !== undefined) {
@@ -231,9 +296,32 @@ export function choicesOf(body: any): Choices | string {
 
 async function readJson(req: Request): Promise<any> {
   if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) throw new Error("body too large");
-  const body = await req.arrayBuffer();
-  if (body.byteLength > MAX_BODY) throw new Error("body too large");
-  return JSON.parse(new TextDecoder().decode(body) || "{}");
+  const raw = await req.arrayBuffer();
+  if (raw.byteLength > MAX_BODY) throw new Error("body too large");
+  let bytes: Uint8Array;
+  const encoding = req.headers.get("content-encoding")?.toLowerCase().trim();
+  if (encoding === "gzip" && raw.byteLength > 0) {
+    const stream = new Response(raw).body!.pipeThrough(new DecompressionStream("gzip"));
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BODY) {
+        await reader.cancel().catch(() => {});
+        throw new Error("body too large");
+      }
+      chunks.push(value);
+    }
+    bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { bytes.set(c, offset); offset += c.byteLength; }
+  } else {
+    bytes = new Uint8Array(raw);
+  }
+  return JSON.parse(new TextDecoder().decode(bytes) || "{}");
 }
 
 /** A request's method and headers as the checks below read them, header names in lower case (as `node:http` has them). */
@@ -368,9 +456,8 @@ function phoneInputOf(body: any, install: string | null, token: string | null): 
   return {
     install, env: body.env, ...(token ? { token } : {}), ...(alertToken ? { alertToken } : {}),
     ...(typeof body.notifications === "boolean" ? { notifications: body.notifications } : {}), ...(tz ? { tz } : {}), ...(typeof body.car === "boolean" ? { car: body.car } : {}),
-    // Whether this build registers the write categories (Fable's 4-K): each registration says, so a build without them
-    // (an older one, or one put back) is sent today's.
-    ...(install ? { writes: body.writes === true } : {}),
+    // Whether this build registers the write categories (Fable's 4-K) and honors `connectOnAnswer` (agent-cli.md §5).
+    ...(install ? { writes: body.writes === true, connectOnAnswer: body.connectOnAnswer === true } : {}),
   };
 }
 
@@ -384,6 +471,7 @@ const announceOf = (body: any): boolean => body.announceNewsOnStart !== false &&
 
 /** The most kept replies one Send all sends. */
 const SEND_ALL_MAX = 50;
+const FIXED_CHOICE = "That draft answers the thread's question with one of its own choices. Send it on its own, as it is.";
 
 /** How linked documents are handled with readings: "offer" (default), "after", or "off". */
 const documentsOf = (v: unknown): DocumentsReading => (v === "after" || v === "off" ? v : "offer");
@@ -401,11 +489,14 @@ const styleOf = (body: any, style: unknown, fastAllowed: boolean): ReadingStyle 
  * One world's API: the real brain's, or a demo world's. `own`: the user's own store, for what's theirs in a demo world
  * too (how long a question may wait before it's stale, `GET /api/account`).
  */
-function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store): Api {
+function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pick<Store, "get"> & Partial<Pick<Store, "set">> = deps.store): Api {
   const updates = new WatchedReplies(deps);
   const brainRev = deps.brainRev ?? "dev";
   /** Fast mode may be used now: the account's level (`ServerDeps.fastMode`), and never in a demo world. */
   const fastAllowed = () => !deps.demo && (deps.fastMode?.() ?? true);
+  const signalStore = { get: (k: string) => own.get(k), set: (k: string, v: string) => (own.set ? own.set(k, v) : deps.store.set(k, v)) };
+  /** The account's context file now, in a demo world too (`GET /api/context` is always the account's). */
+  const userContextNow = () => deps.userContext?.() ?? contextOf(own).text;
   /** The settings a call starting now gets. */
   const current = (): Settings => deps.settings?.() ?? defaults(cfg);
   /**
@@ -433,6 +524,144 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   // stop after that, while it's queued, preparing or being created, ends its session as soon as it exists, before it
   // says anything.
   let active: { id: string; conversationId: string; session: VoiceSession; view: CallView } | null = null;
+  const clock = deps.clock ?? realClock;
+  /** Per-requestId idempotency cache for CLI `s-` signal replies. */
+  const sigReplyCache = new Map<string, { sigId: string; message: string; status: number; body: Record<string, unknown> }>();
+  const signalRouter = new SignalRouter({
+    store: signalStore,
+    inCall: () => active !== null,
+    canPush: () => deps.ringer?.canPush() ?? false,
+    canRingPhone: () => (deps.engine ? deps.engine.canAgentRing() : (deps.ringer?.canRing() ?? false)),
+    outsideHours: () => deps.engine?.isOutsideHours() ?? false,
+    hasMatchingRule: (sig, fullItemId) => deps.engine?.hasAgentRingRule(sig, fullItemId) ?? false,
+    onDone: async (entry) => {
+      if (!entry.signal.threadId) return { matched: false, readyToRing: false };
+      const createdAt = Date.parse(entry.signal.createdAt);
+      return await deps.waits.declareDone(entry.itemId, Number.isFinite(createdAt) ? createdAt : undefined);
+    },
+    deliver: async (entry, wantRing) => {
+      const handle = entry.signal.threadId
+        ? (deps.briefing.names().get(entry.itemId) ?? entry.signal.source ?? "An agent")
+        : (entry.signal.source ?? "A script");
+      let deliveredInCall = false;
+      if (active) {
+        const prefix = entry.signal.verb === "ask" ? `${handle} asks:` : entry.signal.verb === "done" ? `${handle} says it's done:` : `${handle} says:`;
+        deliveredInCall = active.session.noteSignal(`${prefix} ${entry.signal.text}`);
+      }
+      if (deps.engine) {
+        return await deps.engine.deliverCliSignal({
+          signal: entry.signal,
+          itemId: entry.itemId,
+          handle,
+          machine: entry.machine,
+          wantRing,
+          inCall: deliveredInCall,
+        });
+      }
+      return { channel: deliveredInCall ? "call" : "kept", rang: false, quiet: false };
+    },
+    onCancel: async (entry, by) => {
+      await deps.engine?.cancelCliSignal(entry.signal.id, by);
+    },
+    log: deps.log,
+  });
+  deps.proposals.setSignalRouter?.(signalRouter);
+  const stopSignals = deps.adapter?.watchSignals?.((link) => {
+    void signalRouter.syncLink(link).catch((e) => deps.log(`signals: sync failed (${describe(e)})`));
+  });
+  for (const link of deps.adapter?.signalLinks?.() ?? []) {
+    void signalRouter.syncLink(link).catch((e) => deps.log(`signals: initial sync failed (${describe(e)})`));
+  }
+  let stagedSession: { sessionId: string; conversationId: string; live: LiveConn; promote: () => void; close: () => Promise<void> } | null = null;
+  const closingStages = new Set<Promise<void>>();
+  // Replaced sessions may still be writing their last receipts.
+  const sessions = new Set<VoiceSession>();
+
+  function closeStaged(id = stagedSession?.sessionId) {
+    if (stagedSession && stagedSession.sessionId === id) return stagedSession.close();
+  }
+
+  /** A ringing sideband hears only provider usage and closure. The normal session takes it over synchronously on Answer. */
+  function stage(live: LiveConn, sessionId: string, conversationId: string, promote: () => void, snapshot: Settings, fast: boolean) {
+    let owned = true;
+    let billed: number | null = null;
+    const done = Promise.withResolvers<void>();
+    let timer: Timer = clock.setTimeout(() => close(), 50_000);
+    timer.unref();
+    function release() {
+      if (stagedSession?.sessionId === sessionId) stagedSession = null;
+      clock.clear(timer);
+    }
+    function recordBilled(seconds: number) {
+      billed = seconds;
+      try {
+        deps.spent?.({ op: "call", sessionId, model: snapshot.liveModel, seconds });
+      } catch (e) {
+        deps.log(`voice ${sessionId}: couldn't record spend for ${seconds} s (${describe(e)})`);
+      }
+      if (deps.meter) {
+        try {
+          void Promise.resolve(deps.meter.voice(sessionId, seconds, snapshot, fast))
+            .then(({ out }) => { if (out) closeStaged(sessionId); })
+            .catch((e) => deps.log(`voice ${sessionId}: couldn't meter ${seconds} s (${describe(e)})`));
+        } catch (e) {
+          deps.log(`voice ${sessionId}: couldn't meter ${seconds} s (${describe(e)})`);
+        }
+      }
+    }
+    function finish(confirmed = false) {
+      if (!owned) return;
+      owned = false;
+      release();
+      try {
+        if (billed === null) recordBilled(STAGED_FALLBACK_BILLED_S);
+        if (confirmed) deps.store.sessionClosed(sessionId);
+        deps.store.endSession(sessionId, billed, { kind: "stopped_before_start" });
+      } catch (e) {
+        deps.log(`voice ${sessionId}: couldn't record the end of the staged session (${describe(e)})`);
+      } finally {
+        live.terminate(); // The hangup reaper retries until the provider confirms.
+        closingStages.delete(done.promise);
+        done.resolve();
+      }
+    }
+    function close() {
+      release();
+      closingStages.add(done.promise);
+      // Acknowledge the decline immediately, but keep listening for the provider's final billed seconds.
+      timer = clock.setTimeout(finish, 3_000);
+      timer.unref();
+      try {
+        if (live.closed) finish();
+        else live.send({ type: "session.close" });
+      } catch {
+        finish();
+      }
+      return done.promise;
+    }
+    live.onEvent((ev) => {
+      if (!owned) return;
+      if (ev.type !== "session.closed" && ev.type !== "session.usage.updated") return;
+      const seconds = ev.usage?.seconds;
+      if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > (billed ?? -1)) recordBilled(seconds);
+      if (ev.type === "session.closed") finish(true);
+    });
+    live.onClose(() => finish());
+    stagedSession = { sessionId, conversationId, live, close, promote: () => {
+      release();
+      owned = false;
+      promote();
+    } };
+    if (live.closed) finish();
+  }
+  // In-flight report writes by `requestId` (with their normalized payload, excluding `logRun` so retries with freshly
+  // flushed logs still match), and synchronously reserved daily slots so concurrent requests can't bypass the cap.
+  const reporting = new Map<string, { text: string; source: ReportSource; conversationId: string | null; promise: Promise<{ status: number; body: Record<string, unknown> }> }>();
+  const reportReservedByDay = new Map<string, number>();
+  const REPORT_ID = /^[\w-]{8,64}$/;
+  const REPORT_TEXT_MAX = 4000;
+  const REPORTS_PER_DAY = 10;
+  let activeStarts = 0;
   let creating: Promise<unknown> = Promise.resolve();
   /**
    * What the phone shows of the call (`GET /api/calls/current`): `starting` while a session is being made (its agenda
@@ -494,6 +723,32 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   const fresh = (u: Untold | undefined) => !!u?.replies.length && Date.now() - u.at <= UNTOLD_MS;
   for (const [id, u] of untold) if (!fresh(u)) dropUntold(id);
 
+  const listItems = () => deps.adapter.list().catch(() => null);
+  const byId = (items: WorkItem[] | null) => new Map(items?.map((i) => [i.id, i]));
+
+  /** Only report data is shared. Routing, presentation, and ownership all belong to the call that actually opens. */
+  function matchingItem(r: Wait["replies"][number], items: Map<string, WorkItem>) {
+    const item = items.get(r.itemId);
+    // A passing test run has a synthetic heard watermark. Its run and checks are checked live by readReply.
+    if (!item || r.midRun || !deps.adapter.connected(r.itemId)) return;
+    const seen = watermark(item);
+    if (r.seen.runAt === seen.runAt && r.seen.question === seen.question) return item;
+  }
+
+  if (deps.ringer) deps.ringer.prepare = (w, items) => {
+    const prepare = async () => {
+      if (!w?.ready) return;
+      const snapshot = items ?? byId(await listItems());
+      await Promise.all(w.replies.map((r) => {
+        if (r.offline || r.held) return;
+        const item = matchingItem(r, snapshot);
+        if (item) return deps.briefing.callbackReports.read(item, "ring");
+      }));
+    };
+    void prepare().catch((e) => deps.log(`ring: couldn't prepare its reply (${describe(e)})`));
+    void caughtUp();
+  };
+
   /** An answer to the phone, with where the user is in the modes that nest when any is open (`modes`, contracts §3). */
   const withModes = (body: object) => {
     const v = modesNow(deps.store).view;
@@ -508,10 +763,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
    * conversation, or a new conversation, when the phone lost track of the one it held for (it crashed, or the app was
    * closed, while holding). Then the session joins that conversation, so `conversationId` may change. That holds only
    * while the news is fresh (`READY_MS`, `UNTOLD_MS`), and never for `mode: "new"`, an explicitly fresh conversation.
-   * Otherwise a session with no conversation rejoins the last one, if it was in use in the last `REJOIN_MS` and memory
-   * is on (`memoryDays` > 0; 0 for a client that doesn't say, such as the desk page, whose new tab is a new conversation).
+   * Otherwise a session with no conversation rejoins the last one, if it was in use in the last `REJOIN_MS` and the
+   * client rejoins (`rejoins`: a phone; not the desk page, whose new tab is a new conversation).
    */
-  async function opening(conversationId: string | null, mode: unknown, accepted: number, memoryDays: number, reachOut: string | null = null, itemId: string | null = null): Promise<{ conversationId: string | null; open: Opening; created?: () => void; news?: boolean; heard?: Heard[] }> {
+  async function opening(conversationId: string | null, mode: unknown, accepted: number, rejoins: boolean, reachOut: string | null = null, itemId: string | null = null): Promise<{ conversationId: string | null; open: Opening; created?: () => void; news?: boolean; heard?: Heard[] }> {
     if (!conversationId && mode === "thread" && itemId) {
       const found = namedItems(deps.briefing).find((n) => n.id === itemId);
       if (found) {
@@ -536,10 +791,12 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // opens as that wait's call-back, as today, and tells the rest of that news after the wait's own. A demo world has no
     // engine: its call-back is stage 1's, its wait's own news, and nothing else's.
     let untoldNews: ReachOut[] = [];
+    let listed: WorkItem[] | null | undefined;
     if (mode === "callback" && deps.engine) {
       // While a mode is open (modes.ts), a call-back tells the news it was opened for and what's in the mode, not other
       // threads': those stay untold, held by the call's firewall until the user leaves the mode.
-      const news = inMode(await deps.engine.callBack(reachOut), reachOut);
+      listed = await listItems();
+      const news = inMode(await deps.engine.callBack(reachOut, listed), reachOut);
       // An offline call's missed-call Call back opens the conversation it rang (`rangFor`).
       const own = reachOut ? (news?.[0].rangFor ?? news?.[0].conversationId) : undefined;
       const ready = own ? deps.waits.get(own) : null;
@@ -574,14 +831,23 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       // deadline's done since it, looked at late, its reply (the fourth review of 3.6 to 3.8), never "still working".
       const outcome = (r: (typeof told)[number]) => (r.stopped ? "stopped" : r.late ? "finished" : r.midRun ? "passing" : w.mode?.checkIn !== undefined && r.outcome === "never started" ? "idle" : r.outcome);
       // A held command whose thread this wait tells as holding it already: its line once (stage 4c).
-      const others = (await Promise.all(rest.map((r) => newsReplies(w.conversationId, r)))).flat().filter((o) => !o.reply.held || !told.some((t) => t.held && t.itemId === o.itemId));
-      const replies = [
-        // Working as last seen on a computer offline then: not known, nothing read (the Skeptic's finding on 3.6 to 3.8).
-        // What its tests did, from the computer (stage 3.10), said first, word for word.
-        // Holding a command for the user, and holding it still: its hold's line (Fable's ruling on pass B1's review).
-        ...(await Promise.all(told.map((r) => (r.offline ? unknownReply(r.handle, r.offline) : (r.held ? heldReply(r.handle, r.itemId) : null) ?? readReply(w.conversationId, r.itemId, r.handle, outcome(r), { ...(r.outcome === "timed out" && !r.late ? { waited } : {}), ...(all ? { all } : {}), ...(r.tests ? { first: testsFirst(r.handle, r.tests) } : {}) }, r.tests?.run))))),
-        ...others.map((o) => o.reply),
-      ];
+      const snapshot = byId(listed === undefined ? await listItems() : listed);
+      const [otherParts, waitedReplies] = await Promise.all([
+        Promise.all(rest.map((r) => newsReplies(w.conversationId, r))),
+        Promise.all(told.map((r) => {
+          if (r.offline) return unknownReply(r.handle, r.offline);
+          const held = r.held && heldReply(r.handle, r.itemId);
+          if (held) return held;
+          const item = matchingItem(r, snapshot);
+          const report = item && deps.briefing.callbackReports.read(item, "answer");
+          return readReply(w.conversationId, r.itemId, r.handle, outcome(r), {
+            ...(r.outcome === "timed out" && !r.late ? { waited } : {}),
+            ...(all ? { all } : {}), ...(r.tests ? { first: testsFirst(r.handle, r.tests) } : {}),
+          }, r.tests?.run, report);
+        })),
+      ]);
+      const others = otherParts.flat().filter((o) => !o.reply.held || !told.some((t) => t.held && t.itemId === o.itemId));
+      const replies = [...waitedReplies, ...others.map((o) => o.reply)];
       const open: Opening = { kind: "callback", replies };
       const id = conversationId;
       return {
@@ -593,22 +859,19 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           const whose = [...told.map((r) => ({ itemId: r.itemId, handle: r.handle, seen: r.seen })), ...others.map(({ itemId, handle, seen }) => ({ itemId, handle, seen }))];
           const news = { at: Date.now(), replies: whose.map((r, i) => ({ ...r, reply: replies[i] })) };
           const own = deps.waits.get(id) === w;
-          // The wait becomes untold news, and the call-back owns the rest it tells, in one transaction (a crash can't
-          // keep one without the other). If that fails, this throws and the session is ended: the wait is still there,
-          // for the next try, and so is every other, in memory too (owning drops them there only once it's kept). None
-          // of the rest is the wait's own (`mine`), so owning it never drops this wait.
-          const facts = own ? (deps.engine?.factsOf(w) ?? []) : [];
-          deps.store.callBackStarted(id, news, own, rest.length ? () => deps.engine?.owned(rest.map((r) => r.key)) : undefined)?.();
+          // The wait, its saved opening, and every reach-out it owns change in one SQLite commit.
+          // Only then take the wait in memory (including callback_started) and release other spent waits.
+          const keys = [...rest.map((r) => r.key), ...(own ? deps.engine?.factsOf(w) ?? [] : [])];
+          const release = deps.store.callBackStarted(id, news, own, () => deps.engine?.owned(keys));
           if (own) deps.waits.take(id);
-          // The call-back owns its wait's facts' reach-outs now, once the wait is taken: nothing else delivers them.
-          deps.engine?.owned(facts)();
+          release?.();
           for (const [other, u] of untold) if (!fresh(u)) dropUntold(other);
           untold.set(id, news);
         },
       };
     }
     const joined = !conversationId;
-    const recent = joined && memoryDays > 0 ? deps.store.lastConversation(Date.now() - REJOIN_MS) : null;
+    const recent = joined && rejoins ? deps.store.lastConversation(Date.now() - REJOIN_MS) : null;
     if (!conversationId) {
       // Likewise news a call-back hadn't finished telling when the phone lost track of it (fresh only).
       const newest = [...untold].filter(([, u]) => fresh(u)).sort((a, b) => b[1].at - a[1].at)[0]?.[0];
@@ -773,6 +1036,17 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     const holding = r.news.still?.held?.find((x) => x.handle === r.news.handle);
     const held = holding && !r.news.still?.late?.includes(holding.handle) ? heldReply(holding.handle, holding.itemId) : null;
     if (held) return Promise.resolve(held);
+    // CLI signals (`sig:` reach-outs): open directly from the stored ask/summary for both bound threads and standalone scripts.
+    if (r.key.startsWith("sig:")) {
+      const isAsk = r.kind === "question";
+      const choicesText = r.choices?.length ? ` Options: ${r.choices.join(", ")}.` : "";
+      const text = isAsk ? `${r.ask ?? ""}${choicesText}`.trim() : (r.words ?? "");
+      return Promise.resolve({
+        handle: r.news.handle,
+        outcome: isAsk ? "question" : "finished",
+        report: { text, progress: null, question: isAsk ? (r.ask ?? null) : null },
+      });
+    }
     const [outcome, more] = outcomeOf(r);
     return readReply(conversationId, r.news.itemId, r.news.handle, outcome, { ...more, ...(r.news.tests ? { first: testsFirst(r.news.handle, r.news.tests) } : {}) }, r.news.tests?.run);
   }
@@ -790,8 +1064,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
    * A thread's reply for a call-back. One that can't be read now (T3 is down) never stops the session: it's `unread`.
    * `pass`: a tests watch's mid-run pass's run (the review of 45ec9eccdf6f, F6).
    */
-  async function readReply(conversationId: string, itemId: string, handle: string, outcome: string, more: Pick<Reply, "waited" | "all" | "first"> = {}, pass?: PassRun): Promise<Reply> {
-    const rep = await deps.adapter.report(itemId).catch((e) => {
+  async function readReply(conversationId: string, itemId: string, handle: string, outcome: string, more: Pick<Reply, "waited" | "all" | "first"> = {}, pass?: PassRun, report?: Promise<Report>): Promise<Reply> {
+    const rep = await (report ?? deps.adapter.report(itemId)).catch((e) => {
       deps.log(`wait ${conversationId}: couldn't read ${itemId}'s reply (${describe(e)})`);
       return null;
     });
@@ -886,30 +1160,52 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     return Number.isFinite(s) && s >= 0 && body.heldSeconds !== undefined && body.heldSeconds !== "" ? { held: Math.min(s, 86_400) } : {};
   };
 
+  /** The conversation's last session hung up for a dictation (`dictate`): coming back as a reading, nothing came of it. */
+  const dictatedLast = (conversationId: string) => deps.store.sessionsOf(conversationId).at(-1)?.endReason?.startsWith("dictating ") === true;
+
   async function readingOpening(conversationId: string, body: any, base: Opening): Promise<{ open: Opening; heard: () => void; told: Heard[] }> {
     // A hand-off holds a few readings; more is a phone gone wrong, and each costs T3 a projection.
     const ids = String(body.readingIds ?? "").split(",").map((s) => s.trim()).filter((id) => /^[0-9a-f]{24}$/.test(id)).slice(0, 20);
     const marks: (() => void)[] = [];
     const played = new Map(String(body.heard ?? "").split(",").map((p) => p.trim().split(":")).filter((p) => p.length === 2).map(([id, n]) => [id, Math.max(0, Math.floor(Number(n)) || 0)]));
     const names = new Map(namedItems(deps.briefing).map((n) => [n.id, n.handle]));
-    const read: ReadOut[] = [];
-    for (const id of ids) {
-      const r = deps.store.reading(id);
-      if (!r) continue;
-      const parts = Math.min(played.get(id) ?? 0, r.segments);
-      const heard = parts >= r.segments ? "all" : parts > 0 ? "part" : "none";
-      const docId = docIdOf(r.messageId);
-      if (docId) {
-        const doc = await deps.adapter.readDocument?.(r.itemId, docId).catch(() => null);
-        const handle = names.get(r.itemId) ?? "that thread";
-        read.push({ handle: doc ? `${handle} (${doc.name})` : handle, heard, parts, of: r.segments, text: doc?.text ?? "", itemId: r.itemId });
-        continue;
+    // Fetch each read thread's replies (deduplicated per thread) and any untold news concurrently instead of sequentially.
+    const repliesByItem = new Map<string, Promise<Awaited<ReturnType<NonNullable<typeof deps.adapter.replies>>> | null>>();
+    const repliesFor = (itemId: string) => {
+      let pending = repliesByItem.get(itemId);
+      if (!pending) {
+        pending = deps.adapter.replies ? deps.adapter.replies(itemId).catch(() => null) : Promise.resolve(null);
+        repliesByItem.set(itemId, pending);
       }
-      // Every reply it read, for several in a row (kept by their range): the voice model is told them all.
-      const all = inRange((await deps.adapter.replies?.(r.itemId).catch(() => null)) ?? [], r.messageId);
-      const reply = all.length ? { at: all.at(-1)!.at, text: all.map((p) => p.text).join("\n\n"), ...(all.length > 1 ? { texts: all.map((p) => p.text) } : {}) } : undefined;
-      read.push({ handle: names.get(r.itemId) ?? "that thread", heard, parts, of: r.segments, text: reply?.text ?? "", ...(reply?.texts ? { texts: reply.texts } : {}), itemId: r.itemId, ...(reply ? { at: reply.at } : {}) });
-      if (heard === "all" && reply) marks.push(() => deps.store.markSeen(r.itemId, { runAt: Date.parse(reply.at), question: null }, conversationId));
+      return pending;
+    };
+    const [loaded, untold] = await Promise.all([
+      Promise.all(ids.map(async (id): Promise<{ entry: ReadOut; mark?: () => void } | null> => {
+        const r = deps.store.reading(id);
+        if (!r) return null;
+        const parts = Math.min(played.get(id) ?? 0, r.segments);
+        const heard: ReadOut["heard"] = parts >= r.segments ? "all" : parts > 0 ? "part" : "none";
+        const docId = docIdOf(r.messageId);
+        if (docId) {
+          const doc = await deps.adapter.readDocument?.(r.itemId, docId).catch(() => null);
+          const handle = names.get(r.itemId) ?? "that thread";
+          return { entry: { handle: doc ? `${handle} (${doc.name})` : handle, heard, parts, of: r.segments, text: doc?.text ?? "", itemId: r.itemId } };
+        }
+        // Every reply it read, for several in a row (kept by their range): the voice model is told them all.
+        const all = inRange((await repliesFor(r.itemId)) ?? [], r.messageId);
+        const reply = all.length ? { at: all.at(-1)!.at, text: all.map((p) => p.text).join("\n\n"), ...(all.length > 1 ? { texts: all.map((p) => p.text) } : {}) } : undefined;
+        const entry: ReadOut = { handle: names.get(r.itemId) ?? "that thread", heard, parts, of: r.segments, text: reply?.text ?? "", ...(reply?.texts ? { texts: reply.texts } : {}), itemId: r.itemId, ...(reply ? { at: reply.at } : {}) };
+        return { entry, mark: heard === "all" && reply ? () => deps.store.markSeen(r.itemId, { runAt: Date.parse(reply.at), question: null }, conversationId) : undefined };
+      })),
+      // The engine's untold news (stage 2b; Fable's 2b topic 3), after what this opening asks, as `opening.meanwhile` tells
+      // a call-back's: the first three, each told once said.
+      base.kind === "callback" ? Promise.resolve(null) : untoldNews(conversationId),
+    ]);
+    const read: ReadOut[] = [];
+    for (const item of loaded) {
+      if (!item) continue;
+      read.push(item.entry);
+      if (item.mark) marks.push(item.mark);
     }
     // A reply the user left unsent to come back: kept here when its words came (`keepLeftUnsent`), else which thread
     // (its name is ours, never the phone's) and how far along, still only on the phone.
@@ -917,11 +1213,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     const kept = keepLeftUnsent(conversationId, body) ?? (typeof body.keptItemId === "string" && keptParts > 0
       ? { handle: names.get(body.keptItemId) ?? "a thread", parts: Math.min(keptParts, 99) }
       : undefined);
-    // The engine's untold news (stage 2b; Fable's 2b topic 3), after what this opening asks, as `opening.meanwhile` tells
-    // a call-back's: the first three, each told once said.
-    const untold = base.kind === "callback" ? null : await untoldNews(conversationId);
     return {
-      open: { kind: "reading", read, said: typeof body.said === "string" ? body.said.slice(0, 500) : "", news: base.kind === "callback" ? base.replies : untold?.news.items.flatMap((i) => i.replies) ?? [], kept, ...heldOf(body) },
+      open: { kind: "reading", read, said: typeof body.said === "string" ? body.said.slice(0, 500) : "", news: base.kind === "callback" ? base.replies : untold?.news.items.flatMap((i) => i.replies) ?? [], kept, ...heldOf(body), ...(dictatedLast(conversationId) ? { dictated: true } : {}) },
       heard: () => marks.forEach((m) => m()),
       told: untold?.heard ?? [],
     };
@@ -943,10 +1236,29 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     const message = assemble(draft, () => null);
     if (message.length > DRAFT_MAX + 2000) return null;
     const { note, text } = dictatedParts(message);
-    const before = typeof body.keptId === "string" ? deps.store.keptReply(body.keptId) : null;
+    const carriedId = typeof body.keptId === "string" && body.keptId.trim() ? body.keptId.trim() : null;
+    if (carriedId && deps.store.sentKept([carriedId]).has(carriedId)) {
+      deps.log(`voice ${conversationId}: carried kept reply ${carriedId} was already sent; not keeping again`);
+      return null;
+    }
+    const saved = deps.store.keptByDraft(draft.id);
+    const before = carriedId ? deps.store.keptReply(carriedId) : saved;
+    if (carriedId && (!before || (saved && saved.id !== carriedId))) return null;
+    if (before && (before.threadId !== draft.itemId || sendingKept.has(before.id))) return null;
+    if (before?.questionKey && draft.questionKey && before.questionKey !== draft.questionKey) return null;
+    // A Decision Deck choice goes verbatim. Reuse it without the dictation header. If the
+    // phone added words, leave those on the phone and the original choice untouched.
+    if (before?.questionId) {
+      if (text !== before.text || draft.questionKey) return null;
+      return { handle: target.handle, parts: draft.parts.length, keptId: before.id, words: wordCount(draft) };
+    }
+    const key = before?.questionKey ?? draft.questionKey;
     const kept = deps.store.keepReply({
-      id: before?.threadId === draft.itemId ? before.id : `K-${randomUUID().slice(0, 8)}`, threadId: draft.itemId, threadName: target.handle,
+      ...(key ? { questionKey: key } : {}),
+      ...(before?.guard ? { guard: before.guard } : {}),
+      id: before?.id ?? `K-${randomUUID().slice(0, 8)}`, threadId: draft.itemId, threadName: target.handle,
       project: target.group, text, note, draftId: draft.id, conversationId, keptAt: Date.now(),
+      replyPrompt: before?.replyPrompt !== undefined ? before.replyPrompt : replyPromptOf(target.item),
     });
     deps.log(`voice ${conversationId}: a reply to ${draft.itemId} left unsent, ${draft.id}, kept as ${kept.id}`);
     return { handle: target.handle, parts: draft.parts.length, keptId: kept.id, words: wordCount(draft) };
@@ -970,7 +1282,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       if (!start) throw new Refused("That prompt couldn't be read.");
       return newThreadOpening(conversationId, draft, message, start, reading);
     }
-    const size = { draftId: draft.id, message, words: wordCount(draft), parts: draft.parts.length };
+    const size = { draftId: draft.id, questionKey: draft.questionKey, message, words: wordCount(draft), parts: draft.parts.length };
     const made = keep === "keep" ? deps.proposals.keepDraft(conversationId, { ...size, itemId: draft.itemId })
       : await deps.proposals.proposeDraft(conversationId, { ...size, itemId: draft.itemId }, confirm.reply);
     if ("error" in made) throw new Refused(made.error);
@@ -1041,10 +1353,12 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
 
   /**
    * What a session was made with, kept in the store so a brain restarted mid-call can take it back (`reattach`).
-   * `memoryDays` 0 is memory off; otherwise notes older than that are wiped and the rest recalled. `settings`: the
-   * snapshot the call started with (none in a session made before it was kept: the settings current then).
+   * `recallDays`: how many days of earlier conversations the call recalls (`recallDaysOf`; a session kept before it has
+   * `recall`, or before that `memoryDays`). `userContext`: the context file as the call started, which both models keep
+   * to for the whole call. `settings`: the snapshot the call started with (none in a session made before it was kept:
+   * the settings current then).
    */
-  type Made = { memoryDays: number; voice: string; readingStyle?: ReadingStyle; readingVoice?: string; fast: boolean; phoneBuild: string | null; settings?: Settings; keepReplies?: KeepReplies; confirm?: ConfirmLevels; wakeWord?: string; threadNames?: ThreadNames; promptsBack?: boolean; greeting?: Greeting; announceNewsOnStart?: boolean; newThreadPrompt?: NewThreadPrompt; newThreadDefaults?: NewThreadDefaults; callBackHangUp?: CallBackHangUp };
+  type Made = { recallDays?: number; recall?: boolean; memoryDays?: number; userContext?: string; voice: string; readingStyle?: ReadingStyle; readingVoice?: string; fast: boolean; phoneBuild: string | null; settings?: Settings; keepReplies?: KeepReplies; confirm?: ConfirmLevels; wakeWord?: string; threadNames?: ThreadNames; promptsBack?: boolean; greeting?: Greeting; announceNewsOnStart?: boolean; newThreadPrompt?: NewThreadPrompt; newThreadDefaults?: NewThreadDefaults; callBackHangUp?: CallBackHangUp };
   const settingsOf = (made: Made) => made.settings ?? current();
 
   /**
@@ -1103,64 +1417,99 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   }
 
   /** `voice`: the phone's choice, or null for the settings' default. */
-  async function startSession(sdp: string, conversationId: string, open: Opening, memoryDays: number, accepted: number, voice: string | null, created?: () => void, news = false, readingStyle?: ReadingStyle, readingVoice?: string, fast = false, phoneBuild: string | null = null, keepReplies: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wakeWord?: string, promptsBack = false, greeting: Greeting = "news", newThreadPrompt: NewThreadPrompt = "ask", newThreadDefaults?: NewThreadDefaults, threadNames: ThreadNames = "called", heard: Heard[] = [], announceNewsOnStart = true, callBackHangUp: CallBackHangUp = "hang_up") {
+  async function startSession(timing: OpeningTiming, sdp: string, conversationId: string, open: Opening, recallDays: number, accepted: number, voice: string | null, created?: () => void, news = false, readingStyle?: ReadingStyle, readingVoice?: string, fast = false, phoneBuild: string | null = null, keepReplies: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wakeWord?: string, promptsBack = false, greeting: Greeting = "news", newThreadPrompt: NewThreadPrompt = "ask", newThreadDefaults?: NewThreadDefaults, threadNames: ThreadNames = "called", heard: Heard[] = [], announceNewsOnStart = true, callBackHangUp: CallBackHangUp = "hang_up", onAnswer?: () => void) {
     // 7 November: a call started again after hanging up lost its agenda and receipts on the phone.
     const view = viewFor(conversationId, open.kind !== "new");
     // A dictated reply kept for later as the call opened is closed already: its receipt is still this call's.
     if (open.kind === "draft" && open.draft.proposalId) view.adopt(open.draft.proposalId);
-    starting = view;
-    // A new session, a new place: the phone says where it is with its next poll (stage 2b).
-    phoneAt = null;
-    try {
-      active?.session.close({ kind: "replaced" });
-      // A reading handed to the phone belongs to the session that hung up for it; a new one has moved on.
+    function beginCall() {
+      phoneAt = null;
       deps.store.dropHandoff(conversationId);
-      if (memoryDays > 0) deps.store.forgetBefore(Date.now() - memoryDays * 86_400_000);
-      // The briefing about to be spoken names these threads; those names keep meaning them for the whole conversation.
-      recordNames(deps, conversationId);
-      // One snapshot of the settings for the whole call, taken in line with other starts.
-      const snapshot = current();
-      const settings: Made = { memoryDays, voice: voice ?? snapshot.voice, readingStyle, readingVoice, fast, phoneBuild, settings: snapshot, keepReplies, confirm, wakeWord, threadNames, promptsBack, greeting, announceNewsOnStart, newThreadPrompt, newThreadDefaults, callBackHangUp };
-      // A dictation or a Ping-Pong loop that's over is left, a Brain Dump's threads back in the call are its level, and a
-      // brand-new call parks what's open, to offer it (modes.ts).
       openModes(deps.store, open.kind, Date.now(), open.kind === "gishgallop" ? open.batch.id : undefined);
+    }
+    try {
+      if (!onAnswer) {
+        starting = view;
+        active?.session.close({ kind: "replaced" });
+        beginCall();
+      }
+      // Keep exactly the names used to build this provider session's configuration.
+      recordNames(deps, conversationId);
+      const snapshot = current();
+      const settings: Made = { recallDays, userContext: userContextNow(), voice: voice ?? snapshot.voice, readingStyle, readingVoice, fast, phoneBuild, settings: snapshot, keepReplies, confirm, wakeWord, threadNames, promptsBack, greeting, announceNewsOnStart, newThreadPrompt, newThreadDefaults, callBackHangUp };
+      const configStart = performance.now();
       const config = buildSessionConfig(sessionOptions(settings), deps, conversationId, new Date(), open);
-      const createStart = Date.now();
-      const { sessionId, answerSdp, conn: live } = await (deps.createSession ?? createWebRtcSession)(cfg.apiKey, config, sdp, deps.log, {
-        created: (id) => deps.hangups.created(id, conversationId),
+      const configMs = Math.round(performance.now() - configStart);
+      // A cloud account can also have a Demo object. Prepare the opening during its check, and spend only once idle.
+      if (onAnswer && timing.otherWorld) {
+        const other = await timing.otherWorld;
+        if (other === "busy") throw new Refused(CALL_IN_PROGRESS);
+        if (other === "unavailable") throw new Error("could not check the other voice session");
+      }
+      const createStart = performance.now();
+      const preCreateMs = Math.round(createStart - timing.arrival) + (timing.authMs ?? 0) + (timing.doPreambleMs ?? 0);
+      creates.count++;
+      let createdAt: number | undefined;
+      const { sessionId, answerSdp, conn: live, providerCreateMs, attachMs, payloadBytes } = await (deps.createSession ?? createWebRtcSession)(cfg.apiKey, config, sdp, deps.log, {
+        created: (id) => {
+          createdAt = clock.now();
+          deps.hangups.created(id, conversationId);
+        },
         close: (id) => deps.hangups.close(id),
       }, deps.openSocket!);
-      const createMs = Date.now() - createStart;
-      // The untold news is told only through a note that carries it, by the rule its prompt follows
-      // (`resolveStartupPolicy`): none with speak-first off in Ops, new or rejoined. A call that doesn't tell it first (a
-      // short hello, its line naming it without telling it, or Tone only) keeps it for when the user asks (`quiet`).
-      const waitingForUser = open.kind === "resume" && awaitingUser.has(conversationId);
-      const { speaks, news: newsMode, waitForUser } = resolveStartupPolicy(open, { speakFirstNew: snapshot.speakFirstNew, greeting, waitingForUser });
-      if (waitForUser) awaitingUser.add(conversationId);
-      else awaitingUser.delete(conversationId);
-      const told = newsMode === "none" ? [] : heard.map((h) => (newsMode === "kept" ? { ...h, quiet: true as const } : newsMode === "after" ? { ...h, after: true as const } : h));
-      const session = takeOn(live, sessionId, conversationId, open, settings, view, { created, news, heard: told });
-      try {
-        deps.store.saveResume(sessionId, settings);
-      } catch (e) {
-        deps.log(`voice ${sessionId}: couldn't keep what a restart would need to take it back (${describe(e)})`);
+      const spans = {
+        trace_id: timing.traceId, auth_ms: timing.authMs, do_preamble_ms: timing.doPreambleMs, pre_create_ms: preCreateMs,
+        queue_ms: timing.queueMs, caught_up_ms: timing.caughtUpMs, opening_reads_ms: timing.openingReadsMs, config_ms: configMs,
+        provider_create_ms: providerCreateMs, attach_ms: attachMs, create_ms: Math.round(performance.now() - createStart), payload_bytes: payloadBytes,
+      };
+      const promote = () => {
+        if (onAnswer) {
+          deps.store.db.transaction(() => {
+            beginCall();
+            onAnswer();
+          });
+        }
+        // The untold news is told only through a note that carries it, by the rule its prompt follows
+        // (`resolveStartupPolicy`): none with speak-first off in Ops, new or rejoined. A call that doesn't tell it first (a
+        // short hello, its line naming it without telling it, or Tone only) keeps it for when the user asks (`quiet`).
+        const waitingForUser = open.kind === "resume" && awaitingUser.has(conversationId);
+        const { speaks, news: newsMode, waitForUser } = resolveStartupPolicy(open, { speakFirstNew: snapshot.speakFirstNew, greeting, waitingForUser });
+        if (waitForUser) awaitingUser.add(conversationId);
+        else awaitingUser.delete(conversationId);
+        const told = newsMode === "none" ? [] : heard.map((h) => (newsMode === "kept" ? { ...h, quiet: true as const } : newsMode === "after" ? { ...h, after: true as const } : h));
+        const session = takeOn(live, sessionId, conversationId, open, settings, view, { created, news, heard: told, startedAt: onAnswer ? createdAt : undefined });
+        try {
+          deps.store.saveResume(sessionId, settings);
+        } catch (e) {
+          deps.log(`voice ${sessionId}: couldn't keep what a restart would need to take it back (${describe(e)})`);
+        }
+        const watching = carried.get(conversationId);
+        carried.delete(conversationId);
+        if (watching && open.kind === "resume") session.watch(watching);
+        trackOf(sessionId, conversationId)("session_started", {
+          opening: open.kind, staged: !!onAnswer, fast, voice: settings.voice, transport: "webrtc", config_version: snapshot.version, threads: namedItems(deps.briefing).length,
+          starred: deps.store.stars().size, machines: machines().length, news: open.kind === "callback" ? open.replies.length : (open.kind === "new" || open.kind === "rejoin") && open.news ? open.news.items.length + open.news.more : 0,
+          trace_id: spans.trace_id, auth_ms: spans.auth_ms, do_preamble_ms: spans.do_preamble_ms, pre_create_ms: spans.pre_create_ms,
+          queue_ms: spans.queue_ms, caught_up_ms: spans.caught_up_ms, opening_reads_ms: spans.opening_reads_ms, config_ms: spans.config_ms,
+          provider_create_ms: spans.provider_create_ms, attach_ms: spans.attach_ms, create_ms: spans.create_ms, payload_bytes: spans.payload_bytes,
+        });
+        if (timing.traceId) deps.log(JSON.stringify({ event: "session_timing", ...spans }));
+        report({ kind: "started", sessionId, at: Date.now(), opening: open.kind, phoneBuild, brainRev, configVersion: snapshot.version });
+        deps.log(`voice ${sessionId}: started (conversation ${conversationId}${open.kind === "new" ? "" : `, ${open.kind}`}; brain ${brainRev}, phone ${phoneBuild ?? "unknown"})`);
+        if (stops !== accepted) session.close({ kind: "stopped_before_start" });
+        // A call-back speaks first: the user is waiting to hear what the thread said. So does coming back from a reading,
+        // or with a dictated reply to send, and a call the user started, new or rejoined: one that waits for the user can
+        // seem dead (`speaksFirst`). Unless the user chose Tone only, or speak-first is switched off (Ops): those then wait,
+        // as before 3 November.
+        else if (onAnswer || speaks) session.speakFirst();
+      };
+      if (onAnswer) {
+        stage(live, sessionId, conversationId, promote, snapshot, fast);
+        if (stops !== accepted) closeStaged(sessionId);
+        return { sdp: answerSdp, sessionId, conversationId, spans, staged: true, expiresInMs: 26_000 };
       }
-      const watching = carried.get(conversationId);
-      carried.delete(conversationId);
-      if (watching && open.kind === "resume") session.watch(watching);
-      trackOf(sessionId, conversationId)("session_started", {
-        opening: open.kind, fast, memory_days: memoryDays, voice: settings.voice, transport: "webrtc", config_version: snapshot.version, threads: namedItems(deps.briefing).length,
-        starred: deps.store.stars().size, machines: machines().length, news: open.kind === "callback" ? open.replies.length : (open.kind === "new" || open.kind === "rejoin") && open.news ? open.news.items.length + open.news.more : 0, create_ms: createMs,
-      });
-      report({ kind: "started", sessionId, at: Date.now(), opening: open.kind, phoneBuild, brainRev, configVersion: snapshot.version });
-      deps.log(`voice ${sessionId}: started (conversation ${conversationId}${open.kind === "new" ? "" : `, ${open.kind}`}; brain ${brainRev}, phone ${phoneBuild ?? "unknown"})`);
-      if (stops !== accepted) session.close({ kind: "stopped_before_start" });
-      // A call-back speaks first: the user is waiting to hear what the thread said. So does coming back from a reading,
-      // or with a dictated reply to send, and a call the user started, new or rejoined: one that waits for the user can
-      // seem dead (`speaksFirst`). Unless the user chose Tone only, or speak-first is switched off (Ops): those then wait,
-      // as before 3 November.
-      else if (speaks) session.speakFirst();
-      return { sdp: answerSdp, sessionId, conversationId };
+      promote();
+      return { sdp: answerSdp, sessionId, conversationId, spans };
     } finally {
       if (starting === view) starting = null;
     }
@@ -1168,7 +1517,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
 
   const sessionOptions = (s: Made) => {
     const { liveModel, backendModel, prompts, speakFirstNew } = settingsOf(s);
-    return { liveModel, backendModel, prompts, speakFirstNew, voice: s.voice, transport: "webrtc" as const, captions: true, memoryDays: s.memoryDays, fast: s.fast, keepReplies: s.keepReplies, confirm: s.confirm, wakeWord: s.wakeWord, greeting: s.greeting, announceNewsOnStart: s.announceNewsOnStart, newThreadPrompt: s.newThreadPrompt, newThreadDefaults: s.newThreadDefaults, threadNames: s.threadNames, callBackHangUp: s.callBackHangUp };
+    return { liveModel, backendModel, prompts, speakFirstNew, voice: s.voice, transport: "webrtc" as const, captions: true, recallDays: recallDaysOf(s), userContext: s.userContext, fast: s.fast, keepReplies: s.keepReplies, confirm: s.confirm, wakeWord: s.wakeWord, greeting: s.greeting, announceNewsOnStart: s.announceNewsOnStart, newThreadPrompt: s.newThreadPrompt, newThreadDefaults: s.newThreadDefaults, threadNames: s.threadNames, callBackHangUp: s.callBackHangUp };
   };
   /** Usage analytics for a session (contracts §5), with its ids on every event. */
   const trackOf = (sessionId: string, conversationId: string) => (event: string, props: Props = {}) =>
@@ -1180,10 +1529,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
    * hangs it up until OpenAI confirms).
    */
   function takeOn(live: LiveConn, sessionId: string, conversationId: string, open: Opening, settings: Made, view: CallView, opts: { created?: () => void; news?: boolean; startedAt?: number; recordingId?: string; heard?: Heard[] } = {}): VoiceSession {
-    const { memoryDays, readingStyle, readingVoice, fast, phoneBuild } = settings;
+    const { readingStyle, readingVoice, fast, phoneBuild } = settings;
     const snapshot = settingsOf(settings);
-    // The backend's instructions, built again from the briefing as it is then, when a refresh mid-session changes the threads' replies.
-    const backendInstructions = () => (buildSessionConfig(sessionOptions(settings), deps, conversationId, new Date(), open) as any).delegation.responses.instructions as string;
     const recordingId = opts.recordingId ?? sessionId;
     const policy = resolveStartupPolicy(open, { speakFirstNew: snapshot.speakFirstNew, greeting: settings.greeting, waitingForUser: open.kind === "resume" && awaitingUser.has(conversationId) });
     const recording = record(recordingId, conversationId, open, phoneBuild, snapshot);
@@ -1201,7 +1548,6 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         idleMs: snapshot.idleSeconds * 1000,
         maxMs: snapshot.maxMinutes * 60_000,
         startedAt: opts.startedAt,
-        memory: memoryDays > 0,
         beforeClose: async (reason, watched) => {
           closing = reason;
           // A rollover: the phone asks why (`/api/wait`) and opens the next session in this conversation straight away.
@@ -1237,7 +1583,6 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         newThreadPrompt: settings.newThreadPrompt,
         newThreadDefaults: settings.newThreadDefaults,
         callBackHangUp: settings.callBackHangUp,
-        backendInstructions,
         said: open.kind === "reading" ? open.said : undefined,
         // The same reads as the phone's cue (`/api/updates`), shared: told during the call as soon as they're seen.
         updates,
@@ -1258,7 +1603,9 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     }
     active = { id: sessionId, conversationId, session, view };
     lastView = view;
+    sessions.add(session);
     void session.done.then((end) => {
+      sessions.delete(session);
       if (active?.id === sessionId) active = null;
       // The call is over and the phone's stop, if it comes, finds no session to end (the time limit, a dropped
       // connection, the server closing it): its end is the call's end for its proposals, before its record is kept.
@@ -1300,7 +1647,9 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     const attach = deps.attachSession ?? ((id, log, track, open) => attachSession(cfg.apiKey, id, log, track, open));
     try {
       const conn = await attach(s.id, deps.log, { close: (id) => deps.hangups.close(id) }, deps.openSocket!);
-      takeOn(conn, s.id, s.conversationId, { kind: "resume" }, s.resume as Made, viewFor(s.conversationId, true), { startedAt: s.startedAt, recordingId: `${s.id}.after-restart-${Date.now().toString(36)}` });
+      // A session kept before its context file was: the file as it is now, kept for the rest of the call.
+      const made = s.resume as Made;
+      takeOn(conn, s.id, s.conversationId, { kind: "resume" }, { ...made, userContext: made.userContext ?? userContextNow() }, viewFor(s.conversationId, true), { startedAt: s.startedAt, recordingId: `${s.id}.after-restart-${Date.now().toString(36)}` });
       deps.log(`voice ${s.id}: taken back after a restart (${Math.round((Date.now() - s.startedAt) / 1000)} s into the session)`);
       trackOf(s.id, s.conversationId)("session_reattached", { age_s: Math.round((Date.now() - s.startedAt) / 1000) });
       return [s.id];
@@ -1333,17 +1682,31 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   }
 
   /** Every open top-level thread, newest first, with what the briefing knows and its star: the phone's picker. */
-  function threadRows() {
+  function threadRows(view = deps.briefing.view()) {
     const now = Date.now();
     const stars = deps.store.stars();
     const set = deps.store.threadNotifies();
-    const cards = new Map(deps.briefing.view().cards.map((c) => [c.itemId, c]));
+    const cards = new Map(view.cards.map((c) => [c.itemId, c]));
     const purposes = deps.store.purposeLines();
-    return namedItems(deps.briefing)
+    const named = namedItems(deps.briefing).map((n) => ({
+      ...n, item: { ...n.item, threadGroup: currentGroup(deps.adapter, n.item) },
+    }));
+    const handles = new Map(named.map((n) => [n.id, n.handle]));
+    const labels = new Map(threadGroups(named.map((n) => n.item), handles).map((g) => [g.id, g.label]));
+    function membership(i: WorkItem) {
+      const g = i.threadGroup;
+      if (g === undefined) return {};
+      const label = g && labels.get(g.id);
+      return { threadGroup: g && label && label !== g.name ? { ...g, label } : g, canGroup: false };
+    }
+    return named
       .map(({ id, handle, group, item }) => ({
         // `project` is the group without its computer, so the phone's filter has one entry per project.
         id, name: handle, group, project: item.project ?? group, machine: item.machine ?? null, status: item.status, updatedAt: item.updatedAt, starred: stars.has(id), snoozedUntil: item.snoozedUntil,
+        ...membership(item),
         state: cards.get(id)?.state ?? null, summary: cards.get(id)?.summary ?? null,
+        // Also covers a question inferred from a reply, which has no work-system questionId.
+        ...(cards.get(id)?.ask ? { questionKey: questionKey(cards.get(id)!) } : {}),
         // What it was started for (purposes.ts), the line under its name on its page; null until one is written.
         purpose: purposes.get(id) ?? null,
         // The question it asks now, by its work system's id, or null: the phone takes away a question's notification
@@ -1364,6 +1727,110 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
   }
 
+  // The initial GET can start summaries. A question may already have arrived by the time the POST reaches us.
+  type PendingQuestions = ReturnType<typeof deps.briefing.pendingQuestions>;
+  function questionTag(view: BriefingView, pending: PendingQuestions = []) {
+    const keys = view.cards.filter((c) => c.ask && homeNeedsYou(c)).map((c) => [c.itemId, questionKey(c)]);
+    for (const q of pending) keys.push([q.itemId, q.contentKey]);
+    return keys.length ? etagOf(JSON.stringify(keys)) : "";
+  }
+
+  /** Home reads its cards and threads separately. Don't put one question's buttons on the next. */
+  function slimState(view: BriefingView, tag = questionTag(view)) {
+    return {
+      questionTag: tag,
+      cards: view.cards.map(({ itemId, handle, state, ask, answers, unread, unheard, contentKey, reply }) => ({
+        itemId, handle, state, ...(ask ? { ask, questionKey: questionKey({ itemId, contentKey, reply }) } : {}),
+        ...(answers?.length ? { answers } : {}), ...(unread ? { unread } : {}), ...(unheard ? { unheard } : {}),
+      })),
+      unread: view.cards.filter((c) => c.unread).length,
+      memory: [],
+      following: [],
+      machines: machines(),
+      activeSession: active?.id ?? null,
+      billingAlert: deps.hangups.alert(),
+      version: { rev: brainRev },
+    };
+  }
+
+  /** Give Home a short question directly from the computer while the classifier is still working. No choices,
+   * changes to the store, notifications or voice. The final GETs always replace this temporary view. */
+  function firstQuestions(seen: string | undefined, preview: boolean) {
+    const view = deps.briefing.view();
+    const pending = preview ? deps.briefing.pendingQuestions() : [];
+    const tag = questionTag(view, pending);
+    if (!tag || tag === seen) return;
+    const state = { updatedAt: view.updatedAt, ...slimState(view, tag) };
+    const threads = threadRows(view);
+    if (pending.length) {
+      const byId = new Map(pending.map((q) => [q.itemId, q]));
+      const cards = new Map(state.cards.map((c) => [c.itemId, c]));
+      for (const row of threads) {
+        const q = byId.get(row.id);
+        if (!q) continue;
+        const previous = cards.get(row.id);
+        row.questionKey = q.contentKey;
+        row.summary = null;
+        row.state = "needs_decision";
+        cards.set(row.id, {
+          itemId: row.id, handle: row.name, state: row.state, ask: q.ask, questionKey: q.contentKey,
+          unread: previous?.unread, unheard: previous?.unheard,
+        });
+      }
+      state.cards = [...cards.values()];
+    }
+    return { state, threads };
+  }
+
+  // Local to this account and world. A second POST joins exactly the same work, with the original deadline.
+  // A finished or expired id is already done. In particular a retry never starts a second refresh.
+  const refreshing = new Map<string, Promise<void>>();
+  async function manualRefresh(body: { early?: string; seen?: string; waitFor?: string } | null) {
+    const complete = () => send(200, { ok: true, updatedAt: deps.briefing.view().updatedAt });
+    if (typeof body?.waitFor === "string") {
+      await refreshing.get(body.waitFor);
+      return complete();
+    }
+    const timers = new Map<boolean, ReturnType<typeof setTimeout>>();
+    const stop: (() => void)[] = [];
+    const question = body?.early === "questions" && new Promise<NonNullable<ReturnType<typeof firstQuestions>>>((resolve, reject) => {
+      const available = (preview: boolean) => {
+        if (timers.has(preview)) return;
+        timers.set(preview, setTimeout(() => {
+          timers.delete(preview);
+          // A question could have changed again or been answered during the grace period.
+          try {
+            const snapshot = firstQuestions(body.seen, preview);
+            if (snapshot) resolve(snapshot);
+          } catch (e) {
+            reject(e);
+          }
+        }, preview ? PREVIEW_GRACE_MS : QUESTION_GRACE_MS));
+      };
+      stop.push(deps.briefing.onQuestion(() => available(false)));
+      stop.push(deps.briefing.onPendingQuestion(() => available(true)));
+      if (typeof body.seen === "string" && questionTag(deps.briefing.view()) !== body.seen) available(false);
+      if (deps.briefing.pendingQuestions().length) available(true);
+    });
+    try {
+      deps.briefing.looking();
+      const read = deps.refresh().catch((e) => deps.log(`briefing: manual refresh failed: ${describe(e)}`));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<void>((resolve) => (timer = setTimeout(resolve, REFRESH_WAIT_MS)));
+      const done = Promise.race([read, timeout]).finally(() => clearTimeout(timer));
+      const snapshot = question ? await Promise.race([done, question]) : await done;
+      if (!snapshot) return complete();
+      const waitFor = randomUUID();
+      refreshing.set(waitFor, done);
+      void done.then(() => refreshing.delete(waitFor));
+      deps.waitUntil?.(read);
+      return send(200, { ok: true, updatedAt: snapshot.state.updatedAt, early: { waitFor, ...snapshot } });
+    } finally {
+      for (const off of stop) off();
+      for (const timer of timers.values()) clearTimeout(timer);
+    }
+  }
+
   /**
    * A tap on the phone that changes a thread (contracts §3): carried out at once, the signed-in tap being the user's yes,
    * and kept for the timeline. An unsettle is of a settled thread; anything else of an open one. `fields`: a snooze's
@@ -1375,19 +1842,21 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     const w = raw as Record<string, unknown>;
     if (typeof w.conversationId !== "string" || !CONVERSATION_ID.test(w.conversationId)) return null;
     const isPb = (x: unknown): x is LoopMode["playback"] => x === "read" || x === "point_by_point" || x === "talk";
+    const isAfter = (x: unknown): x is NonNullable<LoopMode["afterInput"]> => x === "confirm" || x === "auto_send" || x === "draft";
     const playback: LoopMode["playback"] = isPb(w.playback) ? w.playback : "read";
     const longFallback: LoopMode["playback"] | undefined = isPb(w.longFallback) ? w.longFallback : undefined;
     const longParagraphs = typeof w.longParagraphs === "number" && Number.isInteger(w.longParagraphs) && w.longParagraphs >= 2 && w.longParagraphs <= 30 ? w.longParagraphs : undefined;
     const timeoutMinutes = typeof w.timeoutMinutes === "number" && Number.isInteger(w.timeoutMinutes) && w.timeoutMinutes >= 5 && w.timeoutMinutes <= 60 ? w.timeoutMinutes : 30;
     const skillId = typeof w.skillId === "string" && w.skillId.length <= 64 ? w.skillId : undefined;
+    const afterInput = isAfter(w.afterInput) ? w.afterInput : undefined;
     return {
       conversationId: w.conversationId,
       timeoutMinutes,
-      loop: { playback, ...(longFallback ? { longFallback } : {}), ...(longParagraphs !== undefined ? { longParagraphs } : {}), ...(skillId ? { skillId } : {}) },
+      loop: { playback, ...(longFallback ? { longFallback } : {}), ...(longParagraphs !== undefined ? { longParagraphs } : {}), ...(skillId ? { skillId } : {}), ...(afterInput ? { afterInput } : {}) },
     };
   }
 
-  async function tapped(body: any, action: TapAction, fields: { until?: string; message?: string; keptId?: string; keptIds?: string[]; draftId?: string; questionId?: string; afterReply?: string; guard?: Record<string, MemberSnap> } = {}): Promise<Response> {
+  async function tapped(body: any, action: TapAction, fields: { until?: string; message?: string; keptId?: string; keptIds?: string[]; draftId?: string; questionId?: string; replyPrompt?: ReplyPrompt; questionKey?: string; afterReply?: string; guard?: Record<string, MemberSnap>; todoId?: string } = {}): Promise<Response> {
     // From a notification: an answer to its question, or a write after its reply (a quick reply or Reply…, Fable's 4-K).
     // A kept answer to a question (a Decision Deck's, sent from Drafts) is bound to it, but isn't from a notification.
     const noted = !!((fields.questionId && !fields.keptId && !fields.keptIds?.length) || fields.afterReply);
@@ -1397,11 +1866,52 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // A question's tap: whatever the brain answers, refusals included, the phone puts the line after the tap in its
     // notification's place, so from now on nothing is there for "Already answered." to replace (engine.ts `tapping`).
     if (noted && fields.questionId && typeof body.id === "string") deps.engine?.tapping(body.id, fields.questionId);
-    const again = earlierTap(body, (p) => p.action === action && p.targets[0]?.itemId === body.id && p.fields.until === fields.until && p.fields.message === fields.message && p.fields.questionId === fields.questionId && p.fields.afterReply === fields.afterReply, answer);
+    const again = earlierTap(body, (p) => p.action === action && p.targets[0]?.itemId === body.id && p.fields.until === fields.until && p.fields.message === fields.message && p.fields.questionId === fields.questionId
+      && p.fields.questionKey === fields.questionKey && (fields.questionKey && fields.replyPrompt === undefined || sameReplyPrompt(p.fields.replyPrompt, fields.replyPrompt))
+      && p.fields.afterReply === fields.afterReply, answer);
     if (again) return again;
     // Answering from a notification is Road Trip's and up (docs/launch/engine.md §8, §12 5): a button left on an old
     // notification after a downgrade is refused, with no level named; the app answers it on every level.
     if (noted && deps.engine && !deps.engine.limits().answerFromNotification) return notFromNote();
+    // CLI `10and2 ask` signals (`s-` question IDs) dispatch directly through SignalRouter BEFORE ordinary thread lookup,
+    // supporting both bound threads (even alongside a native question) and standalone `--source` scripts.
+    if (action === "follow_up" && typeof fields.questionId === "string" && fields.questionId.startsWith("s-")) {
+      const msg = typeof fields.message === "string" ? fields.message : "";
+      const reqId = typeof body.requestId === "string" ? body.requestId : null;
+      if (reqId) {
+        const prior = sigReplyCache.get(reqId);
+        if (prior) {
+          if (prior.sigId !== fields.questionId || prior.message !== msg) {
+            return send(409, { error: "That requestId was already used for another reply.", note: "That requestId was already used for another reply.", named: false });
+          }
+          return send(prior.status, prior.body);
+        }
+      }
+      if (privacyOf(own).security === "faceid" && body.faceId !== true) {
+        const err = "Use Face ID on your phone to send this answer.";
+        return send(409, { error: err, note: err, named: false });
+      }
+      const cliAsk = signalRouter.findAsk(fields.questionId);
+      if (!cliAsk) return send(404, { error: "That question is no longer open.", note: ANSWERED_NOTE, named: false });
+      const rawIdx = typeof body.choiceIndex === "number" && Number.isInteger(body.choiceIndex) ? body.choiceIndex : undefined;
+      const choiceIndex = rawIdx !== undefined && cliAsk.signal.choices && rawIdx >= 0 && rawIdx < cliAsk.signal.choices.length
+        ? rawIdx
+        : cliAsk.signal.choices?.indexOf(msg);
+      const r = await signalRouter.answer(fields.questionId, {
+        answer: msg,
+        ...(choiceIndex !== undefined && choiceIndex >= 0 ? { choiceIndex } : {}),
+        by: body.typed === true ? "reply" : "tap",
+      });
+      const respStatus = r.ok ? 200 : 409;
+      const respBody = r.ok
+        ? { ok: true, id: fields.questionId, state: "executed", result: "Sent.", note: `Sent "${msg}".`, named: true }
+        : { error: r.error, note: r.error, named: false };
+      if (reqId) {
+        if (sigReplyCache.size >= 200) sigReplyCache.delete(sigReplyCache.keys().next().value!);
+        sigReplyCache.set(reqId, { sigId: fields.questionId, message: msg, status: respStatus, body: respBody });
+      }
+      return send(respStatus, respBody);
+    }
     const thread = typeof body.id === "string" ? namedItems(deps.briefing, action === "unsettle").find((n) => n.id === body.id) : undefined;
     // A question's thread that's gone or done has moved on from it too; so has a reply's (its words kept in Drafts while
     // it's still listed, settled).
@@ -1417,6 +1927,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         : "Your computer can't do that yet. Update 10 & 2 on it, then try again.";
       return send(409, { error, ...(fields.questionId ? { note: error, named: false } : {}) });
     }
+    // A suggested answer is an editable tap. Also bind any actual prompt so the connector can recheck it.
+    if (fields.questionKey && fields.replyPrompt === undefined) fields.replyPrompt = replyPromptOf(thread.item);
     // How it was agreed to, kept with a send (the Timeline's "how each send was approved").
     const how = action === "follow_up" ? approvedOf(body) : {};
     const sentAt = Date.now();
@@ -1426,9 +1938,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // Ping-Pong (`loop` archetype): arm the wait BEFORE returning so fast replies aren't missed. Only on a clean send.
     let watched = false;
     if (watch && p.state === "executed") {
+      const heardQuestion = thread.item.pendingQuestion ? (thread.item.questionId ?? null) : undefined;
       deps.waits.start(
         watch.conversationId,
-        [{ item: thread.item, handle: thread.handle, since: sentAt }],
+        [{ item: thread.item, handle: thread.handle, since: sentAt, ...(heardQuestion !== undefined ? { heardQuestion } : {}) }],
         { via: "tap", watchMs: watch.timeoutMinutes * 60_000, mode: { loop: watch.loop } },
         sentAt,
       );
@@ -1442,7 +1955,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // Not sent after a reply it has moved on from (typed words), or with its computer offline (any words): kept in Drafts.
     if (fields.afterReply && p.state === "cancelled" && (p.result === WRITE_OFFLINE || (p.result === MOVED_ON && body.typed === true))) keepWritten(body, thread);
     // Typed words answering a question, with its computer offline (Fable, 4-K's review): kept there too.
-    if (typedOffline(p, body.typed === true)) keepWritten(body, thread);
+    if (typedOffline(p, body.typed === true)) keepWritten(body, thread, p.fields.questionId);
     return watched ? tapAnswer(p, { watching: true, conversationId: watch!.conversationId }) : answer(p);
   }
 
@@ -1450,11 +1963,15 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
    * A write from a reply's notification that didn't go (Fable's 4-K), its words kept in Drafts under its thread, by its
    * request id, so the same request again keeps one.
    */
-  function keepWritten(body: any, thread: { id: string; handle: string; group: string }) {
+  function keepWritten(body: any, thread: { id: string; handle: string; group: string; item: WorkItem }, questionId?: string) {
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (!text) return;
     const id = `K-W${createHash("sha256").update(String(body.requestId)).digest("hex").slice(0, 16)}`;
-    deps.store.keepReply({ id, threadId: thread.id, threadName: thread.handle, project: thread.group, text, note: null, draftId: null, conversationId: TAP, keptAt: Date.now() });
+    // A typed answer is editable. Keep the notification's prompt ID even if the cached list
+    // has moved on. A write from a reply notification must never become an answer.
+    const latest = replyPromptOf(thread.item);
+    const replyPrompt: ReplyPrompt = questionId ? { kind: latest?.id === questionId && latest.kind !== "held" ? latest.kind : "input", id: questionId } : null;
+    deps.store.keepReply({ id, threadId: thread.id, threadName: thread.handle, project: thread.group, text, note: null, draftId: null, conversationId: TAP, keptAt: Date.now(), replyPrompt });
     deps.log(`tap ${String(body.requestId)}: a write from a notification didn't go; kept as ${id}`);
   }
 
@@ -1664,7 +2181,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
   }
 
   /** Kept replies being sent now: one is sent once at a time, and isn't changed or discarded meanwhile. */
-  const sendingKept = new Set<string>();
+  const sendingKept = deps.proposals.sendingKept;
+  const earlierKept = () => send(409, { error: "Your earlier message may have been sent. Check the thread before sending again." });
 
   /**
    * Replies kept for later (contracts §3, "Kept replies"), newest first, as the phone's Drafts lists them: named as the
@@ -1672,14 +2190,15 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
    * one whose thread the briefing doesn't know is left out (still kept). One a send carried out has sent already (the
    * brain stopped before it was no longer kept: Drafts' several sent as one, say) is never listed, and no longer kept.
    */
-  function keptRows() {
+  function keptSnapshot() {
     const open = new Map(namedItems(deps.briefing).map((n) => [n.id, n]));
     const settled = new Map(namedItems(deps.briefing, true).map((n) => [n.id, n]));
     const all = deps.store.keptReplies();
     const sent = deps.store.sentKept(all.map((k) => k.id));
     // Being sent now: that send drops it once it's done.
     for (const id of sent) if (!sendingKept.has(id)) deps.store.dropKept(id);
-    return all.filter((k) => !sent.has(k.id)).flatMap((k) => {
+    const active = all.filter((k) => !sent.has(k.id));
+    const kept = active.flatMap((k) => {
       // A new thread's prompt: named by its project, if it has one yet ("" for none), with the access it starts with.
       // `waiting: "faceid"`: kept because it waited for Send with Face ID and wasn't tapped (Drafts: "Waiting for your Face ID").
       const waiting = k.waiting ? { waiting: k.waiting } : {};
@@ -1691,8 +2210,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         return [{ id: k.id, threadId: k.threadId, threadName: k.threadName, project: k.project, text: k.text, keptAt: k.keptAt, conversationId: k.conversationId, settled: false, ...waiting, ...access }];
       }
       const n = open.get(k.threadId) ?? settled.get(k.threadId);
-      return n ? [{ id: k.id, threadId: k.threadId, threadName: n.handle, project: n.group, text: k.text, keptAt: k.keptAt, conversationId: k.conversationId, settled: !open.has(k.threadId), ...waiting }] : [];
+      return n ? [{ id: k.id, threadId: k.threadId, threadName: n.handle, project: n.group, text: k.text, keptAt: k.keptAt, conversationId: k.conversationId, settled: !open.has(k.threadId), ...(k.questionKey ? { questionKey: k.questionKey } : {}), ...(k.questionId ? { fixedChoice: true } : {}), ...waiting }] : [];
     });
+    const { sentIds, sentRequestIds } = deps.store.recentSentKept();
+    return { kept, keptIds: active.map((k) => k.id), sentIds, sentRequestIds };
   }
 
   /**
@@ -1706,7 +2227,14 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     const text = typeof body.text === "string" ? body.text.trim() : undefined;
     if (body.text !== undefined && !text) return send(400, { error: "Write a reply first." });
     if (text && text.length > DRAFT_MAX) return send(400, { error: "That reply is too long to send in one go." });
-    const again = earlierTap(body, (p) => (p.action === "follow_up" || p.action === "start_work") && p.fields.keptId === body.keptId && (text === undefined || tappedWords(p.fields.message ?? "") === text));
+    const again = earlierTap(body, (p) => {
+      if (p.fields.keptId !== body.keptId || (body.questionKey !== undefined && body.questionKey !== p.fields.questionKey)
+        || (text !== undefined && tappedWords(p.fields.message ?? "") !== text)) return false;
+      // Send all can omit the thread, and an older phone may have lost the project it picked. A destination it
+      // does give must agree with the first send, even after the kept row itself is gone.
+      if (p.action === "follow_up") return body.placeId == null && (body.id === undefined || body.id === p.targets[0]?.itemId);
+      return sameStart(p, body.id, body.placeId);
+    });
     if (again) {
       const answer = await again;
       // Sent, but no longer kept only if the brain stopped in between: it is now.
@@ -1720,8 +2248,13 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       if (!sendingKept.has(kept.id)) deps.store.dropKept(kept.id);
       return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
     }
-    if (typeof body.id === "string" && body.id !== kept.threadId) return send(400, { error: "That kept reply is for another thread." });
+    if (body.questionKey !== undefined && body.questionKey !== kept.questionKey) return send(409, { error: "That draft answers a different question. Check the thread before replying." });
+    if (kept.questionId && ((text !== undefined && text !== kept.text) || body.quote)) return send(409, { error: FIXED_CHOICE });
+    if ((body.id !== undefined && body.id !== kept.threadId) || (body.placeId != null && !isNewThread(kept.threadId))) {
+      return send(400, { error: "That kept reply is for another thread." });
+    }
     if (sendingKept.has(kept.id)) return send(409, { error: "That reply is being sent right now." });
+    if (deps.store.unconfirmedKept([kept.id])) return earlierKept();
     if (namedItems(deps.briefing, true).some((n) => n.id === kept.threadId)) return send(409, { error: "That thread is done, so nothing was sent. Bring it back first, or discard the reply." });
     sendingKept.add(kept.id);
     try {
@@ -1732,6 +2265,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       const res = isNewThread(kept.threadId) ? await tappedStart(body, kept.threadId, message, kept.id, kept.audit)
         : await tapped({ ...body, id: kept.threadId }, "follow_up", {
           message, keptId: kept.id, ...(kept.draftId ? { draftId: kept.draftId } : {}),
+          replyPrompt: kept.replyPrompt, questionKey: kept.questionKey,
           ...(kept.questionId ? { questionId: kept.questionId } : {}), ...(kept.guard ? { guard: { [kept.threadId]: kept.guard } } : {}),
         });
       if (res.status === 200) {
@@ -1758,7 +2292,13 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     if (typeof body.id !== "string" || isNewThread(body.id)) return send(400, { error: "parts are replies to an open thread" });
     const parts: { text: string; quote: string | null }[] = [];
     const keptIds: string[] = [];
+    const keys = new Set<string>();
+    const mixed = () => send(409, { error: "Those drafts were written for different questions. Check the thread before replying." });
     for (const one of given as any[]) {
+      if (one?.questionKey !== undefined) {
+        if (!isQuestionKey(one.questionKey)) return send(400, { error: "Invalid questionKey." });
+        keys.add(one.questionKey);
+      }
       const text = typeof one?.text === "string" ? one.text.trim() : "";
       if (!text) return send(400, { error: "Write a reply first." });
       parts.push({ text, quote: typeof one.quote === "string" ? one.quote : null });
@@ -1767,12 +2307,14 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         keptIds.push(one.keptId);
       }
     }
+    if (keys.size > 1) return mixed();
     const message = tappedReplies(parts);
     if (message.length > DRAFT_MAX) return send(400, { error: "That reply is too long to send in one go." });
     // The same words to the same thread, carrying the same kept replies: a kept reply's first line is on the message
     // that went, and gone with the reply. Other kept replies with the same words are another send (409), never dropped.
     const sameKept = (p: Proposal) => JSON.stringify([...(p.fields.keptIds ?? [])].sort()) === JSON.stringify([...keptIds].sort());
-    const again = earlierTap(body, (p) => p.action === "follow_up" && p.targets[0]?.itemId === body.id && tappedWords(p.fields.message ?? "") === tappedWords(message) && sameKept(p));
+    const again = earlierTap(body, (p) => p.action === "follow_up" && p.targets[0]?.itemId === body.id && tappedWords(p.fields.message ?? "") === tappedWords(message) && sameKept(p)
+      && (keys.size ? keys.has(p.fields.questionKey ?? "") : !p.fields.questionKey || keptIds.length > 0));
     if (again) {
       const answer = await again;
       // Sent, but still kept only if the brain stopped in between: not any more (the very ones the send that went carried).
@@ -1788,27 +2330,33 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     }
     if (kept.some((k) => k!.threadId !== body.id)) return send(400, { error: "That kept reply is for another thread." });
     if (keptIds.some((id) => sendingKept.has(id))) return send(409, { error: "That reply is being sent right now." });
+    if (deps.store.unconfirmedKept(keptIds)) return earlierKept();
     if (namedItems(deps.briefing, true).some((n) => n.id === body.id)) return send(409, { error: "That thread is done, so nothing was sent. Bring it back first, or discard the reply." });
     // Kept as bound (a Decision Deck's): an answer to its question goes word for word, on its own, never inside another
     // message; and each one's thread as it was decided on is checked now, and again as it's sent.
     const question = kept.find((k) => k!.questionId)?.questionId;
     if (question && (given.length > 1 || parts[0]!.quote || parts[0]!.text !== kept.find((k) => k!.questionId)!.text)) {
-      return send(409, { error: "That draft answers the thread's question with one of its own choices: send it on its own, as it is." });
+      return send(409, { error: FIXED_CHOICE });
     }
-    const guards = kept.flatMap((k) => (k!.guard ? [k!.guard] : []));
-    if (guards.length) {
-      const live = await deps.adapter.list().catch(() => null);
-      if (!live) return send(503, { error: "Couldn't reach your threads just now, so nothing was sent. Try again." });
-      const item = live.find((i) => i.id === body.id);
-      const moved = guards.map((g) => driftOf(g, item)).find(Boolean);
-      if (moved) return send(409, { error: `That thread moved since you decided (${moved.why}), so nothing was sent. The replies are still in Drafts.` });
-    }
+    const prompts = kept.map((k) => k!.replyPrompt).filter((q) => q !== undefined);
+    for (const k of kept) if (k?.questionKey) keys.add(k.questionKey);
+    if (keys.size > 1 || (keys.size && question) || prompts.some((q) => !sameReplyPrompt(q, prompts[0]))) return mixed();
+    // Claim all the drafts before checking the computer. Even the check itself may outlast a voice send.
     for (const id of keptIds) sendingKept.add(id);
     try {
+      const guards = kept.flatMap((k) => (k!.guard ? [k!.guard] : []));
+      if (guards.length) {
+        const live = await deps.adapter.list().catch(() => null);
+        if (!live) return send(503, { error: "Couldn't reach your threads just now, so nothing was sent. Try again." });
+        const item = live.find((i) => i.id === body.id);
+        const moved = guards.map((g) => driftOf(g, item)).find(Boolean);
+        if (moved) return send(409, { error: `That thread moved since you decided (${moved.why}), so nothing was sent. The replies are still in Drafts.` });
+      }
       const note = kept.find((k) => k!.note)?.note;
       // Each kept reply goes with it, so one that is a dictated batch's item is claimed there before anything is sent.
       const res = await tapped(body, "follow_up", {
         message: note ? `${note}\n\n${message}` : message, ...(keptIds.length ? { keptIds } : {}),
+        replyPrompt: prompts[0], questionKey: keys.values().next().value,
         ...(question ? { questionId: question } : {}), ...(guards.length ? { guard: { [body.id]: guards[0]! } } : {}),
       });
       if (res.status === 200) {
@@ -1821,18 +2369,27 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     }
   }
 
+  /** Older phones lost the project picker on restart. The same unplaced prompt can recover its receipt by its
+   * original id, even with no picker. An explicit project has to match, and a different prompt has a different id. */
+  function sameStart(p: Proposal, id: unknown, placeId: unknown): boolean {
+    if (p.action !== "start_work" || (placeId != null && placeId !== p.fields.placeId)) return false;
+    if (id === undefined || id === p.fields.target) return true;
+    if (typeof id !== "string" || !p.fields.placeId || (placeId == null && parseNewThread(id)?.placeId)) return false;
+    return placedTarget(id, p.fields.placeId) === p.fields.target;
+  }
+
   /**
    * A new thread started with a tap (contracts §3, "Tap to send"): a dictated draft's `new:` target (`target`), and its
    * prompt. `keptId`: it was kept for later in a call, and is no longer once it's started.
    */
-  async function tappedStart(body: any, given: string, message: string, keptId?: string, audit?: { threadIds: string[]; scope: string }): Promise<Response> {
+  async function tappedStart(body: any, given: string, message: string, keptId?: string, audit?: { threadIds: string[]; scope: string }, todoId?: string): Promise<Response> {
     // A project picked on the phone (Drafts' picker, `placeId`): the same new thread, started there.
     const target = typeof body.placeId === "string" && body.placeId ? placedTarget(given, body.placeId) ?? given : given;
-    const again = earlierTap(body, (p) => p.action === "start_work" && p.fields.target === target && p.fields.message === message);
+    const again = earlierTap(body, (p) => sameStart(p, given, body.placeId) && p.fields.message === message && p.fields.keptId === keptId);
     if (again) return again;
     const start = parseNewThread(target);
     if (start?.placeId && !(deps.adapter.actionsFor?.(start.placeId) ?? deps.adapter.actions).includes("start_work")) return send(409, { error: "Your computer only lets 10 & 2 listen in, so nothing was started." });
-    const p = await deps.proposals.tapStart(target, message, body.requestId, keptId, approvedOf(body), undefined, audit);
+    const p = await deps.proposals.tapStart(target, message, body.requestId, keptId, { ...approvedOf(body), ...(todoId ? { todoId } : {}) }, undefined, audit);
     if ("error" in p) return send(409, p);
     deps.log(`tap ${p.id} start_work ${p.fields.placeId} → ${p.state}`);
     if (deps.analytics) trackChange(deps.analytics.track, p, tapVia(body.via), body.dictated === true);
@@ -1952,10 +2509,44 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     .filter((p) => (deps.adapter.actionsFor?.(p.id) ?? deps.adapter.actions).includes("start_work"));
 
   /** The open threads a dictation may be for, with each one's purpose and last summary. */
-  function routeThreads(): RouteThread[] {
+  function routeThreads(recent = recentActs(Date.now())): RouteThread[] {
     const purposes = deps.store.purposeLines();
     const cards = new Map(deps.store.cards().map((c) => [c.itemId, c.summary]));
-    return namedItems(deps.briefing).map((n) => ({ itemId: n.id, handle: n.handle, group: n.group, purpose: purposes.get(n.id) ?? null, summary: cards.get(n.id) ?? null }));
+    return namedItems(deps.briefing).map((n) => ({
+      itemId: n.id, handle: n.handle, group: n.group, purpose: purposes.get(n.id) ?? null,
+      summary: cards.get(n.id) ?? null, recent: recent.get(n.id) ?? null, replyPrompt: replyPromptOf(n.item),
+    }));
+  }
+
+  /** The thread of the user's newest act, open or not (a tie: none), so "that thread" is never an older one instead. */
+  function latestAct(acts: Map<string, RecentAct>): string | null {
+    const [first, second] = [...acts].sort((a, b) => b[1].at - a[1].at);
+    return first && (!second || second[1].at < first[1].at) ? first[0] : null;
+  }
+
+  /**
+   * The threads the user acted on lately (`RECENT_MS`), the newest act each: a mode on it in a call, or a send or a start
+   * that went (by voice: a call's; otherwise sent). News they only heard doesn't count.
+   */
+  function recentActs(now: number): Map<string, RecentAct> {
+    const acts = new Map<string, RecentAct>();
+    const note = (itemId: string | undefined, act: RecentAct) => {
+      if (!itemId || now - act.at > RECENT_MS || act.at > now) return;
+      const had = acts.get(itemId);
+      if (!had || had.at < act.at) acts.set(itemId, act);
+    };
+    for (const f of loadModes(deps.store, now).frames) note(f.itemId, { at: f.enteredAt, via: "call" });
+    // Only a message sent or a thread started: following, snoozing or stopping one isn't working with it. Proposed up
+    // to an hour before the window, as a yes can come later.
+    for (const p of deps.store.sendsSince(now - RECENT_MS - 3600_000)) {
+      // A call's, said yes to or started at once in it; otherwise a tap's. When it went: the yes, if later.
+      const via = p.fields.approved === "voice" || (!p.fields.approved && p.conversationId !== TAP) ? "call" : "sent";
+      const act: RecentAct = { at: Math.max(p.createdAt, p.fields.heardYesAt ?? 0), via };
+      // Of a partial send, only the threads it reached.
+      for (const t of p.targets) if (p.state === "executed" || deps.store.operation(`${p.id}:${t.itemId}`)?.state === "done") note(t.itemId, act);
+      note(p.fields.itemId, act);
+    }
+    return acts;
   }
 
   /** A dictation's words from the phone, or why they can't be taken. */
@@ -2017,7 +2608,15 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     return now <= (tap?.createdAt ?? i.claimedAt ?? b.createdAt) + RETRY_MS;
   }
   /** Batch `b` as the phone is sent it: each item with whether Start can try it again (`retryable`). */
-  const shown = (b: DictateBatch) => ({ ...b, items: b.items.map((i) => ({ ...i, retryable: retryable(i, b) })) });
+  const shown = (b: DictateBatch) => ({ ...b, items: b.items.map(({ replyPrompt: _, ...i }) => ({ ...i, retryable: retryable(i, b) })) });
+
+  /** Both Start and Save keep the question the reply was written for. An older batch may have
+   * it on the copy in Drafts alone. Null is a binding too, even if a question arrived since. */
+  function batchPrompt(i: BatchItem, thread: WorkItem, keptId = i.keptId): ReplyPrompt {
+    if (i.replyPrompt !== undefined) return i.replyPrompt;
+    const before = keptId ? deps.store.keptReply(keptId) : null;
+    return before?.threadId === thread.id && before.replyPrompt !== undefined ? before.replyPrompt : replyPromptOf(thread);
+  }
 
   /**
    * Item `i` as it is now, in Drafts (Not sent): a reply to its thread, or a new thread's prompt in its project (none
@@ -2031,7 +2630,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     if (i.kind === "reply") {
       const thread = namedItems(deps.briefing).find((n) => n.id === i.threadId);
       if (!thread) return { error: "That thread isn't open any more." };
-      deps.store.keepReply({ id, threadId: thread.id, threadName: thread.handle, project: thread.group, text: i.prompt, note: null, draftId: null, conversationId, keptAt: now });
+      const replyPrompt = batchPrompt(i, thread.item, id);
+      deps.store.keepReply({ id, threadId: thread.id, threadName: thread.handle, project: thread.group, text: i.prompt, note: null, draftId: null, conversationId, keptAt: now, replyPrompt });
     } else {
       const place = spokenPlaces(startable()).find((p) => p.id === i.placeId) ?? null;
       deps.store.keepReply({ id, threadId: newThreadTarget({ placeId: place?.id ?? null, profile: null }, key.slice(8, 16)), threadName: place?.name ?? "", project: place?.name ?? "", text: i.prompt, note: null, draftId: null, conversationId, keptAt: now });
@@ -2141,13 +2741,13 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (typeof o.placeId !== "string") return "That project isn't one 10 & 2 can start threads in now.";
         const place = places.find((p) => p.id === o.placeId);
         if (!place) return "That project isn't one 10 & 2 can start threads in now.";
-        if (i.kind !== "new_thread" || i.placeId !== place.id) i = { ...i, kind: "new_thread", placeId: place.id, placeName: place.name, threadId: null, threadName: null };
+        if (i.kind !== "new_thread" || i.placeId !== place.id) i = { ...i, kind: "new_thread", placeId: place.id, placeName: place.name, threadId: null, threadName: null, replyPrompt: undefined };
       }
       if (o.threadId != null) {
         if (typeof o.threadId !== "string") return "That thread isn't open any more.";
         const thread = threads.find((n) => n.id === o.threadId);
         if (!thread) return "That thread isn't open any more.";
-        if (i.kind !== "reply" || i.threadId !== thread.id) i = { ...i, kind: "reply", threadId: thread.id, threadName: thread.handle, placeId: null, placeName: null };
+        if (i.kind !== "reply" || i.threadId !== thread.id) i = { ...i, kind: "reply", threadId: thread.id, threadName: thread.handle, placeId: null, placeName: null, replyPrompt: replyPromptOf(thread.item) };
       }
       if (i === items[at] || !undecided(items[at])) continue;
       changed = true;
@@ -2226,7 +2826,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       const thread = namedItems(deps.briefing).find((n) => n.id === i.threadId);
       if (!earlier && !thread) return failed("That thread isn't open any more.");
       if (!earlier && !(deps.adapter.actionsFor?.(thread!.id) ?? deps.adapter.actions).includes("follow_up")) return failed("Your computer only lets 10 & 2 listen in, so nothing was sent.");
-      p = earlier ? await earlier.done : await deps.proposals.tap("follow_up", { itemId: thread!.id, handle: thread!.handle, group: thread!.group }, { message: i.prompt, ...kept, ...how }, rid);
+      p = earlier ? await earlier.done : await deps.proposals.tap("follow_up", { itemId: thread!.id, handle: thread!.handle, group: thread!.group },
+        { message: i.prompt, replyPrompt: batchPrompt(i, thread!.item), ...kept, ...how }, rid);
     } else {
       if (!earlier && !i.placeId) return failed("Choose a project for it first.");
       if (!earlier && !(deps.adapter.actionsFor?.(i.placeId!) ?? deps.adapter.actions).includes("start_work")) return failed("Your computer only lets 10 & 2 listen in, so nothing was started.");
@@ -2455,7 +3056,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     return [...new Set([deps.demo?.machine ?? spokenHost(), ...others])];
   }
 
-  async function handle(req: Request, url: URL, pre?: any): Promise<Response> {
+  async function handle(req: Request, url: URL, timing: RequestTiming, pre?: any): Promise<Response> {
     {
       if (req.method === "POST" && url.pathname === "/api/session") {
         const body = pre ?? await readJson(req);
@@ -2464,20 +3065,35 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (body.conversationId === TEST_RING.conversationId) return send(409, { error: TEST_CALL_ANSWERED });
         // The phone ended the lock screen's board as it started this call (its `LiveActivity.start`), whether or not the
         // call gets going: it isn't kept current any more, and no `end` goes to it as the call takes the wait.
-        deps.boards?.forget();
+        const staged = stagedCallback(body);
+        const reachOutPre = typeof body.reachOut === "string" && body.reachOut.length <= 200 ? body.reachOut : null;
+        // Agent-timed and standing-rule rings must never incur a Connect-while-ringing missed-call charge, even on older
+        // phones that ignore `Push.connectOnAnswer`: reject `staged: true` before any billable provider call.
+        if (staged && isAgentTimedReachOut(reachOutPre, deps.store)) {
+          return send(409, { error: "Agent-timed calls connect when you answer.", code: "connect_on_answer" });
+        }
+        if (!staged) deps.boards?.forget();
         const given = typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) ? body.conversationId : null;
         // The phone's conversation voice; one GPT-Live doesn't have is ignored (the call's settings say which, then).
         const voice = (CONVERSATION_VOICES as readonly string[]).includes(body.voice) ? String(body.voice) : null;
-        const memoryDays = body.memoryDays === undefined ? DEFAULT_MEMORY_DAYS : Math.min(Math.max(Math.round(Number(body.memoryDays)) || 0, 0), 30);
+        // Memory was taken out (9 December): an older phone still sends `memoryDays`, its 0 for Memory off, and recalls
+        // as many days as it says.
+        const legacyDays = body.memoryDays === undefined ? undefined : legacyRecallDays(body.memoryDays);
+        // Rejoining the last conversation is a phone's: `rejoin`, or an older phone's `memoryDays` above 0. Recalling
+        // earlier ones is every client's: `RECALL_DAYS`, or an older phone's own window (none with Memory off).
+        const rejoins = body.rejoin === true || body.rejoin === "true" || (legacyDays ?? 0) > 0;
+        const recallDays = legacyDays ?? RECALL_DAYS;
         // Taken now, before waiting in line: a stop from here on cancels this request.
         const accepted = stops;
-        // Where the phone is (its zone, CarPlay), kept on its record for stage 3 (docs/launch/engine.md §11, item 6).
-        deps.ringer?.situate(tzOf(body.tz), typeof body.car === "boolean" ? body.car : undefined);
+        // Where the phone is (its zone, CarPlay), kept on its record and in `ring_phone_tz` even with no push record.
+        const tz = tzOf(body.tz);
+        if (deps.ringer) deps.ringer.situate(tz, typeof body.car === "boolean" ? body.car : undefined);
+        else if (tz) savePhoneZone(deps.store, tz);
         // A ring answered, or Call back on a notification: the ring that led here is connecting (engine.ts, item 8).
         const reachOut = typeof body.reachOut === "string" && body.reachOut.length <= 200 ? body.reachOut : null;
         // A call opened directly on one thread (Android Auto tile tap, or a thread page's Call button).
         const itemId = typeof body.itemId === "string" && body.itemId.length > 0 && body.itemId.length <= 300 ? body.itemId : null;
-        if (body.mode === "callback") deps.engine?.connecting(given, reachOut);
+        if (!staged && body.mode === "callback") deps.engine?.connecting(given, reachOut);
         // How the phone reads replies aloud, should the user ask Driver to read one, and in which of OpenAI's voices
         // (none when it reads in its own).
         const readingStyle = styleOf(body, body.readingStyle, fastAllowed());
@@ -2489,11 +3105,26 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           // A new thread's prompt comes back to the call as the dictation ends, to be kept and asked about (`dictatedOpening`).
           if (!isNewThread(draft.itemId) && body.heardBack !== true && body.heardBack !== "true") return send(409, { error: "Hear the reply back before sending it." });
         }
+        const queued = performance.now();
+        if (!staged) activeStarts++;
         const run = creating.then(async () => {
+          if (staged && active) throw new Refused(CALL_IN_PROGRESS);
+          if (stagedSession) await closeStaged();
+          const catchUpStart = performance.now();
           // The briefing brought up to date before the opening is built from it: on staging a call opened telling a
           // question that had gone 13 s before, its thread's change still waiting to be read (the stage 3 staging run).
-          await caughtUp();
-          const { conversationId, open, created, news, heard } = await opening(given, body.mode, accepted, body.memoryDays === undefined ? 0 : memoryDays, reachOut, itemId);
+          const briefingReady = caughtUp().then(() => Math.round(performance.now() - catchUpStart));
+          // A callback selects its news from the live engine and connector. Its session config uses the briefing
+          // only after both reads finish. Other openings (e.g. a thread call) consult the briefing immediately.
+          if (body.mode !== "callback") await briefingReady;
+          const openingStart = performance.now();
+          const { conversationId, open, created, news, heard } = await opening(given, body.mode, accepted, rejoins, reachOut, itemId);
+          const openingReadsMs = Math.round(performance.now() - openingStart);
+          const caughtUpMs = await briefingReady;
+          const measured: OpeningTiming = {
+            ...timing, traceId: callbackTraceId(req.headers), queueMs: Math.round(catchUpStart - queued),
+            caughtUpMs, openingReadsMs,
+          };
           const id = conversationId ?? randomUUID();
           const reading = body.mode === "reading" ? await readingOpening(id, body, open) : null;
           let first = reading?.open ?? open;
@@ -2506,7 +3137,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           // Back from dictating several threads (Gishgallop): they're kept, and Driver asks what to do with them.
           if (!draft && first.kind === "reading" && (body.batchId !== undefined || body.gishgallopText !== undefined)) first = await gishgallopOpening(id, body, first, newThreadDefaultsFor(body, id));
           // The news must be in place before the session's first words, so `created` runs as the session is made.
-          const started = await startSession(body.sdp, id, first, memoryDays, accepted, voice, created, news, readingStyle, readingVoice, fastOf(body, fastAllowed()).conversations, phoneBuildOf(headed(req)), keepRepliesFor(body, id), confirm, wakeWordOf(body), body.newThreads === "talk", greetingOf(body), newThreadPromptFor(body, id), newThreadDefaultsFor(body, id), threadNamesOf(body), told, announceOf(body), callBackHangUpFor(body, id));
+          const started = await startSession(measured, body.sdp, id, first, recallDays, accepted, voice, created, news, readingStyle, readingVoice, fastOf(body, fastAllowed()).conversations, phoneBuildOf(headed(req)), keepRepliesFor(body, id), confirm, wakeWordOf(body), body.newThreads === "talk", greetingOf(body), newThreadPromptFor(body, id), newThreadDefaultsFor(body, id), threadNamesOf(body), told, announceOf(body), callBackHangUpFor(body, id), staged ? () => {
+            deps.boards?.forget();
+            deps.engine?.connecting(given, reachOut);
+          } : undefined);
           // What was read to the end counts as heard once there's a session to tell about it.
           reading?.heard();
           // The reply left unsent is kept here now: the phone drops its own copy.
@@ -2515,13 +3149,33 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         });
         creating = run.catch(() => {});
         try {
-          return send(200, await run);
+          const { spans, ...answer } = await run;
+          const response = send(200, answer);
+          response.headers.set("X-Brain-Timing", JSON.stringify(spans));
+          return response;
         } catch (e) {
           const status = (e as { status?: unknown }).status;
           deps.analytics?.track("session_failed", { stage: e instanceof Refused ? "refused" : "create", http_status: typeof status === "number" ? status : null });
           if (e instanceof Refused) return send(409, { error: e.message });
           throw e;
+        } finally {
+          if (!staged) activeStarts--;
         }
+      }
+      if (req.method === "POST" && url.pathname === "/api/session/answer") {
+        const sessionId = (await readJson(req))?.sessionId;
+        const staged = stagedSession;
+        if (!staged || staged.sessionId !== sessionId || staged.live.closed) {
+          if (staged && staged.sessionId === sessionId) closeStaged(sessionId);
+          return send(410, { error: "Staged session expired", expired: true });
+        }
+        try {
+          staged.promote();
+        } catch (e) {
+          staged.live.terminate();
+          throw e;
+        }
+        return send(200, { ok: true, sessionId, conversationId: staged.conversationId });
       }
       // What became of a reply the phone handed over to send: sent, maybe sent (its outcome was lost), or not.
       const draftAsked = req.method === "GET" && url.pathname.match(/^\/api\/drafts\/([\w-]{8,64})$/);
@@ -2533,6 +3187,11 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         // a failure) keeps them, so the next session still tells them. Without `cancelWaits`, nothing is cancelled
         // that the user didn't ask to cancel.
         const body = await readJson(req);
+        if (Object.hasOwn(body, "stagedSessionId")) {
+          if (typeof body.stagedSessionId === "string") closeStaged(body.stagedSessionId);
+          return send(200, { ok: true });
+        }
+        closeStaged();
         const user = body.cancelWaits === true || body.cancelWaits === "true";
         stops++;
         // A call-back the user asked for outlives their Stop when the phone can be rung (ring.ts): it rings instead; or
@@ -2562,19 +3221,13 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const live = active && !starting && (named === null || named === active.id) ? active.session : null;
         return send(200, { ok: true, interrupted: live?.interrupt() ?? false });
       }
-      // The phone asks for this when it opens and when a session starts, so the briefing is current by the time it's
-      // needed. It answers once the refresh is done, or after REFRESH_WAIT_MS with the briefing as it stands.
+      // Home can ask for one early snapshot. Starting a session and older phones only wait for the full check.
       if (req.method === "POST" && url.pathname === "/api/refresh") {
-        // The user is looking: what changed is summarized now, and as it changes for a while (briefing.ts `looking`).
-        deps.briefing.looking();
-        const done = deps.refresh().catch((e) => deps.log(`briefing: manual refresh failed: ${describe(e)}`));
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([done, new Promise((r) => (timer = setTimeout(r, REFRESH_WAIT_MS)))]);
-        clearTimeout(timer);
-        return send(200, { ok: true, updatedAt: deps.briefing.view().updatedAt });
+        return manualRefresh(await readJson(req));
       }
+      // Memory's Forget now, from an older phone: earlier changes stay out of what later calls recall.
       if (req.method === "POST" && url.pathname === "/api/memory/forget") {
-        deps.store.forgetAll();
+        deps.store.forgetHistory();
         return send(200, { ok: true });
       }
       // The phone holds while a thread works: it long-polls here, then calls back when the wait is over.
@@ -2607,13 +3260,14 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
               if (text.trim()) {
                 const chunks = chunkReply(masked(text));
                 const threshold = loop.longParagraphs ?? 8;
-                const effective = chunks.length >= threshold ? (loop.longFallback ?? "point_by_point") : loop.playback;
+                const effective = chunks.length >= threshold ? (loop.longFallback ?? "read") : loop.playback;
                 const timeoutMinutes = Math.max(1, Math.round(headOf(w).lifetime.watchMs / 60_000));
                 const loopMeta = {
                   ...(loop.longFallback ? { longFallback: loop.longFallback } : {}),
                   ...(loop.longParagraphs !== undefined ? { longParagraphs: loop.longParagraphs } : {}),
                   timeoutMinutes,
                   ...(loop.skillId ? { skillId: loop.skillId } : {}),
+                  ...(loop.afterInput ? { afterInput: loop.afterInput } : {}),
                   ...(effective !== loop.playback ? { skillPlayback: loop.playback } : {}),
                 };
                 if (effective === "point_by_point" && chunks.length) {
@@ -2656,6 +3310,31 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
                     loop: { itemId: r.itemId, handle: r.handle, playback: "read", ...loopMeta, replyMessageId: latestMessageId },
                   };
                 }
+                if (effective === "read" && chunks.length) {
+                  const namedItem = namedItems(deps.briefing).find((n) => n.id === r.itemId);
+                  const made = prepareReplyWalkReading(
+                    deps.store,
+                    {
+                      walkId: `loop-${w.conversationId}`,
+                      itemId: r.itemId,
+                      name: r.handle,
+                      group: namedItem?.group ?? "",
+                      messageId: `loop-${w.readyAt ?? Date.now()}`,
+                      intro: `${r.handle}.`,
+                      chunks: chunks.map((c) => ({ n: c.n, text: c.text })),
+                      pauseAfterParagraph: false,
+                      skipCode: true,
+                    },
+                    new Date(w.readyAt ?? Date.now()),
+                  );
+                  return {
+                    state: "ready",
+                    handle: w.handle,
+                    outcome: w.ready,
+                    reply: { itemId: BRIEFING_ITEM, messageId: made.reading.id },
+                    loop: { itemId: r.itemId, handle: r.handle, playback: "read", ...loopMeta },
+                  };
+                }
               }
             }
             return { state: "ready", handle: w.handle, outcome: w.ready };
@@ -2691,7 +3370,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           const handedOff = () => {
             const h = deps.store.handoff(id);
             if (h && "hold" in h) return holds ? { state: "hold", ...(h.handle ? { handle: h.handle } : {}), ...(h.loop ? { loop: h.loop } : {}) } : null;
-            if (h && "dictate" in h) return { state: "dictating", handle: h.handle, itemId: h.dictate.itemId, ...(h.dictate.gishgallop ? { gishgallop: true } : {}), ...(h.loop ? { loop: h.loop } : {}) };
+            if (h && "dictate" in h) return { state: "dictating", handle: h.handle, itemId: h.dictate.itemId, ...(h.dictate.gishgallop ? { gishgallop: true } : {}), ...(h.dictate.route ? { route: true } : {}), ...(h.loop ? { loop: h.loop } : {}) };
             if (h && "reply" in h) return { state: "reading", handle: h.handle, reply: h.reply, ...(h.loop ? { loop: h.loop } : {}) };
             return null;
           };
@@ -2727,7 +3406,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
               const w = deps.waits.get(id) ? await deps.waits.until(id, seconds * 1000) : await deps.waits.started(id, seconds * 1000);
               return sendWait(w ? await answerOf(w, holds) : { state: holds ? "hold" : "none" });
             }
-            return sendWait("dictate" in h ? { state: "dictating", handle: h.handle, itemId: h.dictate.itemId, ...(h.dictate.gishgallop ? { gishgallop: true } : {}), ...(h.loop ? { loop: h.loop } : {}) } : { state: "reading", handle: h.handle, reply: h.reply, ...(h.loop ? { loop: h.loop } : {}) });
+            return sendWait("dictate" in h ? { state: "dictating", handle: h.handle, itemId: h.dictate.itemId, ...(h.dictate.gishgallop ? { gishgallop: true } : {}), ...(h.dictate.route ? { route: true } : {}), ...(h.loop ? { loop: h.loop } : {}) } : { state: "reading", handle: h.handle, reply: h.reply, ...(h.loop ? { loop: h.loop } : {}) });
           }
           const w = await deps.waits.until(id, seconds * 1000);
           return sendWait(w ? await answerOf(w, holds) : { state: "none" });
@@ -2765,6 +3444,31 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           return send(200, { ok: true });
         }
       }
+      // Settings → Calls → Ring Me Back (docs/launch/agent-cli.md §5): dedicated brain-validated store (never `/api/preferences`).
+      if (url.pathname === "/api/agent-ring") {
+        const pairedDevices = () => {
+          const fromAdapter = deps.adapter?.devices?.() ?? [];
+          if (fromAdapter.length) return fromAdapter.map((d) => ({ id: d.deviceId, name: d.name }));
+          return machines().map((m) => ({ id: m, name: m }));
+        };
+        if (req.method === "GET") {
+          const devices = pairedDevices();
+          return send(200, { ...readAgentRing(signalStore), devices, machines: devices.map((d) => d.id) });
+        }
+        if (req.method === "PUT") {
+          const patch = validateAgentRingPatch(await readJson(req));
+          if (typeof patch === "string") return send(400, { error: patch, code: "bad_request" });
+          const next = saveAgentRing(signalStore, patch);
+          const devices = pairedDevices();
+          return send(200, { ok: true, ...next, devices, machines: devices.map((d) => d.id) });
+        }
+      }
+      if (req.method === "POST" && url.pathname === "/api/agent-ring/resume") {
+        const next = resumeAgentRing(signalStore);
+        const fromAdapter = deps.adapter?.devices?.() ?? [];
+        const devices = fromAdapter.length ? fromAdapter.map((d) => ({ id: d.deviceId, name: d.name })) : machines().map((m) => ({ id: m, name: m }));
+        return send(200, { ok: true, ...next, devices, machines: devices.map((d) => d.id) });
+      }
       // Settings → Calls → Call me back → Test call (stage 5, Fable's topic 8): calls the registered phone once, in
       // `seconds`, or says why not (ring.ts `test`).
       if (req.method === "POST" && url.pathname === "/api/phone/test" && deps.ringer) {
@@ -2775,7 +3479,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       // left, and Stop, which also drops what it queued and hasn't sent.
       // Stage 5 (Fable's topics 3, 5 and 6): `form`, the sheet for a new watch on a thread, its name the phone's.
       if (req.method === "GET" && url.pathname === "/api/rules") {
-        return send(200, { rules: deps.engine?.watching() ?? [], ...(deps.engine ? { form: deps.engine.newForm(), projects: deps.engine.projectNames(), ruleOptions: RULE_OPTIONS } : {}) });
+        return sendConditional(req, 200, { rules: deps.engine?.watching() ?? [], ...(deps.engine ? { form: deps.engine.newForm(), projects: deps.engine.projectNames(), ruleOptions: RULE_OPTIONS } : {}) });
       }
       // Plain English read into a spec, in code (no model call): the Rule Builder's sentence and its readback.
       if (req.method === "POST" && url.pathname === "/api/rules/parse") {
@@ -2832,6 +3536,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         }
       }
       if (req.method === "POST" && url.pathname === "/api/wait/cancel") {
+        closeStaged();
         stops++;
         deps.waits.cancelAll(keepsThroughStop(deps.ringer, deps.boards));
         deps.store.dropHandoff();
@@ -2839,13 +3544,20 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         return send(200, { ok: true });
       }
       // The phone's thread picker: every open top-level thread, newest first, with what the briefing knows and the star.
+      // `icons=0` omits base64 project icons (clients that don't display them); `haveIcons=<h1,h2,…>` omits icons the
+      // client already holds by content hash so icons transfer once per hash.
       if (req.method === "GET" && url.pathname === "/api/threads") {
         look();
         const threads = threadRows();
-        const allIcons = deps.adapter.icons?.() ?? {};
+        const omitIcons = url.searchParams.get("icons") === "0";
+        const haveIcons = new Set((url.searchParams.get("haveIcons") ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+        const allIcons = omitIcons ? {} : (deps.adapter.icons?.() ?? {});
         const icons: Record<string, string> = {};
-        for (const t of threads) if (t.icon && Object.hasOwn(allIcons, t.icon)) icons[t.icon] = allIcons[t.icon]!;
-        return send(200, Object.keys(icons).length ? { threads, icons } : { threads });
+        if (!omitIcons) {
+          for (const t of threads) if (t.icon && !haveIcons.has(t.icon) && Object.hasOwn(allIcons, t.icon)) icons[t.icon] = allIcons[t.icon]!;
+        }
+        const openSignals = signalRouter.openAsks().map((a) => a.signal.id);
+        return sendConditional(req, 200, { threads, ...(Object.keys(icons).length ? { icons } : {}), ...(openSignals.length ? { openSignals } : {}) });
       }
       // Commands that wait (docs/launch/engine.md §11 stage 4; Fable's 4-H2): Let it run (after Face ID or with the phone
       // unlocked, as Privacy's Commands that wait says, checked on the phone) or Stop it, for that hold only. On every
@@ -2929,6 +3641,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       // Running threads take it as a spoken reply does: the work system has it.
       if (req.method === "POST" && url.pathname === "/api/reply") {
         const body = await readJson(req);
+        if (body.questionKey !== undefined && (!isQuestionKey(body.questionKey) || body.parts !== undefined ||
+          body.questionId !== undefined || body.afterReply !== undefined || (typeof body.id === "string" && isNewThread(body.id)))) {
+          return send(400, { error: "A questionKey belongs to one reply to an open thread." });
+        }
         // A reply kept for later in a call (Not sent): sent as it was kept, or as edited.
         if (body.keptId !== undefined) return sendKept(body, () => deps.analytics?.track("reply_kept", { action: "sent", count: 1 }));
         // A thread's drafts, sent as one message.
@@ -2938,19 +3654,25 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (text.length > DRAFT_MAX) return send(400, { error: "That reply is too long to send in one go." });
         // Always a request id: a reply sent twice (a retry, a double tap) must go out once.
         if (body.requestId === undefined) return send(400, { error: "requestId is required" });
+        // Optional To do item linked to this reply/start: checked in this account and auto-ticked once sent.
+        const todoId = typeof body.todoId === "string" && body.todoId.trim() ? body.todoId.trim() : undefined;
+        if (todoId) {
+          const item = deps.store.todo(todoId);
+          if (!item || item.deletedAt != null) return send(404, { error: "No such to-do item." });
+        }
         // A dictated draft's new thread ("new:…", drafts.ts): started with this as its first prompt.
-        if (typeof body.id === "string" && isNewThread(body.id)) return tappedStart(body, body.id, text);
+        if (typeof body.id === "string" && isNewThread(body.id)) return tappedStart(body, body.id, text, undefined, undefined, todoId);
         // A tap on one of a question's own options (a notification's button, `via: lock_screen`): that question's only.
         const questionId = typeof body.questionId === "string" && body.questionId.length > 0 && body.questionId.length <= 200 ? body.questionId : undefined;
         // A quick reply or Reply…'s words on a reply's notification (Fable's 4-K): after that reply (its reach-out) only.
         const afterReply = typeof body.afterReply === "string" && body.afterReply.length > 0 && body.afterReply.length <= 300 ? body.afterReply : undefined;
         if (body.afterReply !== undefined && (!afterReply || questionId)) return send(400, { error: "afterReply must be a reply notification's reachOut, without questionId" });
-        return tapped(body, "follow_up", { message: tappedReply(text, typeof body.quote === "string" ? body.quote : null), ...(questionId ? { questionId } : {}), ...(afterReply ? { afterReply } : {}) });
+        return tapped(body, "follow_up", { message: tappedReply(text, typeof body.quote === "string" ? body.quote : null), ...(body.questionKey ? { questionKey: body.questionKey } : {}), ...(questionId ? { questionId } : {}), ...(afterReply ? { afterReply } : {}), ...(todoId ? { todoId } : {}) });
       }
       // Replies kept for later in calls (the phone's Drafts): listed, edited before sending, discarded, or all sent.
-      if (req.method === "GET" && url.pathname === "/api/kept") return send(200, { kept: keptRows() });
+      if (req.method === "GET" && url.pathname === "/api/kept") return sendConditional(req, 200, keptSnapshot());
       // What the account has done with the app in the last 30 days: the paywall's header (the look, 12 November).
-      if (req.method === "GET" && url.pathname === "/api/usage") return send(200, { days: USAGE_DAYS, ...deps.store.usage(Date.now() - USAGE_DAYS * 86_400_000) });
+      if (req.method === "GET" && url.pathname === "/api/usage") return sendConditional(req, 200, { days: USAGE_DAYS, ...deps.store.usage(Date.now() - USAGE_DAYS * 86_400_000) });
       // Where a new thread can start (Drafts' picker for a prompt with no project yet), most recently active first.
       if (req.method === "GET" && url.pathname === "/api/places") {
         const places = (deps.adapter.actions.includes("start_work") ? spokenPlaces(deps.adapter.places?.() ?? []) : [])
@@ -2959,7 +3681,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         // Each with its project, machine and coding app, for Settings → New threads' lists; and every coding model they
         // offer, once per name and provider, under its heading, for its Coding model (a name and provider: each place's
         // own list is matched when a thread starts, thread-models.ts).
-        return send(200, { places: places.map((p) => ({ id: p.id, name: p.name, activeAt: p.activeAt, ...placeParts(p) })), codingModels: codingModels(places) });
+        return sendConditional(req, 200, { places: places.map((p) => ({ id: p.id, name: p.name, activeAt: p.activeAt, ...placeParts(p) })), codingModels: codingModels(places) });
       }
       if (req.method === "POST" && url.pathname === "/api/kept/send") {
         const body = await readJson(req);
@@ -2995,7 +3717,10 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (!text) return send(400, { error: "Write a reply first." });
         if (text.length > DRAFT_MAX) return send(400, { error: "That reply is too long to send in one go." });
         if (sendingKept.has(keptOne[1])) return send(409, { error: "That reply is being sent right now." });
-        if (!deps.store.editKept(keptOne[1], text)) return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
+        if (!deps.store.editKept(keptOne[1], text)) {
+          if (deps.store.keptReply(keptOne[1])?.questionId) return send(409, { error: FIXED_CHOICE });
+          return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
+        }
         deps.analytics?.track("reply_kept", { action: "edited", count: 1 });
         return send(200, { ok: true });
       }
@@ -3005,6 +3730,126 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (deps.store.keptReply(keptOne[1])) deps.analytics?.track("reply_kept", { action: "deleted", count: 1 });
         deps.store.dropKept(keptOne[1]);
         return send(200, { ok: true });
+      }
+      // User tasks & notes ("To do"): account-scoped in SQLite so they work even when every computer is offline.
+      const knownTodoProjects = (items: TodoItem[]) => todoProjects([
+        ...namedItems(deps.briefing).map((n) => projectFromThread(n.item)),
+        ...(deps.adapter.places?.() ?? []).map((p) => placeParts(p).project),
+        ...items.map((it) => it.project),
+      ]);
+      if (req.method === "GET" && url.pathname === "/api/todos") {
+        const now = Date.now();
+        const convId = url.searchParams.get("conversationId");
+        let changes: ReturnType<typeof deps.store.todoChangesForConversation> | undefined;
+        if (convId !== null && convId !== "") {
+          if (!CONVERSATION_ID.test(convId) || !deps.store.conversation(convId)) return send(404, { error: "No such conversation." });
+          changes = deps.store.todoChangesForConversation(convId);
+        }
+        const items = deps.store.listTodos({ now });
+        const deleted = deps.store.deletedTodos(now);
+        const openTasks = items.filter((it) => it.kind === "task" && !it.done).length;
+        const openNotes = items.filter((it) => it.kind === "note").length;
+        const projects = knownTodoProjects(items);
+        return send(200, { items, deleted, openTasks, openNotes, projects, serverTime: now, ...(changes !== undefined ? { changes } : {}) });
+      }
+      if (req.method === "POST" && url.pathname === "/api/todos") {
+        const body = await readJson(req);
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        if (!title) return send(400, { error: "Write something first." });
+        const requestId = typeof body.requestId === "string" && body.requestId.trim() ? body.requestId.trim() : null;
+        if (body.requestId !== undefined && body.requestId !== null && (!requestId || !CONVERSATION_ID.test(requestId))) {
+          return send(400, { error: "requestId must be 8 to 64 letters, digits, - or _" });
+        }
+        if (body.project !== undefined && body.project !== null && typeof body.project !== "string") {
+          return send(400, { error: "project must be a string." });
+        }
+        let threadId: string | null = null;
+        let threadName: string | null = typeof body.threadName === "string" && body.threadName.trim() ? body.threadName.trim() : null;
+        let project: string | null = body.project !== undefined ? cleanTodoProject(body.project) : null;
+        if (body.threadId !== undefined && body.threadId !== null && body.threadId !== "") {
+          const tid = String(body.threadId);
+          const found = namedItems(deps.briefing).find((n) => n.id === tid) ?? namedItems(deps.briefing, true).find((n) => n.id === tid);
+          if (!found) return send(404, { error: "No such thread." });
+          threadId = found.id;
+          threadName = found.handle;
+          if (body.project === undefined) project = projectFromThread(found.item);
+        }
+        const kind = body.kind === "note" ? "note" : "task";
+        const note = typeof body.note === "string" ? body.note : null;
+        const added = deps.store.addTodo({ title, note, kind, threadId, threadName, project }, { requestKey: requestId ? `todo:add:${requestId}` : null });
+        if (!added) return send(400, { error: "Write something first." });
+        return send(200, { item: added.item, change: added.change });
+      }
+      if (req.method === "POST" && url.pathname === "/api/todos/undo") {
+        const body = await readJson(req);
+        const changeId = typeof body.changeId === "string" ? body.changeId.trim() : "";
+        if (!changeId) return send(400, { error: "changeId is required." });
+        const requestId = typeof body.requestId === "string" && body.requestId.trim() ? body.requestId.trim() : null;
+        if (body.requestId !== undefined && body.requestId !== null && (!requestId || !CONVERSATION_ID.test(requestId))) {
+          return send(400, { error: "requestId must be 8 to 64 letters, digits, - or _" });
+        }
+        const undone = deps.store.undoTodoChange(changeId, { requestKey: requestId ? `todo:undo:${requestId}` : null });
+        if (!undone) return send(404, { error: "That change can't be undone." });
+        return send(200, { item: undone.item, change: undone.change });
+      }
+      const todoRestore = req.method === "POST" && url.pathname.match(/^\/api\/todos\/([\w-]{1,64})\/restore$/);
+      if (todoRestore) {
+        const restored = deps.store.restoreTodo(todoRestore[1]);
+        if (!restored) return send(404, { error: "That item isn't there any more." });
+        return send(200, { item: restored.item, change: restored.change });
+      }
+      const todoOne = url.pathname.match(/^\/api\/todos\/([\w-]{1,64})$/);
+      if (todoOne && req.method === "PUT") {
+        const body = await readJson(req);
+        const requestId = typeof body.requestId === "string" && body.requestId.trim() ? body.requestId.trim() : null;
+        if (body.requestId !== undefined && body.requestId !== null && (!requestId || !CONVERSATION_ID.test(requestId))) {
+          return send(400, { error: "requestId must be 8 to 64 letters, digits, - or _" });
+        }
+        const patch: Parameters<typeof deps.store.updateTodo>[1] = {};
+        if (body.title !== undefined) {
+          const title = typeof body.title === "string" ? body.title.trim() : "";
+          if (!title) return send(400, { error: "Title can't be empty." });
+          patch.title = title;
+        }
+        if (body.note !== undefined) patch.note = typeof body.note === "string" ? body.note : null;
+        if (body.kind !== undefined) {
+          if (body.kind !== "task" && body.kind !== "note") return send(400, { error: "kind must be task or note." });
+          patch.kind = body.kind;
+        }
+        if (body.done !== undefined) patch.done = Boolean(body.done);
+        if (body.project !== undefined) {
+          if (body.project !== null && typeof body.project !== "string") {
+            return send(400, { error: "project must be a string." });
+          }
+          patch.project = cleanTodoProject(body.project);
+        }
+        if (body.threadId !== undefined) {
+          if (body.threadId === null || body.threadId === "") {
+            patch.threadId = null;
+            patch.threadName = null;
+          } else {
+            const tid = String(body.threadId);
+            const found = namedItems(deps.briefing).find((n) => n.id === tid) ?? namedItems(deps.briefing, true).find((n) => n.id === tid);
+            if (!found) return send(404, { error: "No such thread." });
+            patch.threadId = found.id;
+            patch.threadName = found.handle;
+            if (body.project === undefined) {
+              const existing = deps.store.todo(todoOne[1]);
+              const tp = projectFromThread(found.item);
+              if (tp && !existing?.threadId && !existing?.project) patch.project = tp;
+            }
+          }
+        }
+        const revision = typeof body.revision === "number" && Number.isInteger(body.revision) ? body.revision : null;
+        const updated = deps.store.updateTodo(todoOne[1], patch, { revision, requestKey: requestId ? `todo:put:${todoOne[1]}:${requestId}` : null });
+        if (!updated) return send(404, { error: "That item isn't there any more." });
+        if ("conflict" in updated) return send(409, { error: "That item changed elsewhere. Review the latest words.", item: updated.conflict });
+        return send(200, { item: updated.item, change: updated.change });
+      }
+      if (todoOne && req.method === "DELETE") {
+        const removed = deps.store.deleteTodo(todoOne[1]);
+        if (!removed) return send(404, { error: "That item isn't there any more." });
+        return send(200, { item: removed.item, change: removed.change });
       }
       // What happened, newest first: replies, calls and taps, in pages (timeline.ts).
       if (req.method === "GET" && url.pathname === "/api/timeline") {
@@ -3019,7 +3864,9 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const body = await readJson(req);
         const text = dictationOf(body.text);
         if (typeof text !== "string") return send(400, text);
-        return send(200, await routeDictation(dictateModels.route, text, routeThreads(), startable(), newThreadDefaultsOf(body.newThreadDefaults), deps.log));
+        const now = Date.now();
+        const acts = recentActs(now);
+        return send(200, await routeDictation(dictateModels.route, text, routeThreads(acts), startable(), newThreadDefaultsOf(body.newThreadDefaults), deps.log, { now, latest: latestAct(acts) }));
       }
       if (req.method === "POST" && url.pathname === "/api/dictate/split") {
         const body = await readJson(req);
@@ -3047,19 +3894,69 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const r = editBatch(batchEdit[1], (await readJson(req)).overrides);
         return "batch" in r ? send(200, { batch: shown(r.batch) }) : send(r.status, { error: r.error });
       }
-      // The live call as the phone shows it (polled about every second): its agenda, receipts and the change waiting
-      // for a yes. Receipts only new or changed since `since`, an earlier answer's `next`.
+      // The live call as the phone shows it: its agenda, receipts and the change waiting for a yes. Receipts only new or
+      // changed since `since`, an earlier answer's `next`. Optional `withUpdates=1|done` folds `/api/updates` into the
+      // board response so the phone can stop its separate 3 s updates poll during a live call. Optional `wait=1..15`
+      // long-polls while `If-None-Match` matches the current snapshot, returning immediately on any change (or 404 when
+      // the call ends) and `304 Not Modified` on timeout.
       if (req.method === "GET" && url.pathname === "/api/calls/current") {
-        const view = starting ?? active?.view;
-        if (!view) return send(404, { error: "No call is live." });
+        if (!(starting ?? active?.view)) return send(404, { error: "No call is live." });
         // Where the phone is (stage 2b): car, locked, ear or screen; anything else (`unknown`: headphones, the ear not
         // told from the screen) not known from now on. None given (an older phone): as it was.
         const at = url.searchParams.get("at");
         if (at !== null) phoneAt = isAt(at) ? at : null;
-        const state = !starting && active ? active.session.liveState() : undefined;
-        // `speaking`: Driver's voice is coming, whatever `state` says (a readback, "Okay." while it thinks): Quiet's cue.
-        const speaking = !starting && active ? active.session.speaking() : undefined;
-        return send(200, withModes(view.snapshot(url.searchParams.get("since"), state, speaking)));
+        const since = url.searchParams.get("since");
+        const withUpdates = url.searchParams.get("withUpdates");
+        const waitS = Math.min(Math.max(Number(url.searchParams.get("wait")) || 0, 0), 15);
+        const inm = req.headers.get("if-none-match");
+        let cachedUpdates: { watching: string[]; replies: unknown[]; unavailable: string[]; scope?: string[] } | null = null;
+        let updatesAt = 0;
+        const buildCurrent = async () => {
+          const view = starting ?? active?.view;
+          if (!view) return null;
+          const state = !starting && active ? active.session.liveState() : undefined;
+          // `speaking`: Driver's voice is coming, whatever `state` says (a readback, "Okay." while it thinks): Quiet's cue.
+          const speaking = !starting && active ? active.session.speaking() : undefined;
+          const base = withModes(view.snapshot(since, state, speaking));
+          if (withUpdates === "1" || withUpdates === "done") {
+            const now = Date.now();
+            const done = deps.proposals.recentlyDone();
+            if (withUpdates === "1") {
+              if (!cachedUpdates || now - updatesAt >= 2_500) {
+                const wall = firewallOf(deps.store);
+                cachedUpdates = { ...(await updates.snapshot()), ...(wall ? { scope: [...wall.scope] } : {}) };
+                updatesAt = now;
+              }
+              const body = { ...base, updates: { ...cachedUpdates, done } };
+              const etagInput = { ...base, updates: { ...cachedUpdates, done: done.map((d) => d.id) } };
+              return { body, etag: etagOf(JSON.stringify(etagInput)) };
+            }
+            const body = { ...base, updates: { watching: [], replies: [], unavailable: [], done } };
+            const etagInput = { ...base, updates: { done: done.map((d) => d.id) } };
+            return { body, etag: etagOf(JSON.stringify(etagInput)) };
+          }
+          return { body: base, etag: etagOf(JSON.stringify(base)) };
+        };
+        let snap = await buildCurrent();
+        if (!snap) return send(404, { error: "No call is live." });
+        if (waitS > 0 && inm && matchesEtag(inm, snap.etag)) {
+          const deadline = Date.now() + waitS * 1000;
+          while (Date.now() < deadline && !req.signal?.aborted) {
+            const step = Math.min(250, Math.max(25, deadline - Date.now()));
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, step);
+              req.signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+            if (req.signal?.aborted) break;
+            snap = await buildCurrent();
+            if (!snap) return send(404, { error: "No call is live." });
+            if (!matchesEtag(inm, snap.etag)) break;
+          }
+        }
+        if (matchesEtag(inm, snap.etag)) {
+          return new Response(null, { status: 304, headers: { etag: snap.etag, "cache-control": "private, no-cache", vary: "accept-encoding" } });
+        }
+        return new Response(JSON.stringify(snap.body), { status: 200, headers: { "content-type": "application/json", etag: snap.etag, "cache-control": "private, no-cache", vary: "accept-encoding" } });
       }
       // Where the user is in the modes, and Settings → Calls: In a rundown, let through, and In a mode, news from (modes.ts).
       const modesSettings = () => ({ modes: modesNow(deps.store).view, letThrough: accountLetThrough(deps.store), scope: accountScope(deps.store) });
@@ -3105,14 +4002,18 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         // Privacy's rows and Watching; `callMeBack`, whether it can ring the phone (Lattice has no push key) and the day's.
         // `answerFromNotification`: the level answers from a notification (Fable's 4-K: Settings → Notifications → Quick
         // replies is greyed without it).
-        return send(200, { userId: "lattice", mode: "lattice", credits: null, allowance: null, machines, staleAfterDays: staleAfterDays(own), privacy: privacyOf(own), followNew: followNewOf(own).choice, engine: !!deps.engine, ...(deps.engine ? { callMeBack: deps.engine.callMeBack(), answerFromNotification: deps.engine.limits().answerFromNotification, ...deps.engine.accountRules() } : {}), board: !!deps.boards?.shows(), rev: brainRev });
+        return sendConditional(req, 200, { userId: "lattice", mode: "lattice", credits: null, allowance: null, machines, staleAfterDays: staleAfterDays(own), privacy: privacyOf(own), followNew: followNewOf(own).choice, engine: !!deps.engine, ...(deps.engine ? { callMeBack: deps.engine.callMeBack(), answerFromNotification: deps.engine.limits().answerFromNotification, ...deps.engine.accountRules() } : {}), board: !!deps.boards?.shows(), rev: brainRev });
       }
       // Local cues during a call use this read-only path, with no GPT-Live events or classification work.
       if (req.method === "GET" && url.pathname === "/api/updates") {
         // `done`: changes carried out in the last 30 s, so the phone plays its tone once for each, and only for those.
         // `scope`: while a mode is open (modes.ts), the only threads whose replies get the phone's tone; the rest are held.
         const wall = firewallOf(deps.store);
-        return send(200, { ...(await updates.snapshot()), done: deps.proposals.recentlyDone(), ...(wall ? { scope: [...wall.scope] } : {}) });
+        const snap = await updates.snapshot();
+        const done = deps.proposals.recentlyDone();
+        const body = { ...snap, done, ...(wall ? { scope: [...wall.scope] } : {}) };
+        const etagInput = { ...snap, done: done.map((d) => d.id), ...(wall ? { scope: [...wall.scope] } : {}) };
+        return sendConditional(req, 200, body, etagInput);
       }
       // The replies new to the user: each thread's latest, until it's read out in full or opened in T3.
       if (req.method === "GET" && url.pathname === "/api/inbox") {
@@ -3169,7 +4070,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         if (typeof body.messageId === "string" && ids?.length === 1 && ids[0] === BRIEFING_ITEM) {
           const ahead = body.ahead === true || body.ahead === "true";
           const readings = await briefingReadings(deps, body.messageId, { ahead, skipCode: style.skipCode, fast: style.fast });
-          if (readings?.length === 1 && readings[0]!.pauseAfterParagraph) markLoopWaitTold(readings[0]!.itemId);
+          if (readings?.length === 1) markLoopWaitTold(readings[0]!.itemId);
           return readings ? send(200, { readings }) : send(404, { error: "That briefing isn't kept any more." });
         }
         // One thread's linked document, asked for directly by `docId`.
@@ -3255,7 +4156,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const used = deps.speech.charge(text, voice);
         return new Response(new Uint8Array(audio), {
           status: 200,
-          headers: { "content-type": "audio/aac", "content-length": String(audio.length), "cache-control": "private, no-store", ...(used ? { "x-driver-used-seconds": String(used) } : {}) },
+          headers: { "content-type": "audio/aac", "content-length": String(audio.length), "cache-control": used ? "private, no-store" : "private, max-age=604800, immutable", ...(used ? { "x-driver-used-seconds": String(used) } : {}) },
         });
       }
       // The reader played `messageId` (the thread's latest reply) to the end.
@@ -3322,6 +4223,79 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         }
         return send(200, { lines: await appendTestLog(deps.files, `${logDir}/${body.run}.log`, from, body.text) });
       }
+      if (req.method === "POST" && url.pathname === "/api/reports") {
+        if (!deps.flags) return send(503, { error: "this brain keeps no reports" });
+        const body = await readJson(req);
+        const requestId = typeof body.requestId === "string" ? body.requestId : "";
+        if (!REPORT_ID.test(requestId)) return send(400, { error: "requestId required" });
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        if (!text || text.length > REPORT_TEXT_MAX) return send(400, { error: `text required (at most ${REPORT_TEXT_MAX} characters)` });
+        const rawSource = body.source === undefined || body.source === null ? "settings_help" : body.source;
+        if (typeof rawSource !== "string" || !(REPORT_SOURCES as readonly string[]).includes(rawSource)) {
+          return send(400, { error: "invalid source" });
+        }
+        const source = rawSource as ReportSource;
+        const conversationId = body.conversationId === undefined || body.conversationId === null || body.conversationId === ""
+          ? null
+          : typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) ? body.conversationId : false;
+        if (conversationId === false) return send(400, { error: "invalid conversationId" });
+        const logRun = body.logRun === undefined || body.logRun === null || body.logRun === ""
+          ? null
+          : typeof body.logRun === "string" && CONVERSATION_ID.test(body.logRun) ? body.logRun : false;
+        if (logRun === false) return send(400, { error: "invalid logRun" });
+        if (conversationId && !deps.store.conversation(conversationId) && !deps.store.sessionsOf(conversationId).length) {
+          return send(404, { error: "no such conversation", code: "not_found" });
+        }
+        const same = (kept: { text?: string; source?: string; conversationId?: string | null }) =>
+          kept.text === text && kept.source === source && (kept.conversationId ?? null) === conversationId;
+        const storedRaw = deps.store.get(`report:req:${requestId}`);
+        if (storedRaw) {
+          const kept = JSON.parse(storedRaw);
+          if (!same(kept)) return send(409, { error: "This request id was already used for another report.", code: "refused" });
+          return send(200, { ok: true, id: requestId, file: kept.file, logAttached: kept.logAttached });
+        }
+        const inflight = reporting.get(requestId);
+        if (inflight) {
+          if (!same(inflight)) return send(409, { error: "This request id was already used for another report.", code: "refused" });
+          const r = await inflight.promise;
+          return send(r.status, r.body);
+        }
+        // Reserve the daily quota slot synchronously BEFORE awaiting storage so concurrent requests cannot race the cap.
+        const at = Date.now();
+        const dayKey = `report:day:${new Date(at).toISOString().slice(0, 10)}`;
+        const storedCount = Number(deps.store.get(dayKey) ?? "0") || 0;
+        const reserved = reportReservedByDay.get(dayKey) ?? 0;
+        if (storedCount + reserved >= REPORTS_PER_DAY) {
+          return send(429, { error: "You've sent today's reports. Try again tomorrow, or contact support.", code: "rate_limited" });
+        }
+        reportReservedByDay.set(dayKey, reserved + 1);
+        const promise = (async () => {
+          try {
+            const saved = await deps.flags!.report({
+              id: requestId, at, text, source, conversationId, logRun,
+              brainRev, phoneBuild: phoneBuildOf(headed(req)), configVersion: current().version ?? null,
+            });
+            if (!saved) return { status: 500, body: { error: "Couldn't save your report. Try again." } };
+            const fileNameOnly = saved.file.split("/").pop() ?? null;
+            deps.store.set(`report:req:${requestId}`, JSON.stringify({ file: fileNameOnly, logAttached: saved.logAttached, text, source, conversationId }));
+            const latestCount = Number(deps.store.get(dayKey) ?? "0") || 0;
+            deps.store.set(dayKey, String(latestCount + 1));
+            report({ kind: "flagged", sessionId: saved.sessionId, at, file: saved.file });
+            deps.analytics?.track("debug_flagged", { flag: fileNameOnly, recording: null, after_fact: true });
+            return { status: 200, body: { ok: true, id: requestId, file: fileNameOnly, logAttached: saved.logAttached } };
+          } finally {
+            const cur = (reportReservedByDay.get(dayKey) ?? 1) - 1;
+            if (cur <= 0) reportReservedByDay.delete(dayKey); else reportReservedByDay.set(dayKey, cur);
+          }
+        })();
+        reporting.set(requestId, { text, source, conversationId, promise });
+        try {
+          const r = await promise;
+          return send(r.status, r.body);
+        } finally {
+          reporting.delete(requestId);
+        }
+      }
       if (req.method === "GET" && url.pathname === "/api/conversations") {
         // The latest drives, newest first, each with what Driver did in it (drives.ts), for the top of History.
         const names = new Map([...namedItems(deps.briefing, true), ...namedItems(deps.briefing)].map((n) => [n.id, n.handle]));
@@ -3334,7 +4308,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         const id = one[1];
         const c = deps.store.conversation(id);
         if (!c) return send(404, { error: "no such conversation" });
-        const entries = [
+        const summaryOnly = url.searchParams.get("summary") === "1";
+        const entries = summaryOnly ? [] : [
           ...deps.store.turns(id).map((t) => ({ kind: t.role === "user" ? "you" : "driver", text: t.text, at: t.at })),
           ...deps.store
             .proposalsFor(id)
@@ -3343,7 +4318,7 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
         ].sort((a, b) => a.at - b.at);
         // The call as the phone showed it when it ended: its agenda and receipts (null for calls before 7 November).
         const record = deps.store.callView<CallRecord>(id);
-        return send(200, { id, ...c, entries, agenda: record?.agenda ?? null, receipts: record?.receipts ?? null });
+        return sendConditional(req, 200, { id, ...c, entries, agenda: record?.agenda ?? null, receipts: record?.receipts ?? null });
       }
       // The minutes a call used, as the phone showed them when it ended: the Timeline shows the same number.
       const used = req.method === "PUT" && url.pathname.match(/^\/api\/conversations\/([\w-]{1,64})\/used$/);
@@ -3359,8 +4334,12 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
       if (req.method === "GET" && url.pathname === "/api/state") {
         look();
         const view = deps.briefing.view(await deps.adapter.list().catch(() => undefined));
-        return send(200, {
-          updatedAt: view.updatedAt,
+        const slim = url.searchParams.get("slim") === "1";
+        if (slim) {
+          const rest = slimState(view);
+          return sendConditional(req, 200, { updatedAt: view.updatedAt, ...rest }, rest);
+        }
+        const rest = {
           readFailures: view.readFailures,
           opener: view.opener,
           cards: view.cards.map(({ itemId, handle, title, group, state, summary, ask, answers, suggested, status, unread, unheard }) => ({ itemId, handle, title, group, state, summary, ask, answers: answers ?? [], suggested, status, unread, unheard })),
@@ -3370,7 +4349,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           proposals: deps.store.recentProposals(10).map(({ id, action, targets, readback, state, result, createdAt }) => ({
             id, action, targets: targets.length > 5 ? `${targets.length} threads` : targets.map((t) => t.handle), readback, state, result, createdAt,
           })),
-          memory: deps.store.memories(20),
+          // Memory was taken out (9 December); an older iPhone can't read the state without it.
+          memory: [],
           following: threadRows().filter((t) => t.starred),
           machines: machines(),
           activeSession: active?.id ?? null,
@@ -3380,7 +4360,8 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
           fastUsage: { days: 7, ...deps.store.answersSince(Date.now() - 7 * 86_400_000) },
           // Which brain is answering, so the phone can show what's actually running.
           version: { rev: brainRev },
-        });
+        };
+        return sendConditional(req, 200, { updatedAt: view.updatedAt, ...rest }, rest);
       }
       return send(404, { error: "not found" });
     }
@@ -3392,22 +4373,31 @@ function api(cfg: Config, deps: ServerDeps, own: Pick<Store, "get"> = deps.store
     // Another world's call is starting, or this one is closing (a mode switched, the world closed): a session still
     // being made here counts as stopped too (`stops`), so it's hung up as soon as it exists, never a second live call.
     closeActive: () => {
+      closeStaged();
       stops++;
       active?.session.close({ kind: "replaced" });
     },
     // A watch made by hand opens a conversation of its own (`watch-…`) with nothing said in it yet: answering its call
     // carries on this world too (a demo's, stage 5), not a fresh one.
     knows: (id) => deps.store.conversation(id) !== null || deps.waits.get(id) !== null,
+    busy: () => activeStarts > 0 || !!active,
+    canEvict: () => !activeStarts && !starting && !stagedSession && !closingStages.size && !sessions.size,
     heartbeat: () => (active ? { sessionId: active.id, ...active.session.stats() } : null),
-    closeSession: (id) => {
+    closeSession: (id, reason) => {
+      if (stagedSession?.sessionId === id) {
+        closeStaged(id);
+        return "ended";
+      }
       if (active?.id !== id) return "not_current";
-      active.session.close({ kind: "ended_by_staff" });
+      active.session.close({ kind: reason ?? "ended_by_staff" });
       return "ended";
     },
     close: async () => {
+      closeStaged();
       stops++;
       active?.session.close({ kind: "shutdown" });
-      await active?.session.done;
+      stopSignals?.();
+      await Promise.all([...[...sessions].map((s) => s.done), ...closingStages]);
     },
   };
 }
@@ -3432,7 +4422,8 @@ export const awaited = (d: Pick<ServerDeps, "waits" | "ringer">) =>
   d.waits.all().some((w) => !w.ready || d.waits.early(w)) || (d.ringer?.due() ?? null) !== null;
 
 export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
-  const real = api(cfg, deps);
+  const creates = { count: 0 };
+  const real = api(cfg, deps, creates);
   let world: { api: Api; deps: Awaited<ReturnType<DemoWorlds>> } | null = null;
   let making: Promise<unknown> = Promise.resolve();
   /** The current demo world, or (`fresh`) a new one in its place. Made one at a time. */
@@ -3441,7 +4432,7 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       if (world && !fresh) return world.api;
       const old = world;
       const made = await demo!();
-      world = { api: api(cfg, made, deps.store), deps: made };
+      world = { api: api(cfg, made, creates, deps.store), deps: made };
       if (old) void old.api.close().then(() => old.deps.close()).catch((e) => deps.log(`demo: closing the last demo failed: ${describe(e)}`));
       deps.log(old ? "demo: a fresh demo" : "demo: the first demo");
       return world.api;
@@ -3451,7 +4442,8 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
   };
 
   /** Every request: through `node:http` on Lattice (`startServer`), from the Worker in the cloud. */
-  async function handle(req: Request): Promise<Response> {
+  async function handle(req: Request, cloud?: CloudTiming): Promise<Response> {
+    const timing = { ...cloud, arrival: performance.now() };
     const url = new URL(req.url);
     const h = headed(req);
     try {
@@ -3485,12 +4477,14 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       }
       // Who usage analytics are about (contracts §5): one person, demo or not.
       deps.analytics?.heard(h.headers["x-driver-analytics"], phoneBuildOf(h));
-      // The user's vocabulary (vocabulary.ts) and the settings that follow the account (preferences.ts): theirs whether
-      // or not the phone is in demo mode, so always the real store.
+      // The user's vocabulary (vocabulary.ts), the settings that follow the account (preferences.ts) and their context
+      // file (user-context.ts): theirs whether or not the phone is in demo mode, so always the real store.
       const worded = await vocabularyRoute(deps.store, req, url.pathname, () => readJson(req));
       if (worded) return send(worded.status, worded.body);
       const preferred = await preferencesRoute(deps.store, req, url.pathname, () => readJson(req));
       if (preferred) return send(preferred.status, preferred.body);
+      const context = await contextRoute(deps.store, req, url.pathname, () => readJson(req));
+      if (context) return send(context.status, context.body);
       // How long a question may wait on the user before its thread is stale (briefing.ts `aged`): the user's own setting,
       // demo mode or not, so always the real store. It shows at once in what the briefing gives.
       if (req.method === "PUT" && url.pathname === "/api/account/stale-after") {
@@ -3526,24 +4520,36 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
 
       const starting = req.method === "POST" && url.pathname === "/api/session";
       if (!demo || cfg.demo === "off" || !wantsDemo(cfg, h)) {
-        if (starting) world?.api.closeActive();
-        return await real.handle(req, url);
+        if (starting && world) {
+          const body = await readJson(req);
+          if (stagedCallback(body) && world.api.busy()) return send(409, { error: CALL_IN_PROGRESS });
+          world.api.closeActive();
+          return await real.handle(req, url, timing, body);
+        }
+        return await real.handle(req, url, timing);
       }
-      if (!starting) return await (await demoWorld(false)).handle(req, url);
+      if (!starting) {
+        const response = await (await demoWorld(false)).handle(req, url, timing);
+        if (req.method === "POST" && url.pathname === "/api/session/answer" && response.ok) deps.boards?.forget();
+        return response;
+      }
       const body = await readJson(req);
       // Not a fresh demo either (Apple's reviewer is always in one): the test call opens no call.
       if (body.conversationId === TEST_RING.conversationId) return send(409, { error: TEST_CALL_ANSWERED });
       const given = typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) ? body.conversationId : null;
+      const staged = stagedCallback(body);
+      if (staged && (real.busy() || world?.api.busy())) return send(409, { error: CALL_IN_PROGRESS });
       const carriesOn = !!given && !!world?.api.knows(given);
       if (!carriesOn) {
         // A new conversation: whatever one the phone kept is another world's (or an older demo's).
         delete body.conversationId;
-        if (body.mode !== "reading") body.mode = "new";
+        if (!staged && body.mode !== "reading") body.mode = "new";
       }
       // A fresh demo, unless this one has a watch open or a call to make: then a new conversation in it.
-      const target = await demoWorld(!carriesOn && !(world && awaited(world.deps)));
+      const target = await demoWorld(!staged && !carriesOn && !(world && awaited(world.deps)));
+      if (staged && real.busy()) return send(409, { error: CALL_IN_PROGRESS });
       real.closeActive();
-      return await target.handle(req, url, body);
+      return await target.handle(req, url, timing, body);
     } catch (e) {
       deps.log(`http ${req.method} ${url.pathname}: ${describe(e)}`);
       deps.analytics?.exception("server", e, { route: url.pathname.replace(/\/[\w-]{8,}(?=\/|$)/g, "/:id"), ...(wantsDemo(cfg, h) ? { mode: "demo" } : {}) });
@@ -3552,12 +4558,16 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
   }
   return {
     handle,
+    /** Outbound session creations attempted since this brain opened, including failed attempts and its demo worlds. */
+    get createAttempts() { return creates.count; },
     /** After a restart: takes the real brain's live session back (`Api.reattach`). The reaper hangs up the rest. */
     reattach: () => real.reattach(),
+    busy: () => real.busy() || !!world?.api.busy(),
+    canEvict: () => real.canEvict() && (!world || world.api.canEvict()),
     /** This brain's live session, real or demo, for the registry's heartbeat. */
     heartbeat: () => real.heartbeat() ?? world?.api.heartbeat() ?? null,
     /** Ends session `id`, in whichever world it's live; "not_current" when it isn't (`Api.closeSession`). */
-    closeSession: (id: string) => (real.closeSession(id) === "ended" ? "ended" : (world?.api.closeSession(id) ?? "not_current")),
+    closeSession: (id: string, reason?: "stopped_before_start") => (real.closeSession(id, reason) === "ended" ? "ended" : (world?.api.closeSession(id, reason) ?? "not_current")),
     /** Ends this brain's live call, real or demo: one of the same person's is starting elsewhere (the cloud's demo object). */
     closeActive: () => {
       real.closeActive();
@@ -3585,8 +4595,18 @@ export function startServer(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
         return res.end(readFileSync(fileURLToPath(new URL("../web/index.html", import.meta.url).href)));
       }
       const response = await brain.handle(toRequest(req));
-      res.writeHead(response.status, Object.fromEntries(response.headers));
-      res.end(Buffer.from(await response.arrayBuffer()));
+      const headers = Object.fromEntries(response.headers);
+      let payload = Buffer.from(await response.arrayBuffer());
+      const contentType = headers["content-type"] ?? "";
+      const acceptsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
+      if (acceptsGzip && response.status === 200 && !headers["content-encoding"] && payload.length > 1024 && /^(application\/json|text\/)/i.test(contentType)) {
+        payload = gzipSync(payload);
+        headers["content-encoding"] = "gzip";
+        headers["content-length"] = String(payload.length);
+        headers["vary"] = headers["vary"] ? `${headers["vary"]}, accept-encoding` : "accept-encoding";
+      }
+      res.writeHead(response.status, headers);
+      res.end(payload);
     } catch (e) {
       deps.log(`http ${req.method} ${req.url}: ${describe(e)}`);
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });

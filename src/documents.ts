@@ -183,7 +183,8 @@ const climbsAfterDescending = (link: string) => {
 /**
  * Whether `path`'s symlinks below the root it's in, followed one by one (each read, not resolved), stay out of network
  * paths and inside `roots`: realpath would otherwise follow one committed in a project to `\\host\share` or an
- * automounted `/net/host` before containment is checked. A missing piece is left to realpath, which then fails.
+ * automounted `/net/host` before containment is checked. Missing components are common in icon searches.
+ * Stop at the missing name without a second, throwing lookup through realpath.
  */
 export function linksStayInside(path: string, roots: string[]): boolean {
   let at = path;
@@ -197,7 +198,11 @@ export function linksStayInside(path: string, roots: string[]): boolean {
     while (rest.length && !link) {
       const next = join(cur, rest.shift()!);
       let isLink: boolean;
-      try { isLink = lstatSync(next).isSymbolicLink(); } catch { return true; }
+      try {
+        const stat = lstatSync(next, { throwIfNoEntry: false });
+        if (!stat) return false;
+        isLink = stat.isSymbolicLink();
+      } catch { return false; }
       if (!isLink) { cur = next; continue; }
       try { link = readlinkSync(next).replace(/^\\\\\?\\(?=[A-Za-z]:)/, ""); } catch { return false; }
     }

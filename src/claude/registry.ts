@@ -103,7 +103,12 @@ const tasklist = () => {
     return execFileSync(r.file, r.args, { encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
   } catch { return null; }
 };
-const windowsImages = processImages(tasklist);
+/**
+ * A Windows image listing of its own, for a ClaudeAdapter: a listing that failed is kept a minute, and one adapter's (a
+ * test's) shouldn't stand for another's.
+ */
+export const windowsImageListing = (): ImageOf => processImages(tasklist);
+const windowsImages = windowsImageListing();
 /** What Claude Code runs as on Windows: its own claude.exe (native or npm's copy), or a Node or Bun running its script. */
 const CLAUDE_IMAGES = ["claude.exe", "node.exe", "bun.exe"];
 
@@ -242,4 +247,4 @@ export function registrySnapshot(configDir: string, log?: (s: string) => void, p
   return { live: out, uncertain };
 }
 
-export function readRegistry(configDir: string, log?: (s: string) => void): Live[] { return registrySnapshot(configDir, log).live; }
+export function readRegistry(configDir: string, log?: (s: string) => void, imageOf: ImageOf = windowsImages): Live[] { return registrySnapshot(configDir, log, process.platform, imageOf).live; }

@@ -7,9 +7,11 @@ import { sayKey } from "./handles.ts";
 
 /** A place's name without its machine ("nix" of "nix, on Lattice"), and the machine part. */
 const parts = (name: string) => {
-  const m = /^(.*?)(, on [\w-]+)?$/.exec(name)!;
+  const m = /^(.*?)(, on .+)?$/i.exec(name)!;
   return { base: m[1], on: m[2] ?? "" };
 };
+/** Keep the coding app or folder that distinguishes a place, dropping only its computer. */
+export const withoutMachine = (name: string) => parts(name).base;
 const renamed = (p: Place, extra: string) => ({ ...p, name: `${parts(p.name).base} (${extra})${parts(p.name).on}` });
 
 /** The coding apps a new thread can start in, as said. A connector names each by a prefix (after the machine's own); T3 Code's places have none. */
@@ -35,7 +37,8 @@ const byKey = (places: Place[]) => {
  * with no folder to tell them apart, only the one active most recently is offered. Order kept. Pure, for tests.
  */
 export function spokenPlaces(places: Place[]): Place[] {
-  const tagged = places.map((p) => { const agent = agentOf(p); return agent && (byKey(places).get(sayKey(p.name))?.length ?? 0) > 1 ? renamed(p, agent) : p; });
+  const byName = byKey(places);
+  const tagged = places.map((p) => { const agent = agentOf(p); return agent && (byName.get(sayKey(p.name))?.length ?? 0) > 1 ? renamed(p, agent) : p; });
   const keep = new Map<string, Place>();
   for (const group of byKey(tagged).values()) {
     const folders = new Set(group.map((p) => p.folder ?? ""));

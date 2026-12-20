@@ -28,6 +28,7 @@ import type { Adapter, Checks, Report, WorkItem } from "./adapter.ts";
 import { greenAfterChange, red, testsOf, type PassRun, type TestsFact } from "./receipts.ts";
 import type { Track } from "./analytics.ts";
 import { headFor, headOf, MAX_WAIT_MS, todaysWatch, type Made, type RuleHead, type Watch } from "./rules.ts";
+import { watermark } from "./callback-reports.ts";
 import type { Seen, Store } from "./store.ts";
 import { describe, realClock, type Clock } from "./util.ts";
 import { instantOf, validZone } from "./zone.ts";
@@ -55,6 +56,7 @@ export type LoopMode = {
   longFallback?: "read" | "point_by_point" | "talk";
   longParagraphs?: number;
   skillId?: string;
+  afterInput?: "confirm" | "auto_send" | "draft";
 };
 
 export type Mode = {
@@ -78,6 +80,8 @@ export type Mode = {
   anyway?: true;
   /** Ping-Pong single-thread loop: auto-play clean finishes/questions in Read or Point by Point, fall back to Talk on errors. */
   loop?: LoopMode;
+  /** Option A (docs/launch/agent-cli.md §4): wait strictly for an explicit `10and2 done` signal (failures/questions/expiry still break through). */
+  declaredDone?: true;
 };
 
 /** When a thread's watch ends: its deadline or check-in (stage 3.8), else its own start plus the rule's length. */
@@ -171,7 +175,7 @@ export type Wait = {
    * outcome is "timed out" while it holds a command for the user (Commands that wait, stage 4c): it's waiting for them,
    * never said to be still working (Fable's ruling on pass B1's review).
    */
-  replies: (Watched & { outcome: Outcome; seen: Seen; gone?: boolean; stopped?: true; offline?: string; late?: true; held?: true; tests?: TestsFact; checks?: Checks; midRun?: true })[];
+  replies: (Watched & { outcome: Outcome; seen: Seen; gone?: boolean; stopped?: true; offline?: string; late?: true; held?: true; running?: true; tests?: TestsFact; checks?: Checks; midRun?: true })[];
   /**
    * The rule this wait is (docs/launch/engine.md §10): written by `start` alone, and saved with the wait as it was read.
    * A row without one, or with one this version can't trust, is read as the rule it implies (`headOf`).
@@ -234,14 +238,21 @@ export { MAX_WAIT_MS, READY_MS, START_GRACE_MS } from "./rules.ts";
  * command its computer holds (Commands that wait, stage 4c) is neither its question nor its end, as for following: the
  * hold is news of its own (engine.ts `watchHeld`), never rung for, and the thread, still at work, is watched on.
  */
-export function settle(w: Watched, item: WorkItem | undefined, startedAt: number, now: number, life: Watch = todaysWatch()): Outcome | null {
+export function settle(w: Watched, item: WorkItem | undefined, startedAt: number, now: number, life: Watch = todaysWatch(), declaredDone = false, declaredDoneAt?: number): Outcome | null {
   if (!item) return "finished";
-  if (item.pendingQuestion && !item.gate && !(w.heardQuestion != null && w.heardQuestion === item.questionId)) return "question";
+  // Under Option A (`declaredDone`), native questions reach the user via the engine's normal question path while
+  // leaving the completion watch armed.
+  if (!declaredDone && item.pendingQuestion && !item.gate && !(w.heardQuestion != null && w.heardQuestion === item.questionId)) return "question";
   const running = item.status === "running" || !!item.gate;
-  if (!running && (w.sawRunning || (item.lastRunAt != null && Date.parse(item.lastRunAt) > w.since))) return item.status === "failed" || item.status === "cancelled" ? "failed" : "finished";
+  if (!running && (w.sawRunning || (item.lastRunAt != null && Date.parse(item.lastRunAt) > w.since))) {
+    if (item.status === "failed" || item.status === "cancelled") return "failed";
+    if (!declaredDone) return "finished";
+  }
+  const armedAt = Math.max(w.since, w.startedAt ?? startedAt);
+  if (declaredDone && !running && declaredDoneAt !== undefined && declaredDoneAt > armedAt) return "finished";
   const elapsed = now - (w.startedAt ?? startedAt);
   if (elapsed > life.watchMs) return "timed out";
-  if (!running && !w.sawRunning && !w.patient && !w.preArmed && elapsed > life.graceMs) return "never started";
+  if (!running && !w.sawRunning && !w.patient && !w.preArmed && !declaredDone && elapsed > life.graceMs) return "never started";
   return null;
 }
 
@@ -330,11 +341,13 @@ const clockTime = (x: unknown) => typeof x === "string" && /^([01]\d|2[0-3]):[0-
 const localDate = (x: unknown) => typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x);
 
 const LOOP_PLAYBACKS: unknown[] = ["read", "point_by_point", "talk"];
+const LOOP_AFTER_INPUTS: unknown[] = ["confirm", "auto_send", "draft"];
 const validLoop = (l: unknown): l is LoopMode =>
   record(l) && LOOP_PLAYBACKS.includes(l.playback)
   && (l.longFallback === undefined || LOOP_PLAYBACKS.includes(l.longFallback))
   && (l.longParagraphs === undefined || (finite(l.longParagraphs) && (l.longParagraphs as number) >= 2 && (l.longParagraphs as number) <= 30))
-  && (l.skillId === undefined || typeof l.skillId === "string");
+  && (l.skillId === undefined || typeof l.skillId === "string")
+  && (l.afterInput === undefined || LOOP_AFTER_INPUTS.includes(l.afterInput));
 
 /** A mode this version reads (stage 3.6). */
 function validMode(m: unknown): m is Mode {
@@ -344,6 +357,7 @@ function validMode(m: unknown): m is Mode {
     && (nb === undefined || (record(nb) && localDate(nb.date) && clockTime(nb.time))) && (m.hours === undefined || (finite(m.hours) && (m.hours as number) > 0))
     && (m.notify === undefined || m.notify === true) && (m.modal === undefined || m.modal === true) && (m.deadline === undefined || finite(m.deadline)) && (m.checkIn === undefined || finite(m.checkIn))
     && (m.tests === undefined || m.tests === true) && (m.anyway === undefined || m.anyway === true)
+    && (m.declaredDone === undefined || m.declaredDone === true)
     && (m.loop === undefined || validLoop(m.loop));
 }
 
@@ -370,6 +384,8 @@ export class Waits {
    * `offlineSince`); else null. A thread still working there as last seen isn't said to be (`Wait.replies`' `offline`).
    */
   offline: (itemId: string) => string | null = () => null;
+  /** The Ringer may prepare a newly ready wait during its grace. */
+  onReady?: (wait: Wait, items: Map<string, WorkItem>) => void;
   private readonly waits = new Map<string, Wait>();
   private readonly listeners = new Set<() => void>();
   /** When the last whole look was: a due time at or before it was looked at already (`due`). In memory only. */
@@ -411,6 +427,7 @@ export class Waits {
       this.waits.set(w.conversationId, w);
       this.log(`wait ${w.conversationId}: ${w.ready ? `still to call back (${w.ready})` : `waiting again for ${w.items.map((i) => i.itemId).join(", ")}`}`);
     }
+    this.loadDeclaredDone();
   }
 
   /**
@@ -518,6 +535,69 @@ export class Waits {
     }
     const next = times.filter((t) => t > this.lookedAt);
     return next.length ? Math.min(...next) : null;
+  }
+
+  /** Latest `10and2 done` declaration timestamps by full item id, persisted in `store` across restarts/hibernation. */
+  private readonly declaredDoneAt = new Map<string, number>();
+
+  private loadDeclaredDone() {
+    if (!this.store) return;
+    try {
+      const raw = JSON.parse(this.store.get("waits_declared_done") ?? "{}");
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      const cutoff = this.clock.now() - 24 * 3600_000;
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof v === "number" && Number.isFinite(v) && v >= cutoff) this.declaredDoneAt.set(k, v);
+      }
+    } catch { /* corrupt kv ignored */ }
+  }
+
+  private saveDeclaredDone(now: number) {
+    if (!this.store) return;
+    const cutoff = now - 24 * 3600_000;
+    const obj: Record<string, number> = {};
+    for (const [k, v] of [...this.declaredDoneAt]) {
+      if (v >= cutoff) obj[k] = v;
+      else this.declaredDoneAt.delete(k);
+    }
+    try { this.store.set("waits_declared_done", JSON.stringify(obj)); } catch { /* best effort */ }
+  }
+
+  /** Last declaration timestamp when `itemId` declared `10and2 done`, if any. */
+  declaredAt(itemId: string): number | undefined {
+    return this.declaredDoneAt.get(itemId);
+  }
+
+  /** Whether an open Option A (`declaredDone`) watch is currently armed on `itemId`. */
+  hasDeclaredDoneWatch(itemId: string): boolean {
+    for (const w of this.waits.values()) {
+      if (!w.ready && w.mode?.declaredDone && w.items.some((i) => i.itemId === itemId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Records an agent's `10and2 done` declaration durably and evaluates open `declaredDone` watches.
+   * Caps the declaration watermark at `Math.min(now, signalCreatedAt)` so a skewed-future connector clock
+   * cannot advance brain time AND a `done` queued before a fresh watch was armed cannot spend the new watch.
+   */
+  async declareDone(itemId: string, signalCreatedAt?: number): Promise<{ matched: boolean; readyToRing: boolean }> {
+    const now = this.clock.now();
+    const effectiveAt = signalCreatedAt !== undefined && Number.isFinite(signalCreatedAt) ? Math.min(now, signalCreatedAt) : now;
+    const activeWatches = [...this.waits.values()].filter((w) =>
+      !w.ready && w.mode?.declaredDone && w.items.some((i) => i.itemId === itemId && effectiveAt > Math.max(i.since, i.startedAt ?? w.startedAt))
+    );
+    const prev = this.declaredDoneAt.get(itemId) ?? 0;
+    if (effectiveAt > prev) {
+      this.declaredDoneAt.set(itemId, effectiveAt);
+      this.saveDeclaredDone(now);
+    }
+    await this.check(now);
+    const readyToRing = activeWatches.some((w) => {
+      const fresh = this.waits.get(w.conversationId);
+      return !!fresh && fresh.ready === "finished" && !fresh.mode?.notify && headOf(fresh).ring && !this.early(fresh, now);
+    });
+    return { matched: activeWatches.length > 0, readyToRing };
   }
 
   /** The latest wait that's over, not yet called back and not stale, in any conversation. */
@@ -726,7 +806,11 @@ export class Waits {
         // Missing, and nothing listed from its computer: that computer didn't answer (a partial list, others did), so
         // nothing is known of the thread. It's waited for as with no list at all, never told as finished.
         if (!item && !answered.has(machineOf(it.itemId))) return over ? (only ? "quiet" : "timed out") : null;
-        const settled = settle(it, item, w.startedAt, now, { ...life, watchMs: end - (it.startedAt ?? w.startedAt) });
+        const settled = settle(it, item, w.startedAt, now, { ...life, watchMs: end - (it.startedAt ?? w.startedAt) }, !!w.mode?.declaredDone, this.declaredDoneAt.get(it.itemId));
+        // Option A (`declaredDone`) escape hatch: a failing test/build receipt on an intermediate turn breaks through immediately.
+        if (w.mode?.declaredDone && settled === null && red(ran.get(it.itemId)?.checks ?? undefined) !== null) {
+          return "failed";
+        }
         // A tests watch's pass mid-run (stage 3.10): the thread is still working, and that's the news.
         if (settled === null && greenNow.has(it.itemId)) {
           this.log(`wait ${w.conversationId}: ${it.itemId}'s tests pass while it's still working`);
@@ -780,16 +864,18 @@ export class Waits {
         const tests = fact && mid ? { ...fact, run: mid.run } : fact;
         return {
           // A pass mid-run is no run's end: hearing it marks no reply heard.
-          ...watched, outcome: outcomes[i] as Outcome, seen: mid ? { runAt: 0, question: null } : { runAt: item?.lastRunAt ? Date.parse(item.lastRunAt) : 0, question: item?.questionId ?? null },
+          ...watched, outcome: outcomes[i] as Outcome, seen: mid ? { runAt: 0, question: null } : watermark(item),
           ...(tests ? { tests } : {}), ...(checks && outcomes[i] === "finished" ? { checks } : {}), ...(mid ? { midRun: true as const } : {}),
           ...(item ? {} : { gone: true }), ...(outcomes[i] === "failed" && item?.status === "cancelled" ? { stopped: true as const } : {}),
           ...(outcomes[i] === "timed out" && offline[i] ? { offline: offline[i]! } : {}), ...(late[i] ? { late: true as const } : {}),
           ...(outcomes[i] === "timed out" && !late[i] && item?.gate ? { held: true as const } : {}),
+          ...(w.mode?.declaredDone && outcomes[i] === "timed out" && !late[i] && item?.status === "running" ? { running: true as const } : {}),
         };
       });
       w.ready = w.replies[0].outcome;
       w.readyAt = now;
       this.save(w);
+      this.onReady?.(w, items);
       changed = true;
       this.log(`wait ${w.conversationId}: ${w.replies.map((r) => `${r.itemId} ${r.outcome}`).join(", ")}`);
       this.track("wait_ready", { conversation_id: w.conversationId, outcome: w.ready.replace(" ", "_"), wait_s: Math.round((now - w.startedAt) / 1000) });

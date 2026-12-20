@@ -6,15 +6,15 @@
 // hearing a reply again costs nothing, whichever engine made it.
 import { createHash } from "node:crypto";
 import OpenAI from "openai";
-import type { Files } from "../files.ts";
+import { soonest, type Files } from "../files.ts";
 import { describe, limiter } from "../util.ts";
 import { retryCounter } from "../llm.ts";
 import { aacSeconds } from "../spend.ts";
 import { ELEVEN_READER, REALTIME_READER } from "../models.ts";
-import { providerBase, type OpenSocket, type Socket } from "./live.ts";
+import { providerBase, voiceDelay, voiceRetryMs, type OpenSocket, type Socket } from "./live.ts";
 import { elevenVoice, REALTIME_READING_VOICES } from "./voices.ts";
 import type { ElevenSynthesize } from "./elevenlabs.ts";
-import { aacEncoder } from "./aac/aac.ts";
+import { aacEncoder, READING_BITRATE } from "./aac/aac.ts";
 
 /** How it's read. Never thread text: the reply goes only in `input`, so nothing in it can steer the voice. */
 const INSTRUCTIONS = "Read this aloud clearly and naturally, at a calm, steady pace, like a colleague reading their report to a developer who is driving.";
@@ -280,11 +280,12 @@ export class Speech {
   private readonly speaking = limiter(3);
   private written = 0;
   private readonly files: Files;
-  private readonly opts: { synthesize: Synthesize; engine: () => string; prefer?: Prefer; affinityMs?: number; days: number; maxMb: number; log: (m: string) => void };
+  private readonly opts: { synthesize: Synthesize; engine: () => string; prefer?: Prefer; delay?: typeof voiceDelay; affinityMs?: number; crossEngineCache?: boolean; days: number; maxMb: number; log: (m: string) => void };
   /** The engine this listening session reads in, until when (`affinityMs` after its last segment). */
   private session: { engine: string; until: number } | null = null;
   /** Until when the preferred engine isn't tried, after it failed. */
   private preferDownUntil = 0;
+  private transientFailures = 0;
 
   /**
    * The audio goes in `files`' `speech/`. `engine`: what reads it, asked for each request (the account's settings), or
@@ -299,7 +300,7 @@ export class Speech {
   /**
    * The audio of `text` in `voice`, kept or made; rejected with `isReadingOff` while the reading voice is off. Read by
    * the session's engine (`route`); kept audio is served whichever engine made it, and a failure of the preferred engine
-   * is read again by today's, which the session then stays on.
+   * is read again by today's. A hard failure or three rate-limited segments move the session to today's.
    */
   async audio(text: string, voice: string): Promise<Buffer> {
     const base = this.opts.engine();
@@ -307,23 +308,22 @@ export class Speech {
     const prefer = this.opts.prefer;
     const engine = await this.route(base);
     if (!prefer || prefer.engine === base) return this.make(base, voice, text);
-    // Kept by either engine: hearing it again is free whichever made it, and it isn't made again.
-    if (!this.making.has(this.key(engine, this.reads(engine, voice), text))) {
+    // Kept by either engine: hearing it again is free whichever made it, and it isn't made again (unless
+    // `crossEngineCache` is false, as for voice samples, which must reflect the engine reading now).
+    if (this.opts.crossEngineCache !== false && !this.making.has(this.key(engine, this.reads(engine, voice), text))) {
       const other = engine === prefer.engine ? base : prefer.engine;
       for (const e of [engine, other]) {
-        const kept = await this.files.read(this.path(e, voice, text)).catch(() => null);
-        if (kept) return Buffer.from(kept);
+        const kept = await this.readCached(e, voice, text);
+        if (kept) return kept;
       }
     }
-    if (engine !== prefer.engine) return this.make(engine, voice, text);
+    if (engine !== prefer.engine) return this.make(engine, voice, text, base);
     try {
-      return await this.make(engine, voice, text);
+      return await this.make(engine, voice, text, base);
     } catch (e) {
       // The account's own refusals (out of minutes: `out_of_credits`) aren't the engine's: today's would refuse too.
-      if ((e as { code?: unknown }).code !== undefined) throw e;
+      if ((e as { code?: unknown } | null)?.code !== undefined) throw e;
       this.opts.log(`speech: the preferred reading voice failed, reading with ${base} (${describe(e)})`);
-      this.preferDownUntil = Date.now() + PREFER_DOWN_MS;
-      if (this.opts.affinityMs) this.session = { engine: base, until: Date.now() + this.opts.affinityMs };
       return this.make(base, voice, text);
     }
   }
@@ -349,6 +349,31 @@ export class Speech {
     return engine;
   }
 
+  /** Count failures once per synthesized segment, including when several callers share its promise. */
+  private async synthesize(text: string, voice: string, engine: string, base: string): Promise<Buffer> {
+    if (engine !== this.opts.prefer?.engine || engine === base) return this.opts.synthesize(text, voice, engine);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const audio = await this.opts.synthesize(text, voice, engine);
+        this.transientFailures = 0;
+        return audio;
+      } catch (e) {
+        const error = e as { code?: unknown; status?: number; quotaExceeded?: boolean; retryAfter?: string };
+        if (error?.code !== undefined) throw e;
+        const transient = error?.status === 429 && !error.quotaExceeded;
+        if (transient && attempt < 2) {
+          await (this.opts.delay ?? voiceDelay)(voiceRetryMs(attempt, error.retryAfter));
+          continue;
+        }
+        if (!transient || ++this.transientFailures >= 3) {
+          this.preferDownUntil = Date.now() + PREFER_DOWN_MS;
+          if (this.opts.affinityMs) this.session = { engine: base, until: Date.now() + this.opts.affinityMs };
+        }
+        throw e;
+      }
+    }
+  }
+
   /** The voice `engine` reads `voice` in: the Realtime one lacks three (read in marin); ElevenLabs has one of each sex. */
   private reads(engine: string, voice: string): string {
     if (engine === REALTIME_READER && !REALTIME_READING_VOICES.includes(voice)) return "marin";
@@ -360,8 +385,20 @@ export class Speech {
     return `speech/${this.key(engine, this.reads(engine, voice), text)}.aac`;
   }
 
+  /** Checks the current bitrate cache path first, falling back to legacy 64 kbps audio so kept files aren't re-billed. */
+  private async readCached(engine: string, voice: string, text: string): Promise<Buffer | null> {
+    const reads = this.reads(engine, voice);
+    const primary = this.key(engine, reads, text);
+    const legacy = this.legacyKey(engine, reads, text);
+    for (const key of primary === legacy ? [primary] : [primary, legacy]) {
+      const kept = await this.files.read(`speech/${key}.aac`).catch(() => null);
+      if (kept) return Buffer.from(kept);
+    }
+    return null;
+  }
+
   /** `text` in `voice` by `engine`, kept or made; the same asked for twice at once is made once. */
-  private make(engine: string, voice: string, text: string): Promise<Buffer> {
+  private make(engine: string, voice: string, text: string, base = engine): Promise<Buffer> {
     const reads = this.reads(engine, voice);
     const key = this.key(engine, reads, text);
     const missedAt = this.missed.get(key);
@@ -369,7 +406,7 @@ export class Speech {
     let made = this.making.get(key);
     if (!made) {
       const path = `speech/${key}.aac`;
-      made = this.files.read(path).catch(() => null).then((kept) => kept ? Buffer.from(kept) : this.speaking(() => this.opts.synthesize(text, reads, engine)).then(async (audio: Spoken) => {
+      made = this.readCached(engine, voice, text).then((kept) => kept ?? this.speaking(() => this.synthesize(text, reads, engine, base)).then(async (audio: Spoken) => {
         if (audio.charged) this.remember(voice, text, audio.charged);
         try {
           await this.files.write(path, audio);
@@ -380,7 +417,7 @@ export class Speech {
         }
         return audio;
       })).catch((e) => {
-        if ((e as { code?: unknown }).code === "not_as_written") {
+        if ((e as { code?: unknown } | null)?.code === "not_as_written") {
           this.missed.delete(key);
           this.missed.set(key, Date.now());
           if (this.missed.size > 200) this.missed.delete(this.missed.keys().next().value!);
@@ -400,8 +437,14 @@ export class Speech {
     return seconds;
   }
 
-  /** Today's engine keeps today's keys, so its kept audio is found after the switch back. */
+  /** Engines encoded via `aacEncoder` key by bitrate; OpenAI's own AAC TTS (`gpt-4o-mini-tts`) keeps its original key. */
   private key(engine: string, voice: string, text: string): string {
+    if (engine !== REALTIME_READER && engine !== ELEVEN_READER) return this.legacyKey(engine, voice, text);
+    const how = engine === REALTIME_READER ? READ : "";
+    return createHash("sha256").update(JSON.stringify([engine, voice, how, text, `aac${READING_BITRATE}`])).digest("hex").slice(0, 32);
+  }
+
+  private legacyKey(engine: string, voice: string, text: string): string {
     const how = engine === REALTIME_READER ? READ : engine === ELEVEN_READER ? "" : INSTRUCTIONS;
     return createHash("sha256").update(JSON.stringify([engine, voice, how, text])).digest("hex").slice(0, 32);
   }
@@ -413,17 +456,24 @@ export class Speech {
     if (this.unreported.size > 500) this.unreported.delete(this.unreported.keys().next().value!);
   }
 
-  async prune(now = Date.now()) {
+  /** Answers when what's kept is next due to go (null: nothing is), or `now` when it failed, to be tried again. */
+  async prune(now = Date.now()): Promise<number | null> {
+    let next: number | null = null;
     try {
       const files = (await this.files.list("speech")).filter((f) => f.path.endsWith(".aac")).sort((a, b) => a.at - b.at);
       let total = files.reduce((n, f) => n + f.size, 0);
       for (const f of files) {
-        if (now - f.at <= this.opts.days * 86_400_000 && total <= this.opts.maxMb * (1 << 20)) continue;
+        if (now - f.at <= this.opts.days * 86_400_000 && total <= this.opts.maxMb * (1 << 20)) {
+          next = soonest(next, f.at + this.opts.days * 86_400_000);
+          continue;
+        }
         await this.files.remove(f.path);
         total -= f.size;
       }
     } catch (e) {
       this.opts.log(`speech: couldn't tidy the audio cache (${describe(e)})`);
+      return now;
     }
+    return next;
   }
 }

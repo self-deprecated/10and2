@@ -342,7 +342,7 @@ test("on Windows, autostart adds a Run entry that runs 10and2 from the PATH thro
   assert.equal(w.started.length, 2);
 
   w.asked.length = 0;
-  await service.restart();
+  assert.equal(await service.restart(), true);
   assert.deepEqual(w.asked, ["control restart"]);
 
   // Off: the supervisor stops the connector and goes, then the entry goes.
@@ -350,6 +350,7 @@ test("on Windows, autostart adds a Run entry that runs 10and2 from the PATH thro
   await service.uninstall();
   assert.deepEqual(w.asked, ["control stop", "control status", "reg delete 10and2"]);
   assert.deepEqual(await service.state(), { installed: false, running: false, where: `${RUN_KEY}\\10and2`, logs: join(dir, "state", "10and2", "10and2.log") });
+  assert.equal(await service.restart(), false, "no supervisor to confirm a restart");
   // Nothing to stop and nothing to delete is fine.
   await service.uninstall();
 });

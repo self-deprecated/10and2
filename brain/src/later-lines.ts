@@ -39,7 +39,7 @@ export function threadsNamed(threads: string[]): string | null {
 export const computerOf = (machine: string, computers: number, start = false) => (computers > 1 ? machine : start ? "Your computer" : "your computer");
 
 /** What a start may do, as its readback says it (Fable's 4-B: the access is always said, it's what the yes agrees to). */
-const ACCESS_SAID: Record<LaunchProfile["runtimeMode"], string> = {
+export const ACCESS_SAID: Record<LaunchProfile["runtimeMode"], string> = {
   "full-access": "with full access", "auto": "in auto mode", "auto-accept-edits": "accepting edits", "approval-required": "asking first",
 };
 /** The same, as the card and Watching show it: "full access". */
@@ -57,7 +57,7 @@ export const accessLine = (mode: LaunchProfile["runtimeMode"]) => upper(ACCESS_S
 
 /**
  * A send's readback (4-A): `Schedule "carry on" to API for 3 tomorrow morning?`. `to`: the target as today's readback
- * names it, or the threads ("API, Docs and Schema", "the 4 threads"). The day and the half of the day are always in
+ * names it, or every thread ("API, Docs and Schema"). The day and the half of the day are always in
  * `when`, and it always waits for a yes, so a guessed half needs no question of its own.
  */
 export const sendReadback = (words: string, to: string, when: string) => `Schedule "${words}" to ${to} for ${when}?`;
@@ -367,6 +367,7 @@ export const LATER_MOST = "You have 20 waiting, which is the most. Stop one in W
 export const TOO_FAR = "I can schedule up to 3 days ahead.";
 /** A send's thread not in the list at the yes (gone, or the list unreadable): nothing is set up. */
 export const notFound = (thread: string) => `I can't find ${thread} right now, so nothing's set up.`;
+export const changedPrompt = (thread: string) => `I can't verify what ${thread} is waiting for. Nothing's set up. Check the thread before replying.`;
 /** A time that can't be read (Fable's review of stage 4): asked again in fixed words, never the model's own. */
 export const WHEN_AGAIN = "When? Say a time, like at 3 or in 2 hours.";
 /**
@@ -459,15 +460,19 @@ export const tailSaid = (tail: Tail, thread: string) =>
  * A start's model as `startReadback` says it (", using Claude Opus 5.5"; thread-model.md).
  */
 export function chainReadback(steps: ChainStep[], o: { tail: Tail | null; notBefore: string | null; watchMs: number; level: LevelName; named: boolean }): string {
-  const said = steps.map((s, i) => {
+  return `${chainSteps(steps, o.notBefore, o.tail)} I'll watch${steps.length === 1 ? ` ${steps[0].after}` : ""} for up to ${spokenLength(o.watchMs)}${o.named ? ` on ${o.level}` : ""}. OK?`;
+}
+
+/** What is being scheduled, also checked as one sequence at the yes. */
+export function chainSteps(steps: ChainStep[], notBefore: string | null, tail: Tail | null = null): string {
+  return steps.map((s, i) => {
     const what = "start" in s
       ? `I'll start a thread in ${s.start.project}${s.start.computer ? ` on ${s.start.computer}` : ""}, ${ACCESS_SAID[s.start.mode]}${s.start.model ? `, using ${s.start.model}` : ""}: "${s.start.prompt}"`
       : `I'll send ${s.to} "${s.words}"`;
-    const nb = i === 0 && o.notBefore ? `, but not before ${o.notBefore}` : "";
-    const tail = i === steps.length - 1 && o.tail ? `, ${tailSaid(o.tail, "start" in s ? "the new thread" : s.to)}` : "";
-    return `When ${s.after} finishes, ${what}${nb}${tail}.`;
-  });
-  return `${said.join(" ")} I'll watch${steps.length === 1 ? ` ${steps[0].after}` : ""} for up to ${spokenLength(o.watchMs)}${o.named ? ` on ${o.level}` : ""}. OK?`;
+    const nb = i === 0 && notBefore ? `, but not before ${notBefore}` : "";
+    const call = i === steps.length - 1 && tail ? `, ${tailSaid(tail, "start" in s ? "the new thread" : s.to)}` : "";
+    return `When ${s.after} finishes, ${what}${nb}${call}.`;
+  }).join(" ");
 }
 
 /** After the yes, what a chain adds to `scheduledLine` (4-J): "If Schema fails or asks something, nothing is sent and I'll tell you." */
@@ -686,8 +691,10 @@ function reasonShown(f: Fact): string {
     case "wrote": return "You wrote in it after you scheduled this.";
     case "ran": return "It ran again after you scheduled this.";
     case "asking": return "It's asking something else now.";
+    case "answered": return "It's no longer asking that question.";
     case "gone": return "The thread is gone.";
     case "settled": return "The thread is settled.";
+    case "org": return "Your organization's policy no longer allows it.";
     case "policy": return `${c} no longer allows it.`;
     case "ceiling": return `${c} now allows less access than you agreed.`;
     case "place": return `Its folder is gone on ${computerOf(f.machine, f.computers)}.`;
@@ -819,8 +826,10 @@ export function reasonSaid(f: Pick<Fact, "code" | "app" | "machine" | "computers
     case "wrote": return "you wrote in it after scheduling";
     case "ran": return "it ran again after you scheduled";
     case "asking": return "it's asking something else now";
+    case "answered": return "it's no longer asking that question";
     case "gone": return "the thread is gone";
     case "settled": return "the thread is settled";
+    case "org": return "Your organization's policy no longer allows it";
     case "policy": return `${c} no longer allows it`;
     case "ceiling": return `${c} now allows less access than you agreed`;
     case "place": return `its folder is gone on ${computerOf(f.machine, f.computers)}`;

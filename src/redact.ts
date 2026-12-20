@@ -68,7 +68,14 @@ const MASKS: [RegExp, (span: string, key: string) => string][] = [
 
 /** `text` masked, each piece masked given to `seen` as it was before (what a masked command hides: gate.ts `hidesCode`). */
 function mask(text: string, seen?: (span: string) => void): string {
-  return MASKS.reduce((s, [re, to]) => s.replace(re, (span: string, key: string) => { seen?.(span); return to(span, key); }), text);
+  for (const [re, to] of MASKS) {
+    // Most titles and names match none of the rules. Only set up a replacement on a hit.
+    re.lastIndex = 0;
+    if (!re.test(text)) continue;
+    re.lastIndex = 0;
+    text = text.replace(re, (span: string, key: string) => { seen?.(span); return to(span, key); });
+  }
+  return text;
 }
 
 export const redactText = (text: string): string => mask(text);
@@ -83,7 +90,20 @@ export function maskedSpans(text: string): string[] {
 // `label`: a check's (stage 3.10), only ever a runner's name, redacted too should one ever carry a credential's shape.
 // `headings`: a linked document's section headings.
 // `choices`: an open question's options, the agent's own words. `why`: a held send's reason, a receipt's error at times.
-const TEXT_FIELDS = new Set(["title", "group", "name", "text", "progress", "question", "choices", "prompt", "error", "message", "label", "headings", "why"]);
+// `yours`, `held`, `source`, `detail`: CLI signal fields (docs/launch/agent-cli.md §6).
+const TEXT_FIELDS = new Set(["title", "group", "name", "text", "progress", "question", "choices", "prompt", "error", "message", "label", "headings", "why", "yours", "held", "source", "detail"]);
+
+const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+/** True when `text` carries a private key block or multiple high-confidence secret spans (refused locally on CLI signals). */
+export function hasHardSecret(text: string): boolean {
+  if (PRIVATE_KEY_RE.test(text)) return true;
+  return maskedSpans(text).length >= 2;
+}
+
+/** Packed places and models recur in every delta. Only reuse flat, frozen data without getters. */
+const redactedNames = new WeakMap<object, object>();
+// Group names additionally carry a masking flag. The same object can also occur outside a membership.
+const redactedGroups = new WeakMap<object, object>();
 
 /** Redact display text throughout snapshots and RPC results, keeping routing ids and reply refs intact. */
 export function redactOutbound(value: unknown, field = ""): unknown {
@@ -91,6 +111,21 @@ export function redactOutbound(value: unknown, field = ""): unknown {
   if (field === "contents") return value;
   if (typeof value === "string") return TEXT_FIELDS.has(field) || field === "value" ? redactText(value) : value;
   if (Array.isArray(value)) return value.map((v) => redactOutbound(v, field));
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, redactOutbound(v, key)]));
+  if (value && typeof value === "object") {
+    const cache = field === "threadGroup" ? redactedGroups : redactedNames;
+    const cached = cache.get(value);
+    if (cached) return cached;
+    const entries = Object.entries(value);
+    const out = Object.fromEntries(entries.map(([key, v]) => [key, redactOutbound(v, key)]));
+    if (field === "threadGroup" && typeof out.name === "string" && out.name !== (value as { name?: string }).name) {
+      out.redacted = true;
+      if (out.name.length > 80) out.name = "[REDACTED]";
+    }
+    if (Object.hasOwn(value, "name") && Object.isFrozen(value) && entries.every(([key, v]) =>
+      (v === null || typeof v === "string") && !Object.getOwnPropertyDescriptor(value, key)?.get)) {
+      cache.set(value, Object.freeze(out));
+    }
+    return out;
+  }
   return value;
 }

@@ -136,7 +136,7 @@ if (cfg.demo === "only") {
   // Stage 3.5: "needs my input"'s judged half by the thread's card, only once Jordan says (reader.ts `NEEDS_YOU_SHIPS`);
   // your own words read, and their clauses judged, only while the reader's eval says so (`READER_SHIPS`).
   const engine = new Engine({
-    adapter, store, waits, ringer, later, name: (i) => briefing.names().get(i.id) ?? i.title, read: questionReader(briefing, adapter, store), log, track: analytics.track,
+    adapter, store, waits, ringer, later, name: (i) => briefing.names().get(i.id) ?? i.title, read: questionReader(briefing, adapter), log, track: analytics.track,
     ...rulesAI({ needsYou: (id) => briefing.needsYou(id), reader: () => modelReader(spending("rules_reader"), cfg.classifyModel), judge: () => modelJudge(spending("rules_judge"), cfg.classifyModel) }),
   });
   // A machine's report wakes the briefing, the waits and the engine, as the cloud's does (docs/launch/engine.md §7).

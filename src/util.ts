@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { renameSync, rmSync } from "node:fs";
+import { replyPromptOf, sameReplyPrompt, type Action, type WorkItem } from "./contract.ts";
 
 // Keep errors readable without importing any brain runtime code.
 export const describe = (e: unknown): string => e instanceof Error ? e.message : String(e);
@@ -24,6 +25,15 @@ export const maskedEmail = (email: string): string => {
 
 /** An answer to a question its thread no longer asks (a tap after it was answered, or asked again since): nothing goes. */
 export const ANSWERED = "Already answered, so nothing was sent.";
+
+/** A message, an answer and a refusal of a held command use the same tool. Keep its meaning
+ * across the socket and across any final scan the work system does after Local's check. */
+export function promptRefusal(action: Extract<Action, { kind: "follow_up" }>, item: WorkItem | undefined): string | null {
+  if (action.replyPrompt === undefined) return null;
+  if (action.questionId !== undefined && (!item?.pendingQuestion || item.questionId !== action.questionId)) return ANSWERED;
+  return item && sameReplyPrompt(action.replyPrompt, replyPromptOf(item))
+    ? null : "That thread has moved on. Nothing was sent. Check the thread before replying.";
+}
 
 /** Words that let a plan go ahead as it is: a short yes, with nothing asking for a change. */
 export const goAhead = (words: string) => words.trim().length <= 60

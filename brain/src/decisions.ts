@@ -416,6 +416,27 @@ export function handled(w: DecisionWalk, card: DecisionCard): boolean {
   return subs.length > 0 && subs.every((s) => decidedKey(w, `${card.id}/${s.id}`));
 }
 
+/**
+ * A Thread Triage deck once messages went to its threads (`written`, thread ids): each card or group member whose
+ * threads were all written to, with nothing decided for it, is staged as kept, so the deck goes on past it and commit
+ * leaves it as it is (4 December: two of a group's threads answered by message left the group "undecided" after every
+ * other member was snoozed, and the deck kept offering it, even after commit). The same walk when nothing changes.
+ */
+export function keptWritten(w: DecisionWalk, written: ReadonlySet<string>): DecisionWalk {
+  if (w.source.kind !== "triage" || !written.size) return w;
+  const staged = { ...w.staged };
+  const keep = (key: string, card: DecisionCard) => {
+    if (decidedKey(w, key) || !card.members.length || !card.members.every((m) => written.has(m.itemId))) return;
+    staged[key] = { optionId: "written", intent: "keep", label: labelFor("keep"), targetIds: card.members.map((m) => m.itemId), excludedIds: [], excludedHandles: [] };
+  };
+  for (const c of w.cards) {
+    if (decidedKey(w, c.id)) continue;
+    if (c.subcards?.length) for (const s of c.subcards) keep(`${c.id}/${s.id}`, s);
+    else keep(c.id, c);
+  }
+  return Object.keys(staged).length === Object.keys(w.staged).length ? w : { ...w, staged };
+}
+
 /** Whether a card was carried out already, as a whole or every one of its members. */
 export function carriedOut(w: DecisionWalk, card: DecisionCard): boolean {
   if (w.done?.includes(card.id)) return true;
@@ -629,7 +650,7 @@ const VERBS = /\b(?:settl\w*|archiv\w*|snooz\w*|clos\w*|merg\w*|consolidat\w*|co
 /** Where a pick's clauses part: punctuation, and before a word that turns to another set of threads. */
 const CLAUSE = new RegExp(String.raw`[.;!?]+|,|(?=\bexcept\b|\bbut\b|\bother\s+than\b|\bapart\s+from\b|\bbesides\b|\bexcluding\b|\bwithout\b|\bonly\b|\bjust\b|\b${NEGATED}\s+(?:settle|archive|snooze|close|merge|touch|include|do)\b)|\band\s+(?=keep|leave|skip|${NEGATED}\b)`, "i");
 /** Words a pick may hold that name no thread: yeses, fillers, a time, the card's own words. */
-const FILLER_WORDS = new Set(["yes", "yeah", "yep", "sure", "ok", "okay", "please", "go", "ahead", "do", "just", "ones", "open", "now", "too", "also", "as", "well", "out", "alone", "later", "today", "tomorrow", "week", "weeks", "day", "days", "hour", "hours", "month", "months", "minute", "minutes", "till", "until", "into", "merge", "merged", "them", "finished", "done", "card", "option", "choice", "other", "others", "except", "but", "keep", "keeping", "leave", "leaving", "skip", "only", "don", "dont", "do", "not", "never", "without", "besides", "excluding", "apart", "than", "everything", "every", "each", "both", "lot", "rest", "settle", "archive", "snooze", "close", "park", "suggested", "your", "suggestion", "what", "you", "suggest", "go", "with", "for", "be", "are", "so", "then", "and", "let", "lets", "let's", "we", "i", "me", "us", "of", "those", "these", "first", "last", "top", "bottom", "through", "thru", "to",
+const FILLER_WORDS = new Set(["yes", "yeah", "yep", "sure", "ok", "okay", "absolutely", "definitely", "course", "please", "go", "ahead", "do", "just", "ones", "open", "now", "too", "also", "as", "well", "out", "alone", "later", "today", "tomorrow", "week", "weeks", "day", "days", "hour", "hours", "month", "months", "minute", "minutes", "till", "until", "into", "merge", "merged", "them", "finished", "done", "card", "option", "choice", "other", "others", "except", "but", "keep", "keeping", "leave", "leaving", "skip", "only", "don", "dont", "do", "not", "never", "without", "besides", "excluding", "apart", "than", "everything", "every", "each", "both", "lot", "rest", "settle", "archive", "snooze", "close", "park", "suggested", "your", "suggestion", "what", "you", "suggest", "go", "with", "for", "be", "are", "so", "then", "and", "let", "lets", "let's", "we", "i", "me", "us", "of", "those", "these", "first", "last", "top", "bottom", "through", "thru", "to",
   // The words that turn a clause to keeping or acting (`CLAUSE`, `EXCLUDE`, `VERBS`): never a thread's name.
   "touch", "include", "hold", "back", "skipping", "consolidate", "combine", "fold", "roll", "settling", "archiving", "snoozing", "merging", "closing"]);
 
@@ -764,9 +785,11 @@ export function pickMembers(said: string, members: readonly DecisionMember[], ca
 /** A clause without its time: "snooze 1 and 2 until Friday" names threads 1 and 2, and no thread called Friday. */
 const untilless = (p: string) => p.replace(/\b(?:until|till|til)\b.*$/i, " ");
 
-const YES = /^(?:yes|yeah|yep|yup|yay|sure|ok(?:ay)?|do it|go (?:with|for) it|sounds good|agreed|the suggested one|your suggestion|what you suggest(?:ed)?)\b/i;
+/** A whole-utterance affirmative answer (never negated or trailing an unrelated instruction): picks the suggested option. */
+const WHOLE_YES = /^\W*(?:yes|yeah|yep|yup|yay|sure|ok(?:ay)?|do it|go (?:with|for) (?:it|that)|go ahead|sounds good|agreed|absolutely|definitely|of course|the suggested one|your suggestion|what you suggest(?:ed)?)(?:\W+(?:yes|yeah|please|thanks|thank you|go ahead|go with (?:it|that)|do it|sounds good|that one|for sure))*\W*$/i;
 /** A plain no, as the whole answer: the card's other option. */
-const NO = /^\W*(?:no|nope|nay|nah|not now|don'?t)\W*(?:thanks?|thank you)?\W*$/i;
+const NO = /^\W*(?:no|nope|nay|nah|not now|don'?t|(?:absolutely|definitely|of course)\s+not)\W*(?:thanks?|thank you)?\W*$/i;
+const LEADING_NO = /^\W*(?:no|nope|nay|nah|not now|don'?t|(?:absolutely|definitely|of course)\s+not)\b/i;
 const INTENT_WORDS: Record<DecisionIntent, RegExp> = {
   settle: /\b(?:settle\w*|close\w*|done with|finish\w* (?:it|them)|mark (?:it|them) done)\b/i,
   archive: /\barchiv\w*\b/i,
@@ -778,18 +801,19 @@ const INTENT_WORDS: Record<DecisionIntent, RegExp> = {
   custom_reply: /\b(?:tell (?:it|them)|say|answer|reply|my own words)\b/i,
 };
 
-/** The words of a pick that aren't negated: "don't settle ASOAtlas, settle the rest" is "settle the rest". */
+/** The words of a pick that aren't negated: "don't settle ASOAtlas, settle the rest" is "settle the rest"; "I don't want everyone", "Let's not pick everyone", "Could you please not pick everyone?", "Please don't pick everyone" are "". */
+const CLAUSE_HAS_NEG = new RegExp(String.raw`\b(?:${NEGATED}|doesn'?t|does\s+not|didn'?t|did\s+not|won'?t|will\s+not|wouldn'?t|would\s+not|shouldn'?t|should\s+not|can'?t|cannot|couldn'?t|could\s+not|isn'?t|aren'?t|ain'?t|no|nope|nah|neither|nor|reject|avoid)\b`, "i");
 export function positiveOf(said: string): string {
   const t = spokenWords(said).replace(/[‘’]/g, "'");
-  return t.split(/[,;.!?]+|(?=\bbut\b)|\band\s+(?=don'?t|do\s+not|never|not\b)/i)
+  return t.split(/[,;.!?]+|(?=\bbut\b)|\band\s+(?=(?:(?:i|we|let'?s|please|kindly)\s+)*(?:don'?t|do\s+not|never|not\b|no\b))/i)
     .map((p) => p.trim())
-    .filter((p) => p && !new RegExp(String.raw`^(?:but\s+|and\s+)?${NEGATED}\b`, "i").test(p))
+    .filter((p) => p && !CLAUSE_HAS_NEG.test(p.replace(/\bno\s+(?:problem|worries)\b/gi, "")))
     .join(", ");
 }
 
 /** The option a spoken pick means: its label, its verb ("settle all except X"), "yes" for the suggested one, else null. */
 export function matchOption(card: DecisionCard, said: string): DecisionOption | null {
-  const whole = spokenWords(said).trim().toLowerCase();
+  const whole = spokenWords(said).replace(/[‘’]/g, "'").trim().toLowerCase();
   if (!whole) return null;
   const opts = card.options;
   if (NO.test(whole)) {
@@ -826,7 +850,7 @@ export function matchOption(card: DecisionCard, said: string): DecisionOption | 
   if (verbs.length === 1) return verbs[0]!;
   const fuzzy = opts.filter((o) => namesHandle(o.label, s));
   if (fuzzy.length === 1) return fuzzy[0]!;
-  if (YES.test(s)) {
+  if (WHOLE_YES.test(whole)) {
     const sug = opts.find((o) => o.id === card.suggested);
     if (sug) return sug;
     const nonCustom = opts.filter((o) => o.intent !== "custom_reply");
@@ -924,12 +948,22 @@ export function stageDecision(w: DecisionWalk, input: StageInput): Staged | { er
   if (!option && answer) option = card.options.find((o) => o.intent === "custom_reply") ?? null;
   if (!option && !said && !answer && card.suggested) option = card.options.find((o) => o.id === card!.suggested) ?? null;
   if (!option) {
-    // Their own words, on a card that answers a reply: what they said is the answer (never a negated pick).
+    // Their own words, on a card that answers a reply: what they said is the answer (never a negated pick or deferral).
     const custom = card.options.find((o) => o.intent === "custom_reply") ?? (w.source.kind === "reply" ? { id: "custom", label: labelFor("custom_reply"), intent: "custom_reply" as const } : null);
-    if (custom && said && said.split(/\s+/).length >= 3) option = custom;
+    const normSaid = spokenWords(said).replace(/[‘’]/g, "'");
+    const nonDeferralClauses = positiveOf(normSaid)
+      .split(/[,;.!?]+/)
+      .map((p) => p.trim())
+      .filter((p) => p && !/^(?:please\s+)?(?:hold\s+off|pause(?:\s+(?:it|that|this))?|skip(?:\s+(?:it|this))?|pass(?:\s+on\s+(?:it|this))?)(?:\s+(?:please|thanks|thank\s+you|for\s+now))?$/i.test(p))
+      .join(", ");
+    const negatedOnly = /\b(?:not\s+now|not\s+right\s+now|not\s+yet|don't|do\s+not|never|nope|nah|no\s+thanks|(?:of\s+course|absolutely|definitely)\s+(?:not|no)|hold\s+off|pause(?:\s+(?:it|that|this))?|skip\s+(?:it|this))\b|^\W*(?:not|no)\b/i.test(normSaid)
+      && (!nonDeferralClauses || WHOLE_YES.test(nonDeferralClauses));
+    if (custom && said && !NO.test(normSaid) && !LEADING_NO.test(normSaid) && !negatedOnly && said.split(/\s+/).length >= 3) option = custom;
     else return { error: `Which option for card ${n}? It's ${card.options.map((o) => `"${o.label}"`).join(", or ")}. Ask them; nothing was staged.` };
   }
-  const base: StagedDecision = { optionId: option.id, intent: option.intent, label: option.label, targetIds: [], excludedIds: [], excludedHandles: [] };
+  // A snooze for their own time isn't the option's ("snooze a week until 8 p.m. tonight", 4 December): plain "Snooze".
+  const ownTime = option.intent === "snooze" && !!input.until?.trim() && input.until.trim() !== option.until;
+  const base: StagedDecision = { optionId: option.id, intent: option.intent, label: ownTime ? labelFor("snooze") : option.label, targetIds: [], excludedIds: [], excludedHandles: [] };
   const cardWords = card.options.map((o) => o.label);
   let staged: StagedDecision;
   switch (option.intent) {
@@ -967,7 +1001,9 @@ export function stageDecision(w: DecisionWalk, input: StageInput): Staged | { er
       break;
     }
     default: {
-      const pickedM = card.members.length > 1 ? pickMembers(said, card.members, cardWords) : { included: card.members.slice(), excluded: [] };
+      const pickedM = card.members.length > 1 && !WHOLE_YES.test(spokenWords(said).trim())
+        ? pickMembers(said, card.members, cardWords)
+        : { included: card.members.slice(), excluded: [] };
       if ("error" in pickedM) return pickedM;
       if (!pickedM.included.length) return { error: "That leaves no thread to act on. Ask them which; nothing was staged." };
       const until = option.intent === "snooze" ? (input.until ?? option.until ?? "").trim() : "";
@@ -1010,7 +1046,11 @@ export function undoDecision(w: DecisionWalk, n?: number | null): { walk: Decisi
   const staged = { ...w.staged };
   const was = staged[key]!;
   delete staged[key];
-  return { walk: { ...w, staged }, key, staged: was };
+  const [pid, sid] = key.split("/");
+  const at = w.cards.findIndex((c) => c.id === pid);
+  const subIndex = sid && at >= 0 ? (w.cards[at]?.subcards?.findIndex((s) => s.id === sid) ?? -1) : -1;
+  const expandedAt = sid && at >= 0 && subIndex >= 0 ? { cardIndex: at, subIndex } : null;
+  return { walk: { ...w, staged, ...(at >= 0 ? { at, expandedAt } : {}) }, key, staged: was };
 }
 
 /** The card a key names, and its parent's number. */
@@ -1032,7 +1072,7 @@ export function decisionCoverageOf(w: DecisionWalk) {
     staged: stagedNs,
     passed: w.cards.filter((c) => w.passed.includes(c.id)).map((c) => c.n),
     parked: w.cards.filter((c) => w.parked.includes(c.id)).map((c) => c.n),
-    open: w.cards.filter((c) => !handled(w, c) && !stagedNs.includes(c.n)).map((c) => c.n),
+    open: w.cards.filter((c) => !handled(w, c)).map((c) => c.n),
   };
 }
 

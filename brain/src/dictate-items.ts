@@ -4,6 +4,8 @@
 // known keeps who made it (`startedBy`) and the key it went with (`requestKey`), so only that same start, under that same
 // key, is ever tried again: the connector answers it as it went, and nothing is sent twice.
 
+import { readReplyPrompt, type ReplyPrompt } from "./adapter.ts";
+
 /**
  * pending: still to decide; starting: claimed, being started now (`claim`); started; saved: kept in Drafts by choice;
  * failed: nothing went (`error`), so it can be tried again; unknown: the connection dropped, so it may have gone, and
@@ -29,6 +31,8 @@ export type BatchItem = {
   placeName: string | null;
   threadId?: string | null;
   threadName?: string | null;
+  /** Captured before splitting the dictation, or when the user explicitly picks another thread. */
+  replyPrompt?: ReplyPrompt;
   status: BatchStatus;
   error?: string;
   createdThreadId?: string;
@@ -94,6 +98,11 @@ function itemOf(v: unknown, at: number): BatchItem | null {
   const out: BatchItem = { index: at, kind: i.kind, title: i.title as string, prompt: i.prompt as string, placeId: (i.placeId as string | null) ?? null, placeName: (i.placeName as string | null) ?? null, status: i.status as BatchStatus };
   if (i.threadId != null) out.threadId = i.threadId as string;
   if (i.threadName != null) out.threadName = i.threadName as string;
+  if (i.replyPrompt !== undefined) {
+    const prompt = readReplyPrompt(i.replyPrompt);
+    if (i.kind !== "reply" || prompt === undefined) return null;
+    out.replyPrompt = prompt;
+  }
   if (i.error != null) out.error = i.error as string;
   if (i.createdThreadId != null) out.createdThreadId = i.createdThreadId as string;
   if (i.keptId != null) out.keptId = i.keptId as string;

@@ -7,6 +7,10 @@ import { Writable } from "node:stream";
 
 export type FileInfo = { path: string; size: number; at: number };
 
+/** The soonest of `times` (a prune's: when something it kept is next due to go), or null when there's none. */
+export const soonest = (...times: (number | null | undefined)[]): number | null =>
+  times.reduce<number | null>((a, t) => (t == null ? a : a === null ? t : Math.min(a, t)), null);
+
 export interface Files {
   /** Null when there's no such file. */
   read(path: string): Promise<Uint8Array | null>;
@@ -73,12 +77,13 @@ export type Bucket = {
 /**
  * `bucket` with its writes refused once `closed()` (the account is being deleted), and `drain()` to wait for those
  * already under way: a request in flight when deletion starts (a reading's audio, a phone's log) can't put a file back
- * after the wipe. Reads, lists and deletes pass straight through.
+ * after the wipe. Reads, lists and deletes pass straight through. `wrote`: told of each write let through.
  */
-export function fencedBucket<B extends Bucket>(bucket: B, closed: () => boolean): B & { drain(): Promise<void> } {
+export function fencedBucket<B extends Bucket>(bucket: B, closed: () => boolean, wrote?: () => void): B & { drain(): Promise<void> } {
   const pending = new Set<Promise<unknown>>();
   const put = (...args: Parameters<B["put"]>) => {
     if (closed()) return Promise.reject(new Error("this account is being deleted"));
+    wrote?.();
     const p = (bucket.put as (...a: unknown[]) => Promise<unknown>)(...args);
     pending.add(p);
     const done = () => void pending.delete(p);

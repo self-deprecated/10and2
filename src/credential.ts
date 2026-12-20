@@ -7,23 +7,47 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, win32 } from "node:path";
 import { envVar, spawnCommand, which } from "./command.ts";
-import { configDirectory } from "./paths.ts";
+import { managed } from "./managed.ts";
+import { appName, configDirectory } from "./paths.ts";
 import { replaceFile } from "./util.ts";
 
 export type Store = "keychain" | "libsecret" | "dpapi" | "file";
-const SERVICE = "10and2-connector";
+const NO_PLAINTEXT = "Your organization requires the OS credential store. Unlock or enable it and run 10and2 setup again.";
 
 /** Runs a command with input on stdin; resolves with stdout, or null when it fails or isn't installed. */
 export type Runner = (command: string, args: string[], input?: string) => Promise<string | null>;
-export const run: Runner = (command, args, input) => new Promise((resolve) => {
+/**
+ * `run`, but given up (null, and the command stopped) after `ms`: a `secret-tool lookup` asked while the keyring is
+ * locked can wait for an unlock prompt that never comes, long after the keyring opens, and a service waiting for its
+ * key asks again instead.
+ */
+export const runWithin = (ms: number | undefined, stop?: AbortSignal): Runner => (command, args, input) => run(command, args, input, ms, stop);
+export const run = (command: string, args: string[], input?: string, ms?: number, stop?: AbortSignal) => new Promise<string | null>((resolve) => {
+  if (stop?.aborted) { resolve(null); return; }
   // One that isn't installed is null, and never a program of that name in the current folder, where Windows looks first.
   if (process.platform === "win32" && !which(command)) { resolve(null); return; }
-  let child;
+  let child: ReturnType<typeof spawnCommand>;
   try { child = spawnCommand(command, args, { stdio: ["pipe", "pipe", "ignore"] }); } catch { resolve(null); return; }
+  const done = (value: string | null) => {
+    clearTimeout(timer);
+    stop?.removeEventListener("abort", cancel);
+    resolve(value);
+  };
+  const cancel = () => {
+    // The service only stops its main process (agent sessions must survive it). An exit handler can't wait for
+    // a grace period, and a helper stuck on the keyring may ignore SIGTERM. Stop just this helper and its pipes.
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.unref();
+    done(null);
+  };
+  const timer = ms === undefined ? undefined : setTimeout(cancel, ms);
+  stop?.addEventListener("abort", cancel, { once: true });
   let out = "";
   child.stdout?.on("data", (d) => { out += d; });
-  child.on("error", () => resolve(null));
-  child.on("close", (code) => resolve(code === 0 ? out : null));
+  child.on("error", () => done(null));
+  child.on("close", (code) => done(code === 0 ? out : null));
   child.stdin?.on("error", () => {});
   child.stdin?.end(input ?? "");
 });
@@ -74,6 +98,11 @@ export class Credentials {
     this.platform = opts.platform ?? process.platform;
     this.env = opts.env ?? process.env;
   }
+  private get service() { return `${appName(this.env)}-connector`; }
+  private get requiresEncryption() {
+    const config = managed(this.env);
+    return config && config.requireKeychain !== false;
+  }
   private get file() { return join(configDirectory(this.env), "credentials.json"); }
   /** `TENANDTWO_CREDENTIAL_STORE=file` skips the OS store (tests, or a machine whose keyring can't be unlocked). */
   private get osStore(): Store | null {
@@ -87,12 +116,13 @@ export class Credentials {
     if (store === "keychain") {
       // `security -i` reads its command from stdin, so the secret never appears in the process list. It splits that
       // line into words itself, so a key it would read as more than one (a space, a quote, a new line) never goes there.
-      if (ONE_WORD.test(secret) && ONE_WORD.test(origin) && await this.runner("security", ["-i"], `add-generic-password -U -s ${SERVICE} -a ${origin} -w ${secret}\n`) !== null && await this.loadOs(origin) === secret) return this.kept(origin, "keychain");
+      if (ONE_WORD.test(secret) && ONE_WORD.test(origin) && await this.runner("security", ["-i"], `add-generic-password -U -s ${this.service} -a ${origin} -w ${secret}\n`) !== null && await this.loadOs(origin) === secret) return this.kept(origin, "keychain");
     } else if (store === "libsecret") {
-      if (await this.runner("secret-tool", ["store", `--label=10and2 connector (${origin})`, "service", SERVICE, "account", origin], secret) !== null && await this.loadOs(origin) === secret) return this.kept(origin, "libsecret");
+      if (await this.runner("secret-tool", ["store", `--label=10and2 connector (${origin})`, "service", this.service, "account", origin], secret) !== null && await this.loadOs(origin) === secret) return this.kept(origin, "libsecret");
     }
     // Encrypted only once it's known to decrypt again (Protect checks): else the plain file, rather than a key that can't be read.
     const blob = store === "dpapi" ? await this.dpapi("Protect", Buffer.from(secret, "utf8").toString("base64")) : null;
+    if (!blob && this.requiresEncryption) throw new Error(NO_PLAINTEXT);
     // Windows has no file modes: plain, the key is private only where the user's own folder keeps it so. Pointed
     // elsewhere (XDG_CONFIG_HOME on a shared folder), it isn't kept plainly unless asked for by name.
     if (store === "dpapi" && !blob && !inProfile(configDirectory(this.env), envVar(this.env, "USERPROFILE") || homedir()))
@@ -109,7 +139,10 @@ export class Credentials {
     if (os) return { secret: os, store: this.osStore! };
     const file = this.readFile()[origin];
     if (!file) return null;
-    if (!file.startsWith(DPAPI)) return { secret: file, store: "file" };
+    if (!file.startsWith(DPAPI)) {
+      if (this.requiresEncryption) throw new Error(NO_PLAINTEXT);
+      return { secret: file, store: "file" };
+    }
     const secret = this.platform === "win32" ? await this.unprotect(file.slice(DPAPI.length)) : null;
     return secret ? { secret, store: "dpapi" } : null;
   }
@@ -118,8 +151,8 @@ export class Credentials {
   stored(origin: string): boolean { return origin in this.readFile(); }
 
   async delete(origin: string): Promise<void> {
-    if (this.osStore === "keychain") await this.runner("security", ["delete-generic-password", "-s", SERVICE, "-a", origin]);
-    if (this.osStore === "libsecret") await this.runner("secret-tool", ["clear", "service", SERVICE, "account", origin]);
+    if (this.osStore === "keychain") await this.runner("security", ["delete-generic-password", "-s", this.service, "-a", origin]);
+    if (this.osStore === "libsecret") await this.runner("secret-tool", ["clear", "service", this.service, "account", origin]);
     this.forget(origin);
   }
 
@@ -134,8 +167,8 @@ export class Credentials {
   }
 
   private async loadOs(origin: string): Promise<string | null> {
-    const out = this.osStore === "keychain" ? await this.runner("security", ["find-generic-password", "-s", SERVICE, "-a", origin, "-w"])
-      : this.osStore === "libsecret" ? await this.runner("secret-tool", ["lookup", "service", SERVICE, "account", origin]) : null;
+    const out = this.osStore === "keychain" ? await this.runner("security", ["find-generic-password", "-s", this.service, "-a", origin, "-w"])
+      : this.osStore === "libsecret" ? await this.runner("secret-tool", ["lookup", "service", this.service, "account", origin]) : null;
     const secret = out?.trim();
     return secret ? secret : null;
   }

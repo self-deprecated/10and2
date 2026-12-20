@@ -70,8 +70,8 @@ export class GeminiSource implements Source {
     return null;
   }
 
-  private read(path: string, cwd: string): Found | null {
-    let s = this.readers.get(path);
+  private read(path: string, cwd: string, purpose?: "setup"): Found | null {
+    let s = purpose === "setup" ? new GeminiSession(path) : this.readers.get(path);
     if (!s) { s = new GeminiSession(path); this.readers.set(path, s); }
     s.read();
     if (!s.id || s.kind !== "main") return null;
@@ -103,14 +103,14 @@ export class GeminiSource implements Source {
     return [...out.values()];
   }
 
-  find(id: string): Found | null {
+  find(id: string, purpose?: "setup"): Found | null {
     try {
       for (const folder of readdirSync(this.tmp)) {
         const root = this.rootOf(folder);
         let files: string[];
         try { files = readdirSync(join(this.tmp, folder, "chats")); } catch { continue; }
         for (const f of files.filter((f) => f.endsWith(`-${id.slice(0, 8)}.jsonl`) || f.endsWith(`-${id.slice(0, 8)}.json`))) {
-          const found = root ? this.read(join(this.tmp, folder, "chats", f), root) : null;
+          const found = root ? this.read(join(this.tmp, folder, "chats", f), root, purpose) : null;
           if (found?.id === id) return found;
         }
       }

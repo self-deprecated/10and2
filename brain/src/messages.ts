@@ -39,7 +39,7 @@ export const PLACES = {
   "settings.listening": { label: "Settings → Listening" },
   "settings.reading": { label: "Settings → Reading replies" },
   "settings.privacy": { label: "Settings → Privacy" },
-  "settings.memory": { label: "Settings → Memory" },
+  "settings.context": { label: "Settings → Context" },
   account: { label: "Settings → Account" },
   plans: { label: "The paywall" },
   connect: { label: "Connect a computer" },

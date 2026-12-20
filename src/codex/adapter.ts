@@ -14,14 +14,14 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { Duplex } from "node:stream";
 import type { Action, ActionKind, Adapter, Checks, FirstAsk, ItemStatus, CodingModel, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
 import { checksIn, receipts, stepsOf, Tested, type OwnChecks, type Step } from "../checks.ts";
-import { allows, answers, ceilingFor, RUNTIME_MODES, steers, visible, withinCeiling } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, RUNTIME_MODES, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
 import { Store } from "../claude/store.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import { titleFrom } from "../t3/adapter.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
-import { ANSWERED, choicesOf, goAhead } from "../util.ts";
+import { ANSWERED, choicesOf, goAhead, promptRefusal } from "../util.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
 import { VERSION } from "../protocol.ts";
 import { execFileCommand, spawnCommand } from "../command.ts";
@@ -344,12 +344,15 @@ export class CodexAdapter implements Adapter {
       this.held.clear(); this.subscribed.clear();
       if (this.closed) return;
       this.opts.log(`codex: connection lost (${err.message}); reconnecting`);
-      this.recompute();
+      this.recompute(this.loaded);
       this.retry();
     });
     // Not waited for: Codex may fetch its catalog online first, and a write reconciling waits on this connect.
     void this.readModels();
+    const reconnecting = this.loaded;
     await this.refresh();
+    // The daemon can come back with exactly the same threads and models.
+    if (reconnecting && this.rpc === rpc) for (const l of this.listeners) l([], false);
   }
   private get proxy() { return (this.opts.transport ?? (process.platform === "win32" ? "proxy" : "socket")) === "proxy"; }
   private open(): Promise<CodexRpc> {
@@ -506,9 +509,13 @@ export class CodexAdapter implements Adapter {
       const cached = this.turns.get(t.id);
       if (this.listed(t) && (!cached || cached.at !== t.updatedAt || cached.status !== t.status.type)) await this.readTurns(t.id);
     }
+    const first = !this.loaded;
     this.loaded = true;
-    this.recompute();
+    this.recompute(first);
     for (const row of this.rows.values()) if (this.waitingFlag(row.thread)) void this.watchQuestion(row.thread.id);
+  }
+  private turnSummaries(rpc: CodexRpc, id: string) {
+    return rpc.request<any>("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" });
   }
   /** The newest turns of a thread, kept for its status, reply and last run. A thread with no turns yet has none. */
   private async readTurns(id: string) {
@@ -516,7 +523,7 @@ export class CodexAdapter implements Adapter {
     if (!rpc || !t) return;
     let turns: Turn[] = [];
     try {
-      const r: any = await rpc.request("thread/turns/list", { threadId: id, limit: 3, sortDirection: "desc", itemsView: "summary" });
+      const r = await this.turnSummaries(rpc, id);
       turns = r?.data ?? [];
     } catch (e) {
       if (e instanceof ConnectionError) throw e;
@@ -552,7 +559,7 @@ export class CodexAdapter implements Adapter {
     return flags.includes("waitingOnUserInput") ? "question" : flags.includes("waitingOnApproval") ? "approval" : null;
   }
 
-  private recompute() {
+  private recompute(connectionChanged = false) {
     if (this.closed) return;
     const cutoff = (this.now() - (this.opts.days ?? 14) * 86_400_000) / 1000;
     // Active subagents keep their ancestor thread running even when the parent's own turn is idle.
@@ -612,7 +619,7 @@ export class CodexAdapter implements Adapter {
       this.keys.set(id, key); this.questions.set(id, w.questionId ?? null);
     }
     for (const id of [...this.keys.keys()]) if (!next.has(id)) { changed.push(id); this.keys.delete(id); this.questions.delete(id); }
-    if (changed.length) for (const l of this.listeners) l(changed, urgent);
+    if (connectionChanged || changed.length) for (const l of this.listeners) l(changed, urgent);
   }
   private lastReply(turns: Turn[]): { turn: Turn; item: Item } | null {
     for (const turn of turns) {
@@ -656,6 +663,11 @@ export class CodexAdapter implements Adapter {
       const id = hash(this.placeKey(root)).slice(0, 12);
       if (!this.roots.has(id)) this.roots.set(id, root);
     }
+    for (const root of registeredPlaces(this.opts.policy)) {
+      if (t3Cwd(root)) continue;
+      const id = hash(this.placeKey(root)).slice(0, 12);
+      if (!this.roots.has(id)) this.roots.set(id, root);
+    }
   }
   /** Where a process 10 & 2 starts for this would work: new work's project, or any session's folder, since every turn runs in Codex's daemon, which this connector may have started (local.ts). */
   workFolder(kind: ActionKind, id: string): string | null {
@@ -668,7 +680,7 @@ export class CodexAdapter implements Adapter {
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => { const own = gitRoot(r.thread.cwd); return own !== null && this.placeKey(own) === this.placeKey(root); })
+      activeAt: [...this.rows.values()].filter((r) => this.placeKey(gitRoot(r.thread.cwd) ?? r.thread.cwd) === this.placeKey(root))
         .map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: this.models }));
   }
 
@@ -710,8 +722,17 @@ export class CodexAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.thread.cwd)) return null;
     return { agent: "codex", cwd: row.thread.cwd, projectRoot: gitRoot(row.thread.cwd) ?? row.thread.cwd };
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
     this.row(id);
+    if (purpose === "setup") {
+      // Only a new answer on this connection. No test receipts or command output.
+      const rpc = this.rpc;
+      if (!rpc) throw new Error(NOT_CONNECTED);
+      const fresh = await this.turnSummaries(rpc, id);
+      if (this.rpc !== rpc || !Array.isArray(fresh?.data)) throw new Error(NOT_CONNECTED);
+      this.row(id);
+      return { text: this.lastReply(fresh.data)?.item.text ?? "", question: null };
+    }
     try { await this.readTurns(id); this.recompute(); } catch { /* the last read stands */ }
     const row = this.row(id), last = this.lastReply(row.turns), held = this.held.get(id);
     const running = row.turns[0]?.status === "inProgress" ? row.turns[0] : null;
@@ -921,7 +942,7 @@ export class CodexAdapter implements Adapter {
     if (action.kind === "start_work") {
       if (!this.loaded) return NOT_CONNECTED;
       if (!this.roots.has(action.placeId)) return "That project isn't visible to 10 & 2.";
-      if (!withinCeiling(this.opts.policy, action.profile, "codex")) return "That launch profile exceeds this machine's permission ceiling.";
+      if (!withinCeiling(this.opts.policy, action.profile, "codex")) return ceilingRefusal(this.opts.policy, action.profile, "codex", "Codex");
       // Codex takes any model on thread/start and fails only when the turn runs, after it counts as started.
       if (action.model !== undefined && !this.models.some((m) => m.id === action.model)) return NO_SUCH_MODEL;
       if (this.sandboxMissing(SETTINGS[action.profile.runtimeMode].sandbox === "workspace-write")) return NO_SANDBOX;
@@ -932,7 +953,7 @@ export class CodexAdapter implements Adapter {
     const row = this.rows.get(action.itemId);
     if (!row || !visible(this.opts.policy, row.thread.cwd)) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && Number.isNaN(Date.parse(action.until))) return "That snooze time isn't valid.";
-    if (action.kind === "follow_up") return this.connected() ? this.followUpRefusal(row) : NOT_CONNECTED;
+    if (action.kind === "follow_up") return this.connected() ? promptRefusal(action, row.item) ?? this.followUpRefusal(row) : NOT_CONNECTED;
     if (action.kind === "stop") {
       if (!this.connected()) return NOT_CONNECTED;
       return row.thread.status.type === "active" ? null : "That session isn't running right now.";

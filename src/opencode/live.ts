@@ -1,7 +1,7 @@
 // Reaching a running OpenCode: the processes 10 & 2's plugin announces (a unix socket each, or on Windows 127.0.0.1
 // with a token), terminal UIs started with --port, and Driver's own `opencode serve`. Busy state, questions and
 // permission requests live only in the memory of the process running a session, so they're asked of it over its HTTP
-// API (the v1 routes; never /api/*, a separate runtime that doesn't share their history).
+// API. In 2.x Driver asks its own server at /api/session/active.
 import { request as httpRequest } from "node:http";
 import type { IncomingMessage } from "node:http";
 import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
@@ -177,7 +177,19 @@ export function events(ep: Endpoint, path: string, onEvent: (type: string, props
   return () => { closed = true; req.destroy(); };
 }
 
+/** Only an active session in this server process can be interrupted here. */
+export async function activeSessions(ep: Endpoint, timeoutMs = 1500): Promise<string[] | null> {
+  const r = await call(ep, "GET", "/api/session/active", { timeoutMs });
+  const data = r.body?.data;
+  if (r.status !== 200 || !data || typeof data !== "object" || Array.isArray(data)) return null;
+  return Object.keys(data).filter((id) => data[id]?.type === "running");
+}
+
 /** Whether a process at this address answers as OpenCode. */
 export async function healthy(ep: Endpoint, timeoutMs = 1500): Promise<boolean> {
-  try { const r = await call(ep, "GET", "/global/health", { timeoutMs }); return r.status === 200 && r.body?.healthy === true; } catch { return false; }
+  try {
+    const r = await call(ep, "GET", "/global/health", { timeoutMs });
+    if (r.status === 200 && r.body?.healthy === true) return true;
+    return ep.via === "serve" && await activeSessions(ep, timeoutMs) !== null;
+  } catch { return false; }
 }

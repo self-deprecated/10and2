@@ -3,8 +3,11 @@
 //    /run/standin/latest (a scenario changes it to upgrade);
 //  - 10 & 2's cloud at https://10and2.selfdep.com (the connector's default address, pointed here in /etc/hosts, with a
 //    certificate made now): pairing approves at once with one credential, `whoami` (/connector/me) names a made-up
-//    account for it, and the link (/connector) goes to
-//  - the real brain from the package under test (`10and2 brain run`), which accepts that credential and no other.
+//    account for it, `check` reports a fresh computer with no projects, and the link (/connector) goes to
+//  - the real brain from the package under test (`10and2 brain run`), which accepts that credential and no other;
+//  - Lovable's MCP server at https://mcp.lovable.dev, as far as signing in to it (builders/oauth.ts): it names itself as
+//    its authorization server, registers any client, approves at once (the browser is scenario.sh's stub `xdg-open`)
+//    and hands out tokens for a code whose PKCE verifier matches. It serves no projects.
 // It writes /run/standin/ready once all three answer. Nothing calls a model: the brain's AI address is a closed port.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -61,11 +64,14 @@ spawn(process.execPath, ["/opt/brain/package/bin/10and2.js", "brain", "run"], {
 // --- the cloud's pairing, and the link passed through to the brain ---
 const HOST = "10and2.selfdep.com";
 mkdirSync("/etc/10and2-test", { recursive: true });
+const LOVABLE = "mcp.lovable.dev";
 execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-subj", `/CN=${HOST}`,
-  "-addext", `subjectAltName=DNS:${HOST}`, "-keyout", `${RUN}/key.pem`, "-out", "/etc/10and2-test/ca.pem"], { stdio: "ignore" });
-const body = (req) => new Promise((resolve) => { let s = ""; req.on("data", (d) => (s += d)); req.on("end", () => { try { resolve(JSON.parse(s || "{}")); } catch { resolve({}); } }); });
+  "-addext", `subjectAltName=DNS:${HOST},DNS:${LOVABLE}`, "-keyout", `${RUN}/key.pem`, "-out", "/etc/10and2-test/ca.pem"], { stdio: "ignore" });
+const text = (req) => new Promise((resolve) => { let s = ""; req.on("data", (d) => (s += d)); req.on("end", () => resolve(s)); });
+const body = async (req) => { try { return JSON.parse((await text(req)) || "{}"); } catch { return {}; } };
 const cloud = https({ key: readFileSync(`${RUN}/key.pem`), cert: readFileSync("/etc/10and2-test/ca.pem") }, async (req, res) => {
   const json = (status, b) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(b));
+  if (req.headers.host?.split(":")[0] === LOVABLE) return lovable(req, res, json);
   if (req.method === "POST" && req.url === "/connector/pair") {
     const m = await body(req);
     log(`cloud: pair ${m.name} (${m.platform})`);
@@ -77,6 +83,11 @@ const cloud = https({ key: readFileSync(`${RUN}/key.pem`), cert: readFileSync("/
     log(`cloud: me${ok ? "" : " (wrong credential)"}`);
     return ok ? json(200, { email: "driver@example.com", machine: "installtest" }) : json(401, { error: "sign_in" });
   }
+  if (req.method === "POST" && req.url === "/connector/check") {
+    const ok = req.headers.authorization === `Bearer ${credential}`;
+    log(`cloud: check${ok ? "" : " (wrong credential)"}`);
+    return ok ? json(200, { machine: "installtest", setup: "no_projects" }) : json(401, { code: "sign_in" });
+  }
   if (req.method === "POST" && req.url === "/connector/revoke") {
     const ok = req.headers.authorization === `Bearer ${credential}`;
     log(`cloud: revoke${ok ? "" : " (wrong credential)"}`);
@@ -84,6 +95,51 @@ const cloud = https({ key: readFileSync(`${RUN}/key.pem`), cert: readFileSync("/
   }
   json(404, { error: "not found" });
 });
+
+// --- Lovable's sign-in ---
+const ORIGIN = `https://${LOVABLE}`;
+const lovableClient = "installtest-client", lovableAccess = randomBytes(24).toString("base64url");
+const codes = new Map(); // code → its PKCE challenge
+async function lovable(req, res, json) {
+  const url = new URL(req.url, ORIGIN);
+  if (url.pathname === "/.well-known/oauth-protected-resource") return json(200, { resource: ORIGIN, authorization_servers: [ORIGIN] });
+  if (url.pathname === "/.well-known/oauth-authorization-server") return json(200, {
+    issuer: ORIGIN, authorization_endpoint: `${ORIGIN}/authorize`, token_endpoint: `${ORIGIN}/token`,
+    registration_endpoint: `${ORIGIN}/register`, revocation_endpoint: `${ORIGIN}/revoke`,
+  });
+  if (req.method === "POST" && url.pathname === "/register") {
+    const m = await body(req);
+    log(`lovable: register ${m.client_name}`);
+    return json(201, { client_id: lovableClient, redirect_uris: m.redirect_uris });
+  }
+  if (req.method === "GET" && url.pathname === "/authorize") {
+    const q = url.searchParams, redirect = q.get("redirect_uri") ?? "";
+    const fine = q.get("client_id") === lovableClient && q.get("code_challenge_method") === "S256" && /^http:\/\/127\.0\.0\.1:\d+\/callback$/.test(redirect);
+    log(`lovable: authorize${fine ? "" : " (refused)"}`);
+    if (!fine) return json(400, { error: "invalid_request" });
+    const code = randomBytes(12).toString("base64url");
+    codes.set(code, q.get("code_challenge"));
+    const to = new URL(redirect);
+    to.searchParams.set("code", code);
+    to.searchParams.set("state", q.get("state") ?? "");
+    return res.writeHead(302, { location: to.href }).end();
+  }
+  if (req.method === "POST" && url.pathname === "/token") {
+    const f = new URLSearchParams(await text(req));
+    const challenge = codes.get(f.get("code") ?? "");
+    const fine = f.get("grant_type") === "authorization_code" && !!challenge && createHash("sha256").update(f.get("code_verifier") ?? "").digest("base64url") === challenge;
+    log(`lovable: token${fine ? "" : " (refused)"}`);
+    if (!fine) return json(400, { error: "invalid_grant" });
+    codes.delete(f.get("code"));
+    return json(200, { access_token: lovableAccess, refresh_token: randomBytes(24).toString("base64url"), token_type: "Bearer", expires_in: 3600 });
+  }
+  if (req.method === "POST" && url.pathname === "/revoke") { await text(req); log("lovable: revoke"); return res.writeHead(200).end(); }
+  // The MCP endpoint itself: nobody is signed in to it here, so every call is told where to sign in.
+  await text(req);
+  res.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource"`, "content-type": "application/json" })
+    .end(JSON.stringify({ error: "invalid_token" }));
+}
+
 cloud.on("upgrade", (req, socket, head) => {
   if (!req.url.startsWith("/connector")) return socket.destroy();
   log(`cloud: link from ${req.headers["user-agent"] ?? "the connector"}`);

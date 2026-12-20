@@ -54,7 +54,9 @@
 import { firewallOf, letsThrough } from "./modes.ts";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Adapter, Checks, Link, Report, WorkItem } from "./adapter.ts";
+import type { Adapter, Checks, CliSignal, Link, Report, WorkItem } from "./adapter.ts";
+import type { Briefing } from "./briefing.ts";
+import { pauseAgentRing } from "./agent-ring.ts";
 import { STALE_MS } from "./connector-client.ts";
 import type { Track } from "./analytics.ts";
 import { followNewOf, notifyOf, tellsQuestions, tellsReplies, type ThreadNotify } from "./follow.ts";
@@ -65,7 +67,7 @@ import { privacyOf } from "./privacy.ts";
 import { RUN_ENDS_MS } from "./reads.ts";
 import { cantSeeTests, green, passOver, passReplied, red, testsFirst, testsOf, testsTitle, tooOldForTests } from "./receipts.ts";
 import { answeredOf, askShown, awayNoteOf, backNoteOf, briefNoteOf, holdEndNoteOf, idleNoteOf, judgedNoteOf, wroteIn, BATCH_GAP_MS, BATCH_WINDOW_MS, batched, callBackWords, collapseOf, CONNECTING_MS, dueNow, dueOf, endsAsking, GRACE_MS, heldAsk, KEPT_MS, MISSED_MS, missedNoteOf, NEWS_MS, noteOf, offlineMissedOf, offlineNoteOf, openingOf, reach, replyNoteOf, ruleCollapse, standingNow, waitingCaller, whyOf, WROTE_RULE, type AlertPhone, type Delivery, type Duty, type News, type Note, type NoteSend, type ReachOut, type Situation, type Standing } from "./reach.ts";
-import { callerOf, ringingNews, rings, type RingChannel, type Ringer } from "./ring.ts";
+import { callerOf, phoneZoneIn, ringingNews, rings, type RingChannel, type Ringer } from "./ring.ts";
 import { AWAY_PREFIX, AWAY_SAID, awayRule, everyRule, FOLLOWING, FOLLOWING_SAID, followRule, headOf, ROLLBACK_MARK, validAway, validEvery, validFollow, type AwayRule, type EveryRule, type FollowRule, type Joined } from "./rules.ts";
 import type { Seen, Store } from "./store.ts";
 import { backoffAfter, describe, mapLimit, realClock, Stuck, type Clock, type Timer } from "./util.ts";
@@ -206,7 +208,7 @@ export type Watching = {
  * What the sheet sets (`PUT /api/rules/:id`, `POST /api/rules`; Fable's topic 3): each part only when given. `notBefore`:
  * an instant, or null for any time; `forMs`: how long from now it watches (one of the sheet's lengths).
  */
-export type Choices = { when?: When; notBefore?: number | null; then?: Then; forMs?: number };
+export type Choices = { when?: When | "declared_done"; notBefore?: number | null; then?: Then; forMs?: number };
 
 /** The card of a watch read back in a call and waiting for its yes (stage 5): beside `pending` in the call's snapshot. */
 export type DraftCard = Card & { form: Form };
@@ -829,6 +831,8 @@ export class Engine implements RingChannel {
    */
   private movedOn(keys: Map<string, string | null>, now: number) {
     for (const r of this.d.store.reachOuts()) {
+      // CLI `10and2 ask` reach-outs manage their own lifecycle via SignalRouter / cancelCliSignal.
+      if (r.key.startsWith("sig:")) continue;
       if (r.kind !== "question" || keys.get(r.news.itemId) === r.key) continue;
       // Missing from the list, it's gone only if its computer is connected (deleted or archived there); one whose
       // computer isn't (asleep, offline, not heard from since a restart) may still be asking: its news is kept.
@@ -1317,7 +1321,7 @@ export class Engine implements RingChannel {
 
   /** The zone the phone last sent, if it sent a valid one: a time of day is read there, and with none isn't guessed. */
   phoneZone(): string | null {
-    return validZone(this.d.ringer?.record()?.tz) ?? null;
+    return this.d.ringer ? this.d.ringer.zone() : phoneZoneIn(this.d.store);
   }
 
   /**
@@ -1501,6 +1505,10 @@ export class Engine implements RingChannel {
       await this.missedOffline(offline, now);
       rs = rs.filter((r) => r.kind !== "offline");
       if (!rs.length) return;
+    }
+    // Agent-timed missed rings trip the separate brain-side agent-ring pause (never touching ordinary Ring Me Back pause).
+    if (rs.some((r) => r.ringOrigin === "agent" || r.key.startsWith("sig:"))) {
+      pauseAgentRing(this.d.store, now);
     }
     // Its questions read first (once each): one thread's words and buttons; of several, which ask and which wait for an
     // OK, and the words of the one asking (reach.ts `missedNoteOf`).
@@ -2341,10 +2349,10 @@ export class Engine implements RingChannel {
    * The untold news a call-back opens with (`POST /api/session {mode: "callback"}`): `key`'s first, then every other
    * untold reach-out, each question only while it's still asked (an answer at the computer meanwhile drops it, and the
    * call-back opens with nothing stale). Null when `key` isn't untold news any more. Without a key (a ring answered, by
-   * its conversation), all of it.
+   * its conversation), all of it. Answer passes its live item list so report reads validate against the same snapshot.
    */
-  async callBack(key: string | null): Promise<ReachOut[] | null> {
-    const items = await this.d.adapter.list().catch(() => null);
+  async callBack(key: string | null, snapshot?: WorkItem[] | null): Promise<ReachOut[] | null> {
+    const items = snapshot === undefined ? await this.d.adapter.list().catch(() => null) : snapshot;
     if (items) this.see(items, this.clock.now());
     this.expire(this.clock.now());
     // A briefing's (stage 3.8) isn't a call's news: its notification is all of it.
@@ -2535,6 +2543,8 @@ export class Engine implements RingChannel {
           ? timeWatchingOf(handles, m?.deadline !== undefined ? "deadline" : "check", phoneZone ? clock(time, phoneZone, now) : null, doing, from)
           : m && (m.only || m.tests || (m.until === "all" && w.items.length > 1))
           ? watchingOf(handles, { all: m.until === "all", only: m.only ?? null, tests: !!m.tests }, doing, from)
+          : m?.declaredDone
+          ? `${ring ? "Calling" : tells ? "Telling" : "Watching"} you when ${w.handle} says it's done${from ? `, from ${from}` : ""}`
           : ring || tells ? `${ring ? "Calling" : "Telling"} you when ${w.handle} ${verb}${from ? `, from ${from}` : ""}` : `Watching ${w.handle} for your next call`;
       };
       const said = sentence(shownClock);
@@ -2548,7 +2558,7 @@ export class Engine implements RingChannel {
         : used >= limit.perDay ? WATCHING_NOTE.used : undefined;
       // Waiting for all: how many are done, once one is (Fable, topic 8), before the level's note.
       const done = m?.until === "all" && w.items.length > 1 ? w.items.filter((i) => {
-        const o = settle(i, this.items.get(i.itemId), w.startedAt, now, head.lifetime);
+        const o = settle(i, this.items.get(i.itemId), w.startedAt, now, head.lifetime, !!m?.declaredDone, this.d.waits.declaredAt(i.itemId));
         return this.items.has(i.itemId) && (o === "finished" || o === "failed");
       }).length : 0;
       // Its threads' computer offline, until it's back (stage 3.7; Fable, topics 8 and 11): "Quartz is offline".
@@ -3139,6 +3149,8 @@ export class Engine implements RingChannel {
       const refused = this.testsRefused(t.item, t.handle);
       if (refused) return { line: refused };
       mode.tests = true;
+    } else if (c.when === "declared_done") {
+      mode.declaredDone = true;
     } else if (c.when === "fails" || c.when === "trouble") mode.only = c.when === "fails" ? "failed" : "trouble";
     // A notification asked for with Notifications off would reach nothing, though a call could (the second review of
     // stage 5): nothing is made, and the line names the switch that's off. It's the one way a new watch can't reach the
@@ -6004,7 +6016,7 @@ export class Engine implements RingChannel {
           return false;
         }
         if (!this.d.store.attemptDelivery({ key: r.key, channel: "ring", state: "sending", at })) return false;
-        if (duty) this.d.store.saveReachOut({ ...fresh, duties: [...fresh.duties, duty] });
+        this.d.store.saveReachOut({ ...fresh, ringOrigin: "rule", ...(duty ? { duties: [...fresh.duties, duty] } : {}) });
         return true;
       }).map((r) => r.key);
     });
@@ -6021,7 +6033,7 @@ export class Engine implements RingChannel {
     const one = ringing.length === 1 ? ringing[0] : null;
     const who = one && names ? one.news.handle : "A thread";
     const caller = !one ? `${ringing.length} threads want you` : one.kind === "held" ? waitingCaller(one.news.handle, names) : one.kind === "question" ? `${who} asks something` : one.tests && (one.tests.state === "failed" || one.tests.state === "build") ? testsTitle(names ? one.news.handle : null, one.tests) : one.kind === "reply" && !one.news.status && one.duties.some((d) => d.rule.startsWith(AUTO_PREFIX)) ? `${who} replied` : `${who} failed`;
-    const result = await this.d.ringer!.call({ reachOut: keys[0] }, caller);
+    const result = await this.d.ringer!.call({ reachOut: keys[0] }, caller, { connectOnAnswer: true });
     this.d.log(`engine: rang for your rule: ${result}`);
     this.rang(keys, result, this.clock.now());
   }
@@ -6247,6 +6259,146 @@ export class Engine implements RingChannel {
     this.timer = null;
   }
 
+  /** Whether any hold-back (Quiet, Focus, Car, or Night line) currently blocks non-override rings. */
+  isOutsideHours(now = this.clock.now()): boolean {
+    return this.holdNow(now).by !== null;
+  }
+
+  /** Whether the user has an approved standing call rule whose trigger & scope match this CLI signal (docs/launch/agent-cli.md §5). */
+  hasAgentRingRule(signal: CliSignal, fullItemId?: string): boolean {
+    const lines = this.lineRules();
+    const item = fullItemId ? this.items.get(fullItemId) : undefined;
+    const stars = this.d.store.stars();
+    const matchesCallScope = (r: LineRule) => {
+      if (item) return this.inScope(r, item, stars) && this.lineCallsFor(r, item);
+      // Standalone scripts or unresolved threads can ONLY match an unscoped ("any") rule, never a followed-only or project-scoped one.
+      const scope = r.params.scope ?? (r.example === 12 ? { followed: true as const } : { any: true as const });
+      return "any" in scope;
+    };
+    if (signal.verb === "ask") {
+      return lines.some((r) => r.example === 11 && this.consentOf(r).call && matchesCallScope(r));
+    }
+    if (signal.verb === "done") {
+      // Never let a question-escalation or out-of-scope/ambiguous-project failure rule authorize `done --call`:
+      // only an actual failed/stopped thread strictly inside an approved Example 12 rule's scope matches;
+      // otherwise `done --call` requires an explicit Option A watch.
+      if (item && (item.status === "failed" || item.status === "cancelled")) {
+        return lines.some((r) => r.example === 12 && this.consentOf(r).call && this.inScope(r, item, stars) && this.lineCallsFor(r, item));
+      }
+      return false;
+    }
+    return false;
+  }
+
+  /** Whether the account's phone and plan limits currently allow an agent-timed ring. */
+  canAgentRing(now = this.clock.now()): boolean {
+    const limit = this.limits().ring;
+    return !!this.d.ringer?.canRing() && (limit === true || this.ringsToday(now) < limit.perDay);
+  }
+
+  /**
+   * Persists a real `ReachOut` for a CLI signal (`sig:<id>`) and delivers it through the engine's real ring or
+   * notification pipeline (honoring Privacy, quietening, plan limits, and missed-ring tracking). Returns the actual
+   * delivered channel so the connector never receives a false receipt.
+   */
+  async deliverCliSignal(opts: {
+    signal: CliSignal;
+    itemId: string;
+    handle: string;
+    machine: string;
+    wantRing: boolean;
+    inCall: boolean;
+    now?: number;
+  }): Promise<{ channel: "call" | "ring" | "notification" | "kept"; rang: boolean; quiet: boolean }> {
+    const now = opts.now ?? this.clock.now();
+    const { signal, itemId, handle, machine } = opts;
+    const key = `sig:${signal.id}`;
+    const isAsk = signal.verb === "ask";
+    const privacy = privacyOf(this.d.store);
+    const quiet = this.holdNow(now).quiet !== null || this.holdNow(now).night !== null;
+
+    const existing = this.d.store.reachOut(key);
+    const reachOut: ReachOut = existing ?? {
+      v: 1,
+      key,
+      at: now,
+      kind: isAsk ? "question" : "reply",
+      news: {
+        itemId,
+        handle,
+        machine,
+        ...(isAsk ? { question: { id: signal.id, kind: "input" as const } } : {}),
+        seen: { runAt: now, question: isAsk ? signal.id : null },
+      },
+      duties: [{ rule: "R-agent-cli", via: "rule", ring: opts.wantRing, tell: true, urgency: isAsk || opts.wantRing ? "urgent" : "normal", from: now, ...(opts.wantRing ? { calls: true as const } : {}) }],
+      asked: true,
+      ...(isAsk ? { ask: signal.text, ...(signal.choices?.length ? { choices: signal.choices } : {}) } : { words: signal.text }),
+      state: "untold",
+      keepUntil: now + NEWS_MS,
+      ringOrigin: "agent",
+    };
+    if (!existing) this.d.store.saveReachOut(reachOut);
+
+    // 1. Live call: tell directly in the call if active.
+    if (opts.inCall) {
+      this.d.store.attemptDelivery({ key, channel: "call", state: "accepted", at: now });
+      return { channel: "call", rang: false, quiet: false };
+    }
+
+    // 2. Ring (only when explicitly requested & authorized; always connectOnAnswer = true so missed rings cost nothing).
+    if (opts.wantRing && this.d.ringer?.canRing()) {
+      const claimed = this.d.store.attemptDelivery({ key, channel: "ring", state: "sending", at: now });
+      if (claimed) {
+        this.flying.add(`ring\n${key}`);
+        const who = privacy.names ? handle : "An agent";
+        const caller = isAsk ? `${who} asks` : `${who} is done`;
+        const result = await this.d.ringer.call({ reachOut: key }, caller, { connectOnAnswer: true });
+        this.rang([key], result, this.clock.now());
+        if (result === "sent") {
+          return { channel: "ring", rang: true, quiet: false };
+        }
+      }
+    }
+
+    // 3. Notification (honors alertPhone, Notifications toggle, Privacy names/asks, and hold-back quietening).
+    const phone = this.alertPhone();
+    if (this.notifies() && phone && this.d.notify) {
+      const note = noteOf(reachOut, {
+        ...privacy,
+        answers: this.limits().answerFromNotification,
+        writes: this.writes(),
+        busy: false,
+      });
+      if (this.d.store.attemptDelivery({ key, channel: "notification", state: "sending", at: now })) {
+        this.flying.add(`notification\n${key}`);
+        await this.sent([key], phone, note, now);
+        const del = this.d.store.deliveries(key).find((d) => d.channel === "notification");
+        if (del && (del.state === "accepted" || del.state === "unknown")) {
+          return { channel: "notification", rang: false, quiet };
+        }
+      }
+    }
+
+    // 4. Honest fallback: kept in store for the next call (`openingNews`), never claiming a push went.
+    this.d.store.attemptDelivery({ key, channel: "kept", state: "accepted", at: now });
+    return { channel: "kept", rang: false, quiet: false };
+  }
+
+  /** Marks a CLI signal's `ReachOut` as answered or cancelled and withdraws/replaces any active notification. */
+  async cancelCliSignal(signalId: string, by: "answered" | "cancelled", now = this.clock.now()): Promise<void> {
+    const key = `sig:${signalId}`;
+    const r = this.d.store.reachOut(key);
+    if (!r) return;
+    if (r.state === "untold") {
+      this.d.store.saveReachOut({ ...r, state: by === "answered" ? "told" : "dropped" });
+    }
+    if (r.tapped || r.grouped) return;
+    const sent = this.d.store.deliveries(key);
+    if (sent.some((d) => d.channel === "notification" && (d.state === "accepted" || d.state === "unknown")) && !sent.some((d) => d.channel === "answered" || d.channel === "removal")) {
+      await this.replace(r, now);
+    }
+  }
+
   /** Deliveries, for tests and History. */
   deliveries(key?: string): Delivery[] {
     return this.d.store.deliveries(key);
@@ -6305,13 +6457,14 @@ function standingOf(r: Wait["replies"][number]): Standing {
  * read now (its card made if it's behind: one classifier call, background spend inside the account's limit). Either is
  * shown only masked and naming no provider (reach.ts `askShown`).
  */
-export function questionReader(briefing: { refresh(ids?: string[], summarize?: boolean): Promise<void> }, adapter: Pick<Adapter, "report">, store: Pick<Store, "cards">) {
+export function questionReader(briefing: Pick<Briefing, "needsYou">, adapter: Pick<Adapter, "report">) {
   return async (itemId: string): Promise<{ ask: string | null; choices: string[] | null }> => {
     const rep = await adapter.report(itemId).catch(() => null);
     const own = heldAsk(rep?.question, rep?.choices);
     if (own) return { ask: own, choices: rep!.choices! };
-    await briefing.refresh([itemId], true).catch(() => {});
-    const card = store.cards().find((c) => c.itemId === itemId);
-    return { ask: card?.ask ?? null, choices: rep?.choices ?? null };
+    // A saved card can ask an older question after a failed read. Check this thread alone, within budget.
+    const checked = await briefing.needsYou(itemId).catch(() => null);
+    const ask = checked?.yes ? checked.reason : null;
+    return { ask, choices: ask ? rep?.choices ?? null : null };
   };
 }

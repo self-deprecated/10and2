@@ -1,9 +1,10 @@
 // The connector's local policy: which folders Driver may see on this machine, which actions it may take, and the most
 // a launch may run with. It lives here and is enforced here, so a brain that asks for more (or a compromised one)
 // gets refused. Nothing in it ever leaves the machine.
-import { readFileSync, realpathSync, lstatSync } from "node:fs";
+import { readFileSync, readlinkSync, realpathSync, lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep, dirname, basename } from "node:path";
+import { windowsFolders } from "./windows-folders.ts";
 import type { ActionKind, LaunchProfile } from "./contract.ts";
 import { configDirectory } from "./paths.ts";
 import type { CheckKind, OwnChecks } from "./checks.ts";
@@ -26,6 +27,12 @@ export type Agent = (typeof AGENTS)[number];
 export const DOCUMENT_MODES = ["off", "project", "all"] as const;
 export type DocumentAccess = (typeof DOCUMENT_MODES)[number];
 /**
+ * Local lower-only ceiling for agent CLI signals (`10and2 ask|tell|done`, docs/launch/agent-cli.md §1):
+ * can only restrict what this machine sends; ring authority always lives in the brain.
+ */
+export const REACH_MODES = ["off", "notify", "ask", "call"] as const;
+export type ReachAccess = (typeof REACH_MODES)[number];
+/**
  * What one agent may do, narrower than the machine's own: an agent's entry in `agents` may switch off steering or
  * answering, keep fewer actions, or lower the ceiling. It never grants more than the top level.
  */
@@ -34,8 +41,15 @@ export type Limit = { steer?: boolean; answer?: boolean; actions?: ActionKind[];
 export type Policy = {
   /** The brain's connector endpoint: `wss://…/connector`. */
   brain: string;
+  /** Seconds between local checks for changes no work system announced. */
+  pollSeconds?: number;
   /** Folders whose work Driver may see, or "*" for everything. A project or session is visible when its folder is one of these or inside one. */
   projects: string[] | "*";
+  /**
+   * Project folders explicitly registered with `10and2 project add` so brand-new or empty folders appear under New
+   * thread on the phone before any agent session has run there. Still subject to `projects` visibility.
+   */
+  registeredProjects?: string[];
   /**
    * Folders listed in `projects` that couldn't be resolved (a dangling link, an unmounted drive, one it may not read):
    * left out, and said, rather than stopping the connector. Every listed one gone: it sees no projects.
@@ -43,6 +57,8 @@ export type Policy = {
   unresolved?: string[];
   /** What Driver may do. Empty: read only. */
   actions: ActionKind[];
+  /** A ceiling can withhold an implicit action (e.g. stop) while still allowing its parent (follow_up). */
+  deniedImplied?: ActionKind[];
   /** The most any launch may run with, whatever profile the brain names. */
   maxRuntimeMode: RuntimeMode;
   /** Whether Claude Code sessions are read here. */
@@ -93,13 +109,23 @@ export type Policy = {
    * Commands that wait (docs/launch/engine.md §11 stage 4; Fable's 4-H1): the commands held until the user lets them run
    * from the phone when an agent runs one, as shell globs (`*` any text, `?` one character) over each command a Bash
    * call runs (guard.ts `guarded`). Claude Code's hook (claude/hooks.ts), so Claude Code's sessions and T3 Code's Claude
-   * threads. Set only here, at the computer (`10and2 agents`): never sent to the brain, and the brain can't change it.
+   * threads. The local list never leaves this computer. An organization can add holds, never remove them.
    * Empty (or absent, in a policy made by hand) when the file has none: nothing is held until its owner chooses.
    */
   guard?: string[];
   /** Whether linked prose documents may be served to the brain (opt-in; absent: "off"). */
   documents?: DocumentAccess;
+  /** Lower-only local ceiling for agent CLI signals (absent: "call", brain still gates all rings). */
+  reach?: ReachAccess;
 };
+
+export const reachOf = (policy: Pick<Policy, "reach">): ReachAccess => policy.reach ?? "call";
+
+export const DEFAULT_POLL_SECONDS = 30;
+// Node turns a delay above the signed 32-bit millisecond limit into a one-millisecond timer.
+export const MAX_POLL_SECONDS = Math.floor(0x7fff_ffff / 1000);
+export const validPollSeconds = (n: unknown): n is number =>
+  typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= MAX_POLL_SECONDS;
 
 /** What schedules set up for later may do here: nothing, send messages, or send messages and start threads. */
 export const RULES = ["off", "send", "start"] as const;
@@ -131,6 +157,15 @@ export function guardOf(v: unknown): string[] | null {
  * fails closed (then the connector refuses to start too, and says why).
  */
 export function readGuard(path = defaultPolicyPath(), missing: string[] | null = []): string[] | null {
+  const local = guardFile(path, missing);
+  const extra = guardFile(orgGuardPath(path), []);
+  return local && extra ? [...new Set([...local, ...extra])] : null;
+}
+
+// Claude runs the hook in a separate process. Keep only the extra globs beside
+// the local settings so an offline hook still holds the last required commands.
+export const orgGuardPath = (path = defaultPolicyPath()) => path + ".org-guard";
+function guardFile(path: string, missing: string[] | null): string[] | null {
   let text: string;
   try { text = readFileSync(path, "utf8"); } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? missing : null; }
   try {
@@ -143,7 +178,12 @@ export function defaultPolicyPath(env: NodeJS.ProcessEnv = process.env): string 
   return join(configDirectory(env), "connector.json");
 }
 
-const expand = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\")) ? `${homedir()}${sep}${p.slice(2)}` : p);
+export const expandPath = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\")) ? `${homedir()}${sep}${p.slice(2)}` : p);
+const expand = expandPath;
+
+// Linux can resolve a whole path in libc. A .. always needs the system resolver because
+// Node would collapse it before following links. Use the same rule for batched reads.
+const needsNative = (path: string) => process.platform === "linux" || /(^|[\\/])\.\.([\\/]|$)/.test(path);
 
 /**
  * Resolve missing tails through the nearest existing ancestor, without hiding symlinks or access errors. A `..` is left
@@ -155,15 +195,22 @@ function real(p: string): string | null {
   let ancestor = isAbsolute(full) ? full : resolve(full);
   const tail: string[] = [];
   for (;;) {
-    // Node's own realpath collapses a `..` before it looks; the system's follows the links first.
-    try { return tail.includes("..") ? null : join((/(^|[\\/])\.\.([\\/]|$)/.test(ancestor) ? realpathSync.native : realpathSync)(ancestor), ...tail); }
-    catch (e) {
+    const realpath = needsNative(ancestor) ? realpathSync.native : realpathSync;
+    try {
+      if (tail.includes("..")) return null;
+      const path = realpath(ancestor);
+      if (!tail.length) return path;
+      // Windows reports ENOENT even for a missing child of an ordinary file.
+      return statSync(path).isDirectory() ? join(path, ...tail) : null;
+    } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") return null;
-      // A dangling symlink exists but cannot be resolved; walking past it would grant its lexical path.
-      try { lstatSync(ancestor); return null; }
-      catch (statError) { if ((statError as NodeJS.ErrnoException).code !== "ENOENT") return null; }
       const parent = dirname(ancestor);
       if (parent === ancestor) return null;
+      // A dangling symlink exists but cannot be resolved; walking past it would grant its lexical path.
+      // On POSIX a trailing slash would make even lstat follow the link.
+      const entry = process.platform === "win32" ? ancestor : ancestor.replace(/\/+$/, "");
+      try { lstatSync(entry); return null; }
+      catch (statError) { if ((statError as NodeJS.ErrnoException).code !== "ENOENT") return null; }
       tail.unshift(basename(ancestor)); ancestor = parent;
     }
   }
@@ -186,6 +233,8 @@ export function parsePolicy(text: string): Policy {
   if (endpoint.username || endpoint.password) throw bad("brain must not contain user-info");
   // Plain ws only to this machine: anything else would send the token and every thread in the clear.
   if (endpoint.protocol === "ws:" && !["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)) throw bad("brain must use wss:// unless it's on this machine");
+  const { pollSeconds = DEFAULT_POLL_SECONDS } = raw;
+  if (!validPollSeconds(pollSeconds)) throw bad(`pollSeconds must be a whole number of seconds from 1 to ${MAX_POLL_SECONDS}`);
   let projects: Policy["projects"] = [];
   const unresolved: string[] = [];
   if (raw.projects === "*") projects = "*";
@@ -199,6 +248,25 @@ export function parsePolicy(text: string): Policy {
       if (root === null) unresolved.push(p);
       return root;
     }).filter((root: string | null): root is string => root !== null);
+  }
+  let registeredProjects: string[] | undefined;
+  if (raw.registeredProjects !== undefined) {
+    if (!Array.isArray(raw.registeredProjects) || raw.registeredProjects.some((p: unknown) => typeof p !== "string" || !p.trim())) {
+      throw bad("registeredProjects must be a list of folders");
+    }
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const p of raw.registeredProjects as string[]) {
+      if (!isAbsolute(expand(p))) throw bad(`registered project folder "${p}" must be absolute (or start with ~${sep})`);
+      if (process.platform === "win32" && !/^([A-Za-z]:[\\/]|[\\/]{2})/.test(expand(p))) throw bad(`registered project folder "${p}" must start with a drive, such as C:\\`);
+      const root = real(p);
+      if (root === null) continue;
+      const key = process.platform === "win32" ? root.toLowerCase() : root;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(root);
+    }
+    if (list.length) registeredProjects = list;
   }
   const actions = raw.actions ?? [];
   if (!Array.isArray(actions) || actions.some((a: unknown) => !ACTIONS.includes(a as ActionKind))) throw bad(`actions must be a list of ${ACTIONS.join(", ")}`);
@@ -257,8 +325,11 @@ export function parsePolicy(text: string): Policy {
   const rawDocs = raw.documents === undefined || raw.documents === false ? "off" : raw.documents;
   if (!DOCUMENT_MODES.includes(rawDocs)) throw bad(`documents must be one of ${DOCUMENT_MODES.join(", ")}`);
   const documents = rawDocs as DocumentAccess;
-  return { brain: raw.brain, projects, actions: [...new Set(actions as ActionKind[])], maxRuntimeMode, ...on,
-    steer: raw.steer ?? true, answer: raw.answer ?? true, limits, worktreeBase, ...(checks ? { checks } : {}), rules, guard, documents, ...(unresolved.length ? { unresolved } : {}) };
+  const rawReach = raw.reach === undefined ? "call" : raw.reach;
+  if (!REACH_MODES.includes(rawReach)) throw bad(`reach must be one of ${REACH_MODES.join(", ")}`);
+  const reach = rawReach as ReachAccess;
+  return { brain: raw.brain, pollSeconds, projects, ...(registeredProjects ? { registeredProjects } : {}), actions: [...new Set(actions as ActionKind[])], maxRuntimeMode, ...on,
+    steer: raw.steer ?? true, answer: raw.answer ?? true, limits, worktreeBase, ...(checks ? { checks } : {}), rules, guard, documents, reach, ...(unresolved.length ? { unresolved } : {}) };
 }
 
 export function loadPolicy(path = defaultPolicyPath()): Policy {
@@ -275,17 +346,170 @@ export function readSettings(path: string): string {
   return text.replace(/^﻿/, "");
 }
 
+/** A check may be shared by the synchronous parts of one view. Always start fresh on the next read. */
+export type ProjectCheck = {
+  (policy: Policy, root: string): boolean;
+  /** A synchronous read of project visibility. May run again if a shared parent moved. */
+  batch?: <T>(read: (check: ProjectCheck) => T) => T;
+};
+
+/** With every project allowed we only need to know whether the path resolves. A deleted
+ * checkout is still visible, but an unresolved link or a file in its ancestry isn't. */
+function resolves(folder: string): boolean {
+  if (isAbsolute(folder)) {
+    try {
+      const probe = { throwIfNoEntry: false } as const;
+      if (statSync(folder, probe)) return true;
+      // Leave .., trailing separators and other non-normal paths to the full resolver.
+      if (resolve(folder) === folder) {
+        while (!lstatSync(folder, probe)) {
+          const parent = dirname(folder);
+          if (parent === folder) return false;
+          folder = parent;
+          const st = statSync(folder, probe);
+          if (st) return st.isDirectory();
+        }
+        return false; // lstat found an entry stat couldn't follow.
+      }
+    } catch { return false; }
+  }
+  return real(folder) !== null;
+}
+
 /**
  * Whether work in this folder may be seen (and so acted on). Resolution errors never grant visibility. Windows' folders
  * ignore case (`c:\users\me` is `C:\Users\Me`), and agents there record whichever the user typed, so it's ignored here too.
  */
 export function visible(policy: Policy, folder: string | null | undefined, platform: NodeJS.Platform = process.platform): boolean {
+  return permittedFolder(policy.projects, folder, platform);
+}
+
+function permittedFolder(roots: Policy["projects"], folder: string | null | undefined, platform: NodeJS.Platform, parents?: Parents) {
   if (!folder) return false;
-  const p = real(folder);
+  if (roots === "*") return resolves(folder);
+  const p = (parents && sibling(folder, parents)) ?? real(folder);
   if (p === null) return false;
-  if (policy.projects === "*") return true;
-  const key = (s: string) => platform === "win32" ? s.toLowerCase() : s;
-  return policy.projects.some((root) => key(p) === key(root) || key(p).startsWith(key(root.endsWith(sep) ? root : root + sep)));
+  return roots.some((root) => inside(p, root, platform));
+}
+
+// Checkouts often live in separate team folders under one directory. Share the two
+// nearest levels, or each ordinary prefix on local NTFS. A link in a parent always
+// takes Node's full resolution. Recheck shared paths before returning any result.
+class Parents {
+  readonly windows = windowsFolders();
+  private readonly paths = new Map<string, { path: string; shared: boolean }>();
+  tryLink?: boolean;
+
+  resolve(dir: string, sharePrefix = true): string {
+    const known = this.paths.get(dir);
+    if (known) { known.shared = true; return known.path; }
+    let path: string | undefined;
+    const prefix = dirname(dir);
+    if (prefix !== dir && (sharePrefix || this.windows)) {
+      const base = this.resolve(prefix, false);
+      const child = base === prefix ? dir : join(base, basename(dir));
+      if (this.windows) {
+        if ((base === prefix || this.windows.supports(child)) && this.windows.inspect(child) === "") path = child;
+      } else if (lstatSync(child).isDirectory()) path = child;
+    }
+    path ??= realpathSync(dir);
+    this.paths.set(dir, { path, shared: false });
+    return path;
+  }
+
+  unchanged(): boolean {
+    const fresh = new Parents();
+    try {
+      for (const [dir, parent] of this.paths) {
+        if (!parent.shared) continue;
+        if (fresh.windows && !fresh.windows.supports(dir)) return false;
+        if (fresh.resolve(dir) !== parent.path) return false;
+      }
+      return true;
+    } catch { return false; }
+  }
+}
+
+/**
+ * Node walks every path component on Windows and macOS. For siblings, resolve the common
+ * directory once and inspect each leaf there, just as realpath would. For an absolute link
+ * check the target too. Unusual paths, chained links and errors use the full resolver.
+ */
+function sibling(folder: string, parents: Parents, follow = true): string | undefined {
+  if (!isAbsolute(folder) || needsNative(folder) || folder !== resolve(folder) || (process.platform === "win32" && !/^[a-z]:\\/i.test(folder))) return;
+  const { windows } = parents;
+  if (windows && !windows.supports(folder)) return;
+  const dir = dirname(folder);
+  if (dir === folder) return;
+  try {
+    const parent = parents.resolve(dir);
+    const path = dir === parent ? folder : join(parent, basename(folder));
+    if (windows) {
+      if (dir !== parent && !windows.supports(path)) return;
+      const target = windows.inspect(path);
+      if (target === "") return path;
+      if (!follow) return; // A second link needs the full resolver.
+      if (target) return sibling(target.endsWith(sep) ? target.slice(0, -1) : target, parents, false);
+      // Only a genuinely absent checkout can be admitted on a miss. Node must
+      // distinguish that case from a dangling link, a file or denied access.
+      if (!lstatSync(path, { throwIfNoEntry: false }) && statSync(parent).isDirectory()) return path;
+      return;
+    }
+    // A deleted checkout may be shown. A link target must be an existing, ordinary directory.
+    if (!follow) return lstatSync(path).isDirectory() ? path : undefined;
+    let target: string | undefined;
+    // In a batch of linked checkouts try reading the next link directly. One miss
+    // switches back to lstat for the rest of the batch. Never reuse a target.
+    if (parents.tryLink) {
+      try { target = readlinkSync(path); } catch { parents.tryLink = false; }
+    }
+    if (!target) {
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      if (entry?.isDirectory()) return path;
+      if (!entry && statSync(parent).isDirectory()) return path;
+      if (!entry?.isSymbolicLink()) return;
+      target = readlinkSync(path);
+      parents.tryLink ??= true;
+    }
+    // Reading a link doesn't mean the OS will follow it. Check traversal before trimming
+    // a trailing separator Windows may return on a junction.
+    if (!statSync(path).isDirectory()) return;
+    return sibling(target.endsWith(sep) && dirname(target) !== target ? target.slice(0, -1) : target, parents, false);
+  } catch { /* use real() */ }
+}
+
+/** Fresh for each synchronous view. Only results for the same policy may be shared. */
+export function viewCheck(owner: Policy): ProjectCheck {
+  const roots = owner.projects;
+  const checked = new Map<string, boolean>();
+  const lookup = (parents?: Parents): ProjectCheck => (policy, root) => {
+    if (policy !== owner) return visible(policy, root);
+    let ok = checked.get(root);
+    if (ok === undefined) {
+      ok = permittedFolder(roots, root, process.platform, parents);
+      checked.set(root, ok);
+    }
+    return ok;
+  };
+  const check = lookup();
+  // Bun's native resolver can change the spelling of a leaf, including its case on macOS.
+  // Under Node's permission model let realpath enforce its own check on the entire input.
+  if (roots !== "*" && !process.versions.bun && !process.permission && (process.platform === "darwin" || process.platform === "win32")) {
+    check.batch = (read) => {
+      const parents = new Parents();
+      try {
+        const result = read(lookup(parents));
+        if (parents.unchanged()) return result;
+      } catch (error) {
+        checked.clear();
+        throw error;
+      }
+      // A shared parent moved. Discard provisional answers and retry independently.
+      checked.clear();
+      return read(lookup());
+    };
+  }
+  return check;
 }
 
 /** Actions allowed wherever another policy action is: a policy file names only the five top-level actions. */
@@ -295,7 +519,7 @@ const IMPLIED: Partial<Record<ActionKind, ActionKind>> = { unsnooze: "snooze", u
 export function allows(policy: Policy, kind: ActionKind, agent?: Agent): boolean {
   const k = IMPLIED[kind] ?? kind;
   const own = agent ? policy.limits?.[agent]?.actions : undefined;
-  return policy.actions.includes(k) && (!own || own.includes(k));
+  return !policy.deniedImplied?.includes(kind) && policy.actions.includes(k) && (!own || own.includes(k));
 }
 
 /** Whether a follow-up may reach an open session of `agent` (a terminal, a background session, one still running). */
@@ -312,8 +536,117 @@ export function ceilingFor(policy: Policy, agent?: Agent): RuntimeMode {
   return own && RUNTIME_MODES.indexOf(own) < RUNTIME_MODES.indexOf(policy.maxRuntimeMode) ? own : policy.maxRuntimeMode;
 }
 
+/** Explicitly registered project folders that currently exist as directories and are visible under `policy`. */
+export function registeredPlaces(policy: Policy): string[] {
+  return (policy.registeredProjects ?? []).filter((root) => {
+    try { return statSync(root).isDirectory() && visible(policy, root); } catch { return false; }
+  });
+}
+
 /** Whether a launch profile stays within the ceiling (for `agent`, when given). */
 export function withinCeiling(policy: Policy, profile: Pick<LaunchProfile, "runtimeMode">, agent?: Agent): boolean {
   const requested = RUNTIME_MODES.indexOf(profile.runtimeMode);
   return requested >= 0 && requested <= RUNTIME_MODES.indexOf(ceilingFor(policy, agent));
+}
+
+/**
+ * Actionable refusal when a launch profile asks for more access than `policy` allows (overall, or for `agent`).
+ * Explains what was asked, what the ceiling is, and how to raise it on this computer.
+ */
+export function ceilingRefusal(policy: Policy, profile: Pick<LaunchProfile, "name" | "runtimeMode">, agent?: Agent, agentName?: string): string {
+  const own = agent ? policy.limits?.[agent]?.maxRuntimeMode : undefined;
+  const narrowed = !!own && RUNTIME_MODES.indexOf(own) < RUNTIME_MODES.indexOf(policy.maxRuntimeMode);
+  const ceiling = narrowed ? own : policy.maxRuntimeMode;
+  const who = narrowed && (agentName || agent) ? ` for ${agentName ?? agent}` : "";
+  const setting = narrowed && agent ? `agents.${agent}.maxRuntimeMode` : "maxRuntimeMode";
+  return `The ${profile.name} profile (${profile.runtimeMode}) asks for more access than this machine allows${who} (permission ceiling: ${ceiling}). Run \`10and2 agents\` on this computer or raise \`${setting}\` in connector.json.`;
+}
+
+/** Unlike a settings file, a missing field here leaves the local choice alone. */
+export type PolicyCeiling = Limit & {
+  agents?: Agent[];
+  documents?: DocumentAccess;
+  rules?: Rules;
+  reach?: ReachAccess;
+  projects?: string[];
+  guard?: string[];
+};
+
+export const ORG_REFUSAL = "Disabled by your organization's policy.";
+
+/** Compare canonical roots without following a previously resolved root a second time. */
+function inside(folder: string, root: string, platform = process.platform) {
+  const key = (s: string) => platform === "win32" ? s.toLowerCase() : s;
+  return key(folder) === key(root) || key(folder).startsWith(key(root.endsWith(sep) ? root : root + sep));
+}
+
+function intersection(local: Policy["projects"], folders: string[]): string[] {
+  const roots = new Set<string>();
+  for (const folder of folders) {
+    // An org may list roots for several operating systems. Ignore ones that cannot apply here.
+    if (!isAbsolute(expand(folder)) || (process.platform === "win32" && !/^([A-Za-z]:[\\/]|[\\/]{2})/.test(expand(folder)))) continue;
+    const root = real(folder);
+    if (!root) continue;
+    if (local === "*") roots.add(root);
+    else for (const allowed of local) {
+      if (inside(root, allowed)) roots.add(root);
+      else if (inside(allowed, root)) roots.add(allowed);
+    }
+  }
+  return [...roots];
+}
+
+export function applyCeiling(local: Policy, ceiling: PolicyCeiling | null) {
+  const policy = { ...local };
+  const blockedByOrg = new Set<keyof Policy>();
+  if (ceiling === null) return { policy, blockedByOrg };
+  const invalid = () => new Error("Invalid organization policy ceiling.");
+  if (!ceiling || typeof ceiling !== "object" || Array.isArray(ceiling)) throw invalid();
+  const { agents, actions, projects, guard } = ceiling;
+  if (agents !== undefined) {
+    if (!Array.isArray(agents) || agents.some((a) => !AGENTS.includes(a))) throw invalid();
+    for (const agent of AGENTS) if (local[agent] && !agents.includes(agent)) {
+      policy[agent] = false;
+      blockedByOrg.add(agent);
+    }
+  }
+  if (actions !== undefined) {
+    if (!Array.isArray(actions) || actions.some((a) => !ACTIONS.includes(a) && !Object.hasOwn(IMPLIED, a))) throw invalid();
+    policy.actions = local.actions.filter((a) => actions.includes(a));
+    const denied = (Object.keys(IMPLIED) as ActionKind[]).filter((a) => allows(policy, a) && !actions.includes(a));
+    if (denied.length) policy.deniedImplied = [...(local.deniedImplied ?? []), ...denied];
+    if (denied.length || policy.actions.length !== local.actions.length) blockedByOrg.add("actions");
+  }
+  for (const key of ["steer", "answer"] as const) {
+    if (ceiling[key] !== undefined && typeof ceiling[key] !== "boolean") throw invalid();
+    if (ceiling[key] === false && local[key]) {
+      policy[key] = false;
+      blockedByOrg.add(key);
+    }
+  }
+  const lower = <K extends "maxRuntimeMode" | "documents" | "rules" | "reach">(key: K, levels: readonly string[], current: string) => {
+    const cap = ceiling[key];
+    if (cap === undefined) return;
+    if (!levels.includes(cap)) throw invalid();
+    if (levels.indexOf(cap) < levels.indexOf(current)) {
+      Object.assign(policy, { [key]: cap });
+      blockedByOrg.add(key);
+    }
+  };
+  lower("maxRuntimeMode", RUNTIME_MODES, local.maxRuntimeMode);
+  lower("documents", DOCUMENT_MODES, local.documents ?? "off");
+  lower("rules", RULES, rulesOf(local));
+  lower("reach", REACH_MODES, reachOf(local));
+  if (projects !== undefined) {
+    if (!Array.isArray(projects) || projects.some((p) => typeof p !== "string" || !p.trim())) throw invalid();
+    policy.projects = intersection(local.projects, projects);
+    if (local.projects === "*" || local.projects.some((p) => !policy.projects.includes(p))) blockedByOrg.add("projects");
+  }
+  if (guard !== undefined) {
+    const extra = guardOf(guard);
+    if (!extra) throw invalid();
+    policy.guard = [...new Set([...(local.guard ?? []), ...extra])];
+    if (policy.guard.length > (local.guard?.length ?? 0)) blockedByOrg.add("guard");
+  }
+  return { policy, blockedByOrg };
 }

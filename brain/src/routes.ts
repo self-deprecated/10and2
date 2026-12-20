@@ -20,7 +20,7 @@
 export type Access = "signed_in" | "anonymous" | "pairing" | "connector" | "webhook" | "internal";
 
 /** What an id in a request names, in the account it belongs to. */
-export type IdKind = "thread" | "kept" | "proposal" | "reading" | "conversation" | "draft" | "device" | "run" | "message" | "place" | "rule" | "session" | "batch";
+export type IdKind = "thread" | "kept" | "proposal" | "reading" | "conversation" | "draft" | "device" | "run" | "message" | "place" | "rule" | "session" | "batch" | "todo" | "todo_change";
 
 /**
  * A field of a request that names something in the caller's account: the path's `:id`, a query parameter, or a body
@@ -127,6 +127,7 @@ export const ROUTES: Route[] = [
   { method: "POST", path: "/connector/pair/poll", access: "pairing", by: "pairing", where: "cloud", body: { deviceCode: "ABCDEFGH.0123456789" } },
   { method: "GET", path: "/connector", access: "connector", by: "brain", where: "both" },
   { method: "POST", path: "/connector/revoke", access: "connector", by: "brain", where: "cloud" },
+  { method: "POST", path: "/connector/check", access: "connector", by: "brain", where: "cloud" },
   { method: "GET", path: "/connector/me", access: "connector", by: "brain", where: "cloud" },
   { method: "GET", path: "/api/connector/pairing", access: "signed_in", by: "pairing", where: "cloud", query: "userCode=ABCD-EFGH" },
   { method: "POST", path: "/api/connector/approve", access: "signed_in", by: "pairing", where: "cloud", body: { userCode: "ABCD-EFGH" } },
@@ -162,12 +163,16 @@ export const ROUTES: Route[] = [
   },
   { method: "PUT", path: "/api/analytics", access: "signed_in", by: "brain", where: "both", body: { share: true } },
   { method: "POST", path: "/api/machines/revoke", access: "signed_in", by: "brain", where: "cloud", body: { deviceId: "d-0123456789" }, ids: [body("deviceId", "device")] },
+  { method: "POST", path: "/api/machines/check", access: "signed_in", by: "brain", where: "cloud", body: { deviceId: "d-0123456789" }, ids: [body("deviceId", "device")] },
   { method: "GET", path: "/api/credits/packs", access: "signed_in", by: "worker", where: "cloud" },
+  { method: "GET", path: "/api/credits/promo", access: "signed_in", by: "worker", where: "cloud" },
   { method: "POST", path: "/api/credits/checkout", access: "signed_in", by: "worker", where: "cloud", body: { pack: "minutes_30" } },
   { method: "POST", path: "/api/credits/portal", access: "signed_in", by: "worker", where: "cloud", body: {} },
   { method: "POST", path: "/api/byot/unlock", access: "signed_in", by: "brain", where: "cloud", body: {} },
   { method: "PUT", path: "/api/byot", access: "signed_in", by: "brain", where: "cloud", body: { key: "sk-proj-0123456789abcdefWXYZ" } },
   { method: "DELETE", path: "/api/byot", access: "signed_in", by: "brain", where: "cloud" },
+  { method: "PUT", path: "/api/byot/elevenlabs", access: "signed_in", by: "brain", where: "cloud", body: { key: "xi-test-0123456789abcdefWXYZ" } },
+  { method: "DELETE", path: "/api/byot/elevenlabs", access: "signed_in", by: "brain", where: "cloud" },
 
   // Calls (contracts §3).
   { method: "POST", path: "/api/session", access: "signed_in", by: "brain", where: "both", body: { sdp: "v=0 offer", mode: "new" }, ids: [
@@ -184,7 +189,10 @@ export const ROUTES: Route[] = [
       // Back from dictating several threads at once, split already (dictate-split.ts).
       body("batchId", "batch", { with: { mode: "reading" } }),
     ] },
-  { method: "POST", path: "/api/session/stop", access: "signed_in", by: "brain", where: "both", body: { cancelWaits: false } },
+  { method: "POST", path: "/api/session/answer", access: "signed_in", by: "brain", where: "both", body: { sessionId: "s-1" },
+    ids: [body("sessionId", "session", { unused: "The isolation fixture names an answered call. Only a staged id promotes, exercised across accounts in cloud/test/staged-callback.workerd.test.ts." })] },
+  { method: "POST", path: "/api/session/stop", access: "signed_in", by: "brain", where: "both", body: { cancelWaits: false },
+    ids: [body("stagedSessionId", "session", { unused: "An active or ended session id cannot decline a staged call. Staged teardown is exercised in brain/test/staged-callback.test.ts." })] },
   // The call screen's Quiet: Driver stops talking mid-sentence, the call goes on. Sent again for the same words, one cue.
   { method: "POST", path: "/api/call/interrupt", access: "signed_in", by: "brain", where: "both", body: {},
     idempotent: { key: "the utterance it stopped", tested: ["brain/test/interrupt.test.ts", "interrupt: one cue per utterance; a double tap sends no more"] },
@@ -194,6 +202,9 @@ export const ROUTES: Route[] = [
   { method: "POST", path: "/api/phone", access: "signed_in", by: "brain", where: "both", body: { token: "ab".repeat(32), env: "sandbox" } },
   { method: "DELETE", path: "/api/phone", access: "signed_in", by: "brain", where: "both", body: {} },
   { method: "POST", path: "/api/phone/test", access: "signed_in", by: "brain", where: "both", body: {} },
+  { method: "GET", path: "/api/agent-ring", access: "signed_in", by: "brain", where: "both" },
+  { method: "PUT", path: "/api/agent-ring", access: "signed_in", by: "brain", where: "both", body: { cliEnabled: false } },
+  { method: "POST", path: "/api/agent-ring/resume", access: "signed_in", by: "brain", where: "both", body: {} },
   // The lock screen's board (docs/launch/engine.md §11, stage 5): the call's Live Activity left there at End on hold, and
   // taken back. Each replaces or forgets the one activity, so sent again it has the same effect.
   { method: "POST", path: "/api/activity", access: "signed_in", by: "brain", where: "both", body: { token: "cd".repeat(40), env: "sandbox" } },
@@ -299,8 +310,42 @@ export const ROUTES: Route[] = [
       // A new thread's prompt with no project (`new:` and {"n":"iso00001"}), started where Drafts' picker says.
       body("placeId", "place", { with: { id: "new:eyJuIjoiaXNvMDAwMDEifQ", requestId: "<fresh>" } }),
       // A thread's drafts sent as one message, a reply kept in a call among them.
-      body("parts.0.keptId", "kept", { with: { id: "<own:thread>", requestId: "<fresh>", parts: [{ text: "Ship it tonight." }] } })],
+      body("parts.0.keptId", "kept", { with: { id: "<own:thread>", requestId: "<fresh>", parts: [{ text: "Ship it tonight." }] } }),
+      // A To do item sent to a thread: auto-ticked once sent.
+      body("todoId", "todo", { with: { id: "<own:thread>", text: "Ship it tonight.", requestId: "<fresh>" } })],
     idempotent: { key: "requestId" },
+  },
+
+  // User tasks & notes ("To do").
+  { method: "GET", path: "/api/todos", access: "signed_in", by: "brain", where: "both", ids: [query("conversationId", "conversation")] },
+  {
+    method: "POST", path: "/api/todos", access: "signed_in", by: "brain", where: "both",
+    body: { title: "Check the Stripe retry window", requestId: REQUEST_ID },
+    ids: [body("threadId", "thread")],
+    idempotent: { key: "requestId", tested: ["brain/test/todos.test.ts", "REST API: CRUD, idempotency, revision conflicts, 7-day delete/restore, and undo"] },
+  },
+  {
+    method: "POST", path: "/api/todos/undo", access: "signed_in", by: "brain", where: "both",
+    body: { changeId: "TC-0123456789", requestId: REQUEST_ID },
+    ids: [body("changeId", "todo_change")],
+    idempotent: { key: "requestId", tested: ["brain/test/todos.test.ts", "REST API: CRUD, idempotency, revision conflicts, 7-day delete/restore, and undo"] },
+  },
+  {
+    method: "PUT", path: "/api/todos/:id", access: "signed_in", by: "brain", where: "both",
+    body: { title: "Check the Stripe retry window (72h)", requestId: REQUEST_ID },
+    ids: [pathId("todo"), body("threadId", "thread", { with: { title: "Check the Stripe retry window" } })],
+    idempotent: { key: "requestId or fields", tested: ["brain/test/todos.test.ts", "REST API: CRUD, idempotency, revision conflicts, 7-day delete/restore, and undo"] },
+  },
+  {
+    method: "DELETE", path: "/api/todos/:id", access: "signed_in", by: "brain", where: "both",
+    ids: [pathId("todo")],
+    idempotent: { key: "the id: one already deleted stays deleted", tested: ["brain/test/todos.test.ts", "REST API: CRUD, idempotency, revision conflicts, 7-day delete/restore, and undo"] },
+  },
+  {
+    method: "POST", path: "/api/todos/:id/restore", access: "signed_in", by: "brain", where: "both",
+    body: {},
+    ids: [pathId("todo")],
+    idempotent: { key: "the id: one already active stays active", tested: ["brain/test/todos.test.ts", "REST API: CRUD, idempotency, revision conflicts, 7-day delete/restore, and undo"] },
   },
 
   // Kept replies.
@@ -351,6 +396,12 @@ export const ROUTES: Route[] = [
     method: "PUT", path: "/api/preferences", access: "signed_in", by: "brain", where: "both", body: { values: { wakeWord: "Claude" } },
     idempotent: { key: "values: it sets each one given, keeping the rest" },
   },
+  // The user's own context file, CONTEXT.md / AGENTS.md, for both models on every call (user-context.ts).
+  { method: "GET", path: "/api/context", access: "signed_in", by: "brain", where: "both" },
+  {
+    method: "PUT", path: "/api/context", access: "signed_in", by: "brain", where: "both", body: { text: "# Context\n\n- \"The storefront\" is the launch-site project." },
+    idempotent: { key: "text: saving the text it already has changes nothing" },
+  },
 
   // User-configurable, shareable YAML skills (skills.ts, docs/launch/walk.md).
   { method: "GET", path: "/api/modes", access: "signed_in", by: "brain", where: "both" },
@@ -376,6 +427,8 @@ export const ROUTES: Route[] = [
   { method: "GET", path: "/api/replies", access: "signed_in", by: "brain", where: "both", query: "id=t-12", ids: [query("id", "thread")] },
   { method: "GET", path: "/api/voices", access: "signed_in", by: "brain", where: "both" },
   { method: "GET", path: "/api/voices/sample", access: "signed_in", by: "brain", where: "both", query: "voice=marin" },
+  { method: "GET", path: "/api/voice/line", access: "signed_in", by: "worker", where: "cloud", query: "preset=tt-clips@2&t=Hi%2C%20what%20do%20you%20want%20to%20work%20on%3F" },
+  { method: "GET", path: "/api/voice/rejections", access: "signed_in", by: "worker", where: "cloud", query: "preset=tt-clips@2" },
   { method: "POST", path: "/api/readings", access: "signed_in", by: "brain", where: "both", body: { ids: "t-12", style: "written" }, ids: [body("ids", "thread"), body("messageId", "message", { with: { ids: "<own:thread>" } })] },
   { method: "POST", path: "/api/readings/text", access: "signed_in", by: "brain", where: "both", body: { segments: ["Run it tonight."] } },
   { method: "GET", path: "/api/readings/:id/:n", access: "signed_in", by: "brain", where: "both", query: "voice=marin", ids: [pathId("reading")] },
@@ -399,6 +452,13 @@ export const ROUTES: Route[] = [
   {
     method: "POST", path: "/api/diagnostics/reading-test", access: "signed_in", by: "brain", where: "both", body: { run: "test-0123456789", from: 0, text: "one\ntwo" }, ids: [body("run", "run", { with: { from: 2 } })],
     idempotent: { key: "run and from: lines it has already are skipped" },
+  },
+  // User-submitted problem reports (on-device STT or keyboard, docs/launch/bug-report.md).
+  {
+    method: "POST", path: "/api/reports", access: "signed_in", by: "brain", where: "both",
+    body: { requestId: REQUEST_ID, text: "It read the wrong thread.", source: "settings_help" },
+    ids: [body("conversationId", "conversation", { with: { requestId: "<fresh>", text: "It read the wrong thread.", source: "call_summary" } })],
+    idempotent: { key: "requestId" },
   },
 ];
 

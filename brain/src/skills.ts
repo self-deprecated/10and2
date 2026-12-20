@@ -132,10 +132,10 @@ export const DEFAULT_WALK_PARAMS: WalkSkillParams = {
 
 export const DEFAULT_LOOP_PARAMS: LoopSkillParams = {
   input: "dictate",
-  afterInput: "confirm",
+  afterInput: "auto_send",
   waitMode: "hold",
   replyPlayback: "read",
-  longReplyFallback: "point_by_point",
+  longReplyFallback: "read",
   longReplyParagraphs: 8,
   timeoutMinutes: 30,
 };

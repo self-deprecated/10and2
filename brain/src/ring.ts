@@ -8,6 +8,7 @@
 // delivery rows. A ring still sets `rungAt`, which is how an older brain knows it rang, so a rollback doesn't ring again.
 // From stage 3.3 the engine also says whether the account's level lets a wait ring now (`allows`: Commute's one a day,
 // docs/launch/engine.md §8), read at the ring itself, so a plan's change counts from the next ring.
+import type { WorkItem } from "./adapter.ts";
 import type { Track } from "./analytics.ts";
 import { WAITING_FOR_YOU } from "./reach.ts";
 import { testsTitle } from "./receipts.ts";
@@ -45,6 +46,8 @@ export type PhoneRecord = {
   tz?: string;
   car?: boolean;
   writes?: boolean;
+  /** Whether this phone install honors `Push.connectOnAnswer` (skipping preconnect for agent-timed rings). */
+  connectOnAnswer?: boolean;
   /**
    * The sign-in session that registered it (`sid`, as the Worker verified it), and `alertSession`, the one that
    * registered a kept iPhone's alerts: when a session ends, what it registered is forgotten (`sessionEnded`), since a
@@ -55,14 +58,15 @@ export type PhoneRecord = {
 };
 
 /** What `POST /api/phone` says: `install` is null from an older phone, which sends only its VoIP token. */
-export type PhoneInput = { install: string | null; env: PhoneEnv; token?: string; alertToken?: string; notifications?: boolean; tz?: string; car?: boolean; writes?: boolean; session?: string };
+export type PhoneInput = { install: string | null; env: PhoneEnv; token?: string; alertToken?: string; notifications?: boolean; tz?: string; car?: boolean; writes?: boolean; connectOnAnswer?: boolean; session?: string };
 
 /**
  * What one push asks the phone to show and start. A ring for a line in your rules (stage 3.4: example 11's escalation,
  * example 12's failure) belongs to no conversation: it names its news instead (`reachOut`), which its answer opens with
- * (`POST /api/session {mode: "callback", reachOut}`).
+ * (`POST /api/session {mode: "callback", reachOut}`). `connectOnAnswer`: phone skips preconnecting while ringing so a
+ * missed or declined agent-timed ring incurs zero pickup cost (docs/launch/agent-cli.md §5).
  */
-export type Push = { caller: string; conversationId?: string; reachOut?: string };
+export type Push = { caller: string; conversationId?: string; reachOut?: string; connectOnAnswer?: true };
 
 /**
  * `gone`: Apple says the token is no longer the app's (uninstalled, or another build), so it's forgotten. `failed`:
@@ -121,6 +125,10 @@ export function ringingNews(w: Wait): Wait["replies"] {
   if (w.mode?.notify) return [];
   // A check-in (stage 3.8) calls with how each thread stands, whatever that is.
   if (w.mode?.checkIn !== undefined) return w.replies.filter((r) => !r.gone && r.asked !== false);
+  // Option A (`declaredDone`): expiry with an idle thread still rings ("hasn't declared it's done"); still running stays a notification.
+  if (w.mode?.declaredDone) {
+    return w.replies.filter((r) => (r.outcome === "finished" || r.outcome === "question" || r.outcome === "failed" || (r.outcome === "timed out" && !r.offline && !r.running)) && !r.gone && r.asked !== false);
+  }
   const trouble = w.mode?.only === "trouble";
   if (!trouble && stillWorking(w).length) return [];
   return w.replies.filter((r) => (r.outcome === "finished" || r.outcome === "question" || r.outcome === "failed" || (trouble && r.outcome === "timed out" && !r.offline)) && !r.gone && r.asked !== false);
@@ -201,7 +209,7 @@ export function callerOf(w: Wait, names = true): string {
   const r = told[0] ?? w.replies[0];
   const who = names ? r.handle : "A thread";
   if (r.outcome === "failed") return r.stopped ? `${who} was stopped` : `${who} failed`;
-  if (r.outcome === "timed out") return r.late ? `${who} finished late` : r.held ? `${who} is ${WAITING_FOR_YOU}` : `${who} is still working`;
+  if (r.outcome === "timed out") return r.late ? `${who} finished late` : r.held ? `${who} is ${WAITING_FOR_YOU}` : w.mode?.declaredDone && !r.running ? `${who} hasn't declared it's done` : `${who} is still working`;
   if (r.outcome === "question") return `${who} asks something`;
   // Stage 3.10 (Fable, 3.10-C): what its tests did, from the computer ("API's tests pass", "API replied, but its tests
   // failed"); else, as ever, "API replied".
@@ -231,19 +239,29 @@ export type TestRing = "ringing" | "no phone" | "too soon" | "unavailable";
 const TEST_KEY = "ring_test";
 
 const PHONE_KEY = "ring_phone";
+const PHONE_ZONE_KEY = "ring_phone_tz";
 const CAR_KEY = "ring_car_at";
 const ENVS: readonly unknown[] = ["sandbox", "production", "fcm"];
 
+/** Saves the phone's last known valid IANA zone (`POST /api/session` when no push record is kept). */
+export function savePhoneZone(store: Pick<Store, "set">, tz: string) {
+  const z = validZone(tz);
+  if (z) store.set(PHONE_ZONE_KEY, z);
+}
+
 /**
- * The zone the phone last sent (its record's `tz`), if it's one this runtime knows, else null: where every time said or
- * shown is read (docs/launch/engine.md §7, Time zones; stage 3.8), the voice's "now" and a snooze's date included.
+ * The zone the phone last sent (`ring_phone.tz`, or `ring_phone_tz` when no push record is kept), if it's one this
+ * runtime knows, else null: where every time said or shown is read (docs/launch/engine.md §7, Time zones; stage 3.8),
+ * the voice's "now" and a snooze's date included.
  */
 export function phoneZoneIn(store: Pick<Store, "get">): string | null {
   try {
-    return validZone(JSON.parse(store.get(PHONE_KEY) ?? "null")?.tz);
+    const p = JSON.parse(store.get(PHONE_KEY) ?? "null");
+    if (p && typeof p === "object" && ENVS.includes(p.env)) return validZone(p.tz);
   } catch {
-    return null;
+    // fall through to standalone zone
   }
+  return validZone(store.get(PHONE_ZONE_KEY));
 }
 
 /** Whether the phone's latest call was in the car (CarPlay or the car's Bluetooth, as its record says), or false. */
@@ -266,6 +284,8 @@ export class Ringer {
   private readonly names: () => boolean;
   /** The engine's part, once it's made (engine.ts sets it). */
   channel: RingChannel | null = null;
+  /** Best-effort reads while a wait is ready or a push is on its way. */
+  prepare?: (w?: Wait, items?: Map<string, WorkItem>) => void;
   /** Long polls (`/api/wait`) in flight, per conversation, and when the last one ended. */
   private readonly asking = new Map<string, number>();
   private readonly asked = new Map<string, number>();
@@ -295,8 +315,19 @@ export class Ringer {
     this.names = deps.names ?? (() => true);
     this.stuck = new Stuck("ring", deps.log, deps.store, this.clock.now());
     deps.waits.held = (id) => this.holdingFor().includes(id);
-    deps.waits.zone = () => this.record()?.tz ?? null;
+    deps.waits.zone = () => this.zone();
     deps.waits.onChange(() => this.soon());
+    deps.waits.onReady = (w, items) => {
+      if (!this.prepare) return;
+      void Promise.resolve().then(() => {
+        if (!this.closed && this.waits.get(w.conversationId) === w && this.canRing() && this.ringable(w)) this.prepare?.(w, items);
+      }).catch((e) => this.log(`ring: couldn't prepare its wait (${describe(e)})`));
+    };
+  }
+
+  /** The phone's last known valid zone (its record's `tz`, or `ring_phone_tz` when no push record is kept). */
+  zone(): string | null {
+    return phoneZoneIn(this.store);
   }
 
   /** The account's phone record as kept, or null. */
@@ -323,6 +354,11 @@ export class Ringer {
   phone(): Phone | null {
     const p = this.record();
     return p && typeof p.token === "string" ? (p as Phone) : null;
+  }
+
+  /** Whether the currently registered ringing phone install advertises `connectOnAnswer` support. */
+  phoneConnectsOnAnswer(): boolean {
+    return this.record()?.connectOnAnswer === true;
   }
 
   /** Whether a wait that's over would ring now: this brain can push to the registered phone's service. */
@@ -417,7 +453,7 @@ export class Ringer {
     }
     const had = this.record();
     const now = this.clock.now();
-    const fresh = { ...(p.token ? { token: p.token } : {}), ...(p.alertToken ? { alertToken: p.alertToken } : {}), ...(p.notifications !== undefined ? { notifications: p.notifications } : {}), ...(p.tz ? { tz: p.tz } : {}), ...(p.car !== undefined ? { car: p.car } : {}), ...(p.writes !== undefined && p.env !== "fcm" ? { writes: p.writes } : {}) };
+    const fresh = { ...(p.token ? { token: p.token } : {}), ...(p.alertToken ? { alertToken: p.alertToken } : {}), ...(p.notifications !== undefined ? { notifications: p.notifications } : {}), ...(p.tz ? { tz: p.tz } : {}), ...(p.car !== undefined ? { car: p.car } : {}), ...(p.writes !== undefined && p.env !== "fcm" ? { writes: p.writes } : {}), ...(p.connectOnAnswer !== undefined ? { connectOnAnswer: p.connectOnAnswer } : {}) };
     const hadAlertEnv = had?.alertEnv ?? (had && had.env !== "fcm" ? had.env : undefined);
     // An Android FCM phone registers only for ringing today (Android notifications aren't built yet). Preserve an
     // existing iPhone's APNs alert registration (including `writes`) so opening Android on a two-phone account doesn't
@@ -436,8 +472,12 @@ export class Ringer {
       delete next.alertInstall;
       delete next.alertSession;
     }
+    if (p.connectOnAnswer !== true) delete next.connectOnAnswer;
     if (next.token === undefined) delete next.token;
     if (p.car === true) this.store.set(CAR_KEY, String(now));
+    const pz = validZone(p.tz);
+    if (pz) this.store.set(PHONE_ZONE_KEY, pz);
+    else if (had?.install !== p.install) this.store.set(PHONE_ZONE_KEY, "");
     this.keep(next);
     this.log(`ring: phone ${p.install.slice(0, 8)}… registered (${p.env}${next.token ? ", rings" : ""}${next.alertToken ? `, notifications ${next.notifications ? "on" : "off"}` : ""})`);
     return next;
@@ -528,6 +568,7 @@ export class Ringer {
     if (had.token !== token) return;
     const next: PhoneRecord = { ...had };
     delete next.token;
+    delete next.connectOnAnswer;
     if (next.alertEnv) {
       next.env = next.alertEnv;
       if (next.alertInstall) next.install = next.alertInstall;
@@ -540,14 +581,25 @@ export class Ringer {
 
   /**
    * Where the phone is, as it says with each call it starts (`POST /api/session`): its zone and whether it's through
-   * CarPlay, kept on its record for stage 3 (nothing in 2a uses them). Without a record (neither Call me back nor
-   * Notifications on), there's nothing to keep them on.
+   * CarPlay, kept on its record for stage 3 (and its zone in `ring_phone_tz` even without a push record, so calls
+   * with Call me back and Notifications off still know the user's clock).
    */
   situate(tz: string | undefined, car: boolean | undefined) {
+    const z = validZone(tz) ?? undefined;
     const had = this.record();
     if (had && car === true) this.store.set(CAR_KEY, String(this.clock.now()));
-    if (!had || ((tz === undefined || had.tz === tz) && (car === undefined || had.car === car))) return;
-    this.keep({ ...had, ...(tz !== undefined ? { tz } : {}), ...(car !== undefined ? { car } : {}) });
+    if (!had) {
+      if (z === undefined) return;
+      const prev = validZone(this.store.get(PHONE_ZONE_KEY));
+      if (prev === z) return;
+      this.store.set(PHONE_ZONE_KEY, z);
+      for (const l of [...this.changes]) l();
+      this.soon();
+      return;
+    }
+    if (z !== undefined) this.store.set(PHONE_ZONE_KEY, z);
+    if ((z === undefined || had.tz === z) && (car === undefined || had.car === car)) return;
+    this.keep({ ...had, ...(z !== undefined ? { tz: z } : {}), ...(car !== undefined ? { car } : {}) });
   }
 
   /** Apple refused the alert token: only it is forgotten. */
@@ -682,10 +734,12 @@ export class Ringer {
       w.rungAt = at;
       const caller = callerOf(w, this.names());
       const tries = this.retried.get(w) ?? 0;
-      const result = await send(phone, { caller, conversationId: w.conversationId }).catch((e) => {
+      const sending = send(phone, { caller, conversationId: w.conversationId }).catch((e) => {
         this.log(`ring: couldn't ring (${describe(e)})`);
         return tries < RING_RETRIES ? ("retry" as const) : ("failed" as const);
       });
+      this.prepare?.(w);
+      const result = await sending;
       if (result === "retry") {
         // Apple didn't answer for good: the ring isn't spent, and is tried again after its backoff (`Stuck`).
         this.retried.set(w, tries + 1);
@@ -709,14 +763,18 @@ export class Ringer {
    * offline in a call-back that goes on, stage 3.7), into `conversationId`. The engine keeps its delivery rows; `rungAt`
    * isn't set, so the wait's own reply still rings. "failed" with no phone or no push key: nothing is spent.
    */
-  async call(into: string | { reachOut: string }, caller: string): Promise<"sent" | "gone" | "failed"> {
+  async call(into: string | { reachOut: string }, caller: string, opts?: { connectOnAnswer?: true }): Promise<"sent" | "gone" | "failed"> {
     const phone = this.phone();
     if (!this.send || !phone || !this.canSendEnv(phone.env)) return "failed";
-    const push: Push = typeof into === "string" ? { caller, conversationId: into } : { caller, reachOut: into.reachOut };
-    const result = await this.send(phone, push).catch((e) => {
+    const push: Push = typeof into === "string"
+      ? { caller, conversationId: into, ...(opts?.connectOnAnswer ? { connectOnAnswer: true as const } : {}) }
+      : { caller, reachOut: into.reachOut, ...(opts?.connectOnAnswer ? { connectOnAnswer: true as const } : {}) };
+    const sending = this.send(phone, push).catch((e) => {
       this.log(`ring: couldn't ring (${describe(e)})`);
       return "failed" as const;
     });
+    this.prepare?.(typeof into === "string" ? this.waits.get(into) ?? undefined : undefined);
+    const result = await sending;
     this.log(`ring ${push.conversationId ?? push.reachOut}: ${result}`);
     if (result === "gone") this.forgetVoip(phone.token);
     return result;

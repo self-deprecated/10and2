@@ -14,7 +14,7 @@
 # version is a layer over it, also reused.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-repo="$(cd "$here/../../.." && pwd)"
+connector="$(cd "$here/../.." && pwd)"
 engine="$(command -v podman || command -v docker || true)"
 [[ -n $engine ]] || { echo "harness: needs podman or docker" >&2; exit 1; }
 have() { "$engine" image exists "$1" 2>/dev/null || "$engine" image inspect "$1" >/dev/null 2>&1; }
@@ -61,13 +61,16 @@ if [[ ${#steps[@]} -gt 0 ]]; then
   fi
 fi
 # The tests run on the container's Node; the packages only have to be there. Bun's install where there's Bun, npm's elsewhere.
-[[ -d $repo/connector/node_modules ]] || (cd "$repo/connector" && if command -v bun >/dev/null; then bun ci --silent; else npm ci --silent --no-audit --no-fund; fi)
+[[ -d $connector/node_modules ]] || (cd "$connector" && if command -v bun >/dev/null; then bun ci --silent; else npm ci --silent --no-audit --no-fund; fi)
 files=()
 if [[ $# -gt 0 ]]; then for h in "$@"; do files+=("test/harness/$h.harness.ts"); done
 else for f in "$here"/*.harness.ts; do files+=("test/harness/$(basename "$f")"); done; fi
 # Read-only sources; everything a test writes goes to the container's own /tmp. No network: nothing can reach a real model.
+# The public repository already has brain/src inside the connector. Here it lives beside it.
+mounts=(-v "$connector:/work/connector:ro")
+[[ -d $connector/brain/src ]] || mounts+=(-v "$(dirname "$connector")/brain/src:/work/brain/src:ro")
 # Two files at a time, which halves the time: each has its own tmux server, fake model (on a free port), homes and
 # state, and only T3's uses its fixed port and ~/.t3. Three at once made Codex's plan-mode test time out once.
 exec "$engine" run --rm --network=none --init \
-  -v "$repo/connector:/work/connector:ro" -v "$repo/brain/src:/work/brain/src:ro" \
+  "${mounts[@]}" \
   "$tag" node --test --test-concurrency="${HARNESS_CONCURRENCY:-2}" "${files[@]}"

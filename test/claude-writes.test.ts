@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -98,7 +99,8 @@ test("a reused key with changed words is rejected before any spawn", async (t) =
 });
 
 test("a run 10 & 2 started blocks a different follow-up while held, including across adapter restart", async (t) => {
-  env(t, "FAKE_CLAUDE_HOLD_MS", String(1500 * SLOW)); const h = harness(t), f = h.completed(); await h.adapter.start();
+  // Held past the test's end (the harness stops it): a loaded Windows runner took over 9 s to reach the check.
+  env(t, "FAKE_CLAUDE_HOLD_MS", "120000"); const h = harness(t), f = h.completed(); await h.adapter.start();
   assert.equal((await h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "One" }, "one")).ok, true);
   unlinkSync(join(h.config, "sessions", `${calls(h.config)[0].pid}.json`));
   await h.adapter.close(); const next = h.reopen(); await next.start();
@@ -145,7 +147,11 @@ test("ceiling, unverified worktrees, hidden places and disabled verbs refuse bef
 
 test("measured headless worktree version uses native isolation and observes its transcript", async (t) => {
   env(t, "FAKE_CLAUDE_WORKTREE", "1"); env(t, "FAKE_CLAUDE_NO_REPLAY", "1");
-  const h = harness(t); h.completed(); await h.adapter.start();
+  const h = harness(t);
+  rmSync(join(h.cwd, ".git"), { recursive: true, force: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", h.cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "ignore" });
+  git("init", "-q", "-b", "main"); writeFileSync(join(h.cwd, "README"), "hi\n"); git("add", "."); git("commit", "-qm", "first");
+  h.completed(); await h.adapter.start();
   const receipt = await h.adapter.execute({ kind: "start_work", placeId: h.adapter.places()[0]!.id, title: "Worktree task", message: "In a worktree", profile: { ...profile, workspace: "worktree" } }, "wt");
   assert.deepEqual(receipt, { ok: true, itemId: sessionForKey("wt") });
   const call = calls(h.config)[0]; assert.ok(call.args.includes("--worktree")); assert.ok(call.cwd.startsWith(join(h.cwd, ".claude", "worktrees")));

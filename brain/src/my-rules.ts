@@ -275,7 +275,7 @@ export function validLine(x: unknown): x is LineRule {
 const DAYS_ALL = "Saturday and Sunday";
 
 /** What a line's row says under it, before its detail (Fable, topic 1). */
-export type Status = "Tells you" | "Holds back" | "Can call you" | "Not read yet" | "Not in use yet" | "Needs one step" | "Needs Call me back" | "Needs an answer" | "Needs your OK to call" | "Can't call you" | "Can't do yet" | "Paused" | `Same as line ${number}`;
+export type Status = "Tells you" | "Holds back" | "Can call you" | "Not read yet" | "Not in use yet" | "Needs one step" | "Needs Ring Me Back" | "Needs an answer" | "Needs your OK to call" | "Can't call you" | "Can't do yet" | "Paused" | `Same as line ${number}`;
 
 /**
  * How I read your rules' sections (Fable, topics 7 and 11): in use (`tells`, `holds`, `calls`); stage 3.5's read but not
@@ -302,7 +302,7 @@ export function readingOf(ex: Example): string {
     case 6: return `On weekdays at ${p.time ?? "08:00"}, your phone's time: a notification that your briefing is ready, with what happened since the last one. Nothing on a morning when nothing happened. Tap it to hear the briefing.`;
     case 7: return `From ${p.from ?? "23:00"} to ${p.to ?? "07:00"}, your phone's time: no calls, and notifications arrive with no sound and the screen dark. At ${p.to ?? "07:00"}, one notification with a sound if anything is still unheard. Holds everything: threads you follow, Away, and calls you asked for unless you said call me anyway.`;
     case 8: return "While a Focus that has 10 & 2's filter is on: no calls. What would have called comes as a notification you can answer. I can't see your calendar.";
-    case 9: return "For 30 minutes after a 10 & 2 call through CarPlay: a question calls you, and everything else is kept and told first in your next call. Otherwise I can't tell you're in the car.";
+    case 9: return "For 30 minutes after a 10 & 2 call through CarPlay or Android Auto: a question calls you, and everything else is kept and told first in your next call. Otherwise I can't tell you're in the car.";
     case 10: return "On Saturday and Sunday, your phone's time: only questions, failures and a computer offline notify you. Replies wait for your next call, and no briefing is sent. Calls you asked for still call, except the later call for a question you haven't answered.";
     case 11: return `A call ${p.minutes ?? 15} minutes after a question's notification, if you haven't answered or opened it. Not while a hold-back rule or Quiet for a while is on.`;
     case 12: return NIGHT_CALL;
@@ -314,10 +314,10 @@ export function readingOf(ex: Example): string {
  * Focus or Quiet for a while (Fable, topic 8; the reviews of 3.4: "your hold-back rules" said more than it does).
  */
 export const NIGHT_CALL = "A call, at once, when a thread you follow fails, at night too. It rings through your night rule, not through a Focus or Quiet for a while.";
-export const NO_CALL_ME_BACK = "Call me back is off in Settings → Calls, so this sends a notification instead of calling.";
-export const NO_CALL_ME_BACK_CAR = "Call me back is off in Settings → Calls, so questions are kept for your next call too.";
+export const NO_CALL_ME_BACK = "Ring Me Back is off in Settings → Calls, so this sends a notification instead of calling.";
+export const NO_CALL_ME_BACK_CAR = "Ring Me Back is off in Settings → Calls, so questions are kept for your next call too.";
 /** The Focus filter's one step, with its switch (Fable, the reviews of 3.4: as the iPhone's sheet says it). */
-export const ONE_STEP = "One step first: in iPhone Settings → Focus, choose a Focus, tap Add Filter, choose 10 & 2 and turn on Tell my rules.";
+export const ONE_STEP = "One step first: on iPhone, in Settings → Focus, choose a Focus, tap Add Filter, choose 10 & 2 and turn on Tell my rules.";
 export const NO_ZONE_YET = "Open 10 & 2 on your phone once so it knows your time zone.";
 export const NOT_READ = "10 & 2 can follow the examples for now. This line is kept, and does nothing yet.";
 /** Stage 3.5, with a reader: a line it couldn't read yet (failed, timed out, or past today's reads). */
@@ -345,7 +345,7 @@ export function readingNow(ex: Example, c: Context): { reading: string; status: 
   if (CALLS.has(ex.n)) {
     if (!c.canRing) {
       tails.push(ex.n === 9 ? NO_CALL_ME_BACK_CAR : NO_CALL_ME_BACK);
-      status = "Needs Call me back";
+      status = "Needs Ring Me Back";
     } else if (c.perDay !== null) tails.push(c.named ? "On Commute this uses your one call-back a day." : "This uses your one call-back a day.");
   }
   if (ex.n === 8 && !c.focusEver) {
@@ -375,7 +375,7 @@ export function readNow(r: Checked, c: Context): { reading: string; status: Stat
   if (r.does === "call") {
     if (!c.canRing) {
       tails.push(r.on === "car" ? NO_CALL_ME_BACK_CAR : NO_CALL_ME_BACK);
-      status = "Needs Call me back";
+      status = "Needs Ring Me Back";
     } else if (c.perDay !== null) tails.push(c.named ? "On Commute this uses your one call-back a day." : "This uses your one call-back a day.");
   }
   if (r.on === "focus" && !c.focusEver) {

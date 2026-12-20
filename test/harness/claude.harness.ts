@@ -40,7 +40,18 @@ test("Claude Code: list, read, steer idle and busy, answer a question, continue 
 
   // Each feature is its own subtest, so an older Claude Code can pass some and fail others (src/versions.ts).
   let id = "";
-  const sessions = () => readdirSync(join(config, "sessions")).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(config, "sessions", f), "utf8")));
+  // A session's file goes when its Claude does, which can be between the listing and the read (as src/claude/registry.ts allows).
+  const sessions = () =>
+    readdirSync(join(config, "sessions"))
+      .filter((f) => f.endsWith(".json"))
+      .flatMap((f) => {
+        try {
+          return [JSON.parse(readFileSync(join(config, "sessions", f), "utf8"))];
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+          throw e;
+        }
+      });
   const follow = (key: string, message: string): Promise<any> => adapter.execute({ kind: "follow_up", itemId: id, message } as Action, key);
 
   await t.test("read: a session open in its terminal is listed and read", async () => {
@@ -90,7 +101,13 @@ test("Claude Code: list, read, steer idle and busy, answer a question, continue 
 
   await t.test("answer: Claude's question is held by the hook and answered", async () => {
     await tui.type("Please ASKQ now");
-    await until("the question to be held", async () => /Which one\? Options: Alpha \/ Beta/.test((await adapter.report(id)).question ?? ""));
+    // Held once the hook has it (its choices), not just when the transcript shows it: an answer before the hook connects
+    // goes in as a message, and the question stays open.
+    const held = async () => {
+      const r = await adapter.report(id);
+      return /Which one\? Options: Alpha \/ Beta/.test(r.question ?? "") && r.choices?.length === 2;
+    };
+    await until("the question to be held", held, 60_000);
     assert.deepEqual(await follow("answer", "Beta, please"), { ok: true });
     await until("the answer to come back from the model", () => tui.screen().includes("ACK RESULT"), 60_000);
     assert.match(tui.screen(), /Allowed by PermissionRequest hook/);

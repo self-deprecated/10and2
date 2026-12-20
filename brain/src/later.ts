@@ -23,7 +23,7 @@
 // tail ("call me when that's done") is a call-back started then, on the last step's thread, ringing only as Call me back
 // allows. A step not sent drops the rest, and the tail with it.
 import { createHash, randomUUID } from "node:crypto";
-import type { Action, Adapter, Held, LaterLink, LaunchProfile, Report, Schedule, SetAnswer, WorkItem } from "./adapter.ts";
+import { replyPromptOf, sameReplyPrompt, type Action, type Adapter, type Held, type LaterLink, type LaunchProfile, type ReplyPrompt, type Report, type Schedule, type SetAnswer, type WorkItem } from "./adapter.ts";
 import { newThreadTarget } from "./drafts.ts";
 import { followNewOf } from "./follow.ts";
 import { keyWords, nameKey } from "./handles.ts";
@@ -31,18 +31,19 @@ import { LIMITS, type Limits } from "./levels.ts";
 import {
   clockOff, computerOf, forRest, hasIt, LATER_MOST, LATER_NONE, laterFull, notBack, offlineGoes, offlineNotSent, rulesOff, scheduledLine, sendSentence, startSentence, startsOff,
   notStarted, notSetUpWaiting, offlineNotStarted, stoppedOfflineStart, stoppedWontStart, wentOffline,
-  LATER_NO_COMPUTER, notFound, STOPPING, stoppedMaybeSent, stoppedOffline, TOO_LATE, tooLateSentence, tooMuchAccess, tooOld, updateToSend, VIA_SAID, waitingApp, waitingFree, waitingOn, waitingOnline,
+  LATER_NO_COMPUTER, changedPrompt, notFound, STOPPING, stoppedMaybeSent, stoppedOffline, TOO_LATE, tooLateSentence, tooMuchAccess, tooOld, updateToSend, VIA_SAID, waitingApp, waitingFree, waitingOn, waitingOnline,
   bareHour, laterSentence, manyFor, manyWaiting, NOTHING_WAITING, nothingSentTo, notTaken, reasonSaid, roomLeft, spokenPast, STOPPED_START, moreWaiting, stoppedMaybeSaid, stoppedOneOf, stoppedRestMaybe,
   stoppedRestWont, stoppedSend, stoppedWont, stoppingRest, STOPPING_NOW, notWaiting, stillWaiting, stillWaitingCount, stoppedMaybeTo, stoppedWontTo, stoppingTo, threadsNamed, tooLateFor, tooLateMaybe, tooLateSaid, tooLateStopped, tooLateStopping, tooLateWaiting, tooLateWont, whichOne,
   whichThread, whichTimes, type Handed, type LaterSaid,
   CHAIN_LONGER, CHAIN_MOST, CHAIN_WHYS, chainDid, chainRoom, chainScheduledLine, chainSentence, chainStartSentence, chainsOne, justFinished, moreSteps, thenLine, type ChainWhy, type Tail,
 } from "./later-lines.ts";
 import { NEWS_MS, type Duty, type ReachOut } from "./reach.ts";
-import { trackChange } from "./proposals.ts";
+import { changedNames, trackChange } from "./proposals.ts";
+import { spokenPlaces, withoutMachine } from "./places.ts";
 import type { Track } from "./analytics.ts";
 import { possessive } from "./receipts.ts";
 import { phoneZoneIn } from "./ring.ts";
-import type { Proposal, Store } from "./store.ts";
+import type { Proposal, ProposalTarget, Store } from "./store.ts";
 import { keptName } from "./thread-models.ts";
 import { describe, realClock, type Clock, type Timer } from "./util.ts";
 import type { Waits } from "./waits.ts";
@@ -125,6 +126,8 @@ export type LaterTarget = {
   itemId: string | null;
   handle: string;
   group?: string;
+  /** Also follows a missed or refused message back into Drafts. */
+  replyPrompt?: ReplyPrompt;
   guard: Schedule["guard"];
   state: "pending" | "held" | "refused" | "done";
   held?: Held;
@@ -308,7 +311,7 @@ export type LaterRow = { id: string; said: string; note?: string; leftMs: number
 
 export type LaterDeps = {
   store: Store;
-  adapter: Pick<Adapter, "list"> & Partial<Pick<Adapter, "laterLinks" | "watchLater" | "timeZone" | "connectionStatus" | "report" | "connected" | "appOf">>;
+  adapter: Pick<Adapter, "list"> & Partial<Pick<Adapter, "laterLinks" | "watchLater" | "timeZone" | "connectionStatus" | "report" | "connected" | "appOf" | "places">>;
   log: (m: string) => void;
   clock?: Clock;
   limits?: () => Limits;
@@ -354,7 +357,7 @@ export async function afterStart(
 ): Promise<{ follows: boolean; called: string | null }> {
   const follows = followNewOf(d.store).choice !== "never";
   d.store.saveFirstAsk(o.itemId, { text: o.message, at: new Date(o.at).toISOString(), complete: true }, o.at);
-  const project = o.place.replace(/, on [\w-]+$/, "");
+  const project = withoutMachine(o.place);
   const newName = (p: string) => `your new thread in ${p}`;
   const names = [...(o.title ? [o.title] : []), ...[newName(o.place), newName(project)].flatMap((n) => [n, n.replace(/^your /, "")])];
   if (o.conversationId) for (const n of new Set([...names, "new thread", "your new thread"])) d.store.alias(o.conversationId, nameKey(n), o.itemId);
@@ -475,12 +478,14 @@ export class Later {
       const action = o.actions[i];
       if (!link) return { line: LATER_NO_COMPUTER };
       if (!link.tool) return { line: tooOld(link.machine, computers) };
+      const local = this.local(action, link);
+      const org = link.orgRefusal?.(local);
+      if (org) return { error: org };
       if (link.rules === "off") return { line: rulesOff(link.machine, computers) };
       if (action.kind === "start_work") {
         if (link.rules !== "start") return { line: startsOff(link.machine, computers) };
         if (MODES.indexOf(action.profile.runtimeMode) > MODES.indexOf(link.ceiling)) return { line: tooMuchAccess(link.machine, computers) };
       }
-      const local = this.local(action, link);
       const no = link.allows(local);
       if (no) return { error: no };
     }
@@ -506,17 +511,26 @@ export class Later {
    */
   async make(o: {
     proposalId: string; conversationId: string; via: LaterRule["made"]["via"]; at: number; zone: string; said: string;
-    send?: { message: string; targets: { itemId: string; handle: string; group?: string }[] };
+    send?: { message: string; targets: ProposalTarget[] };
     start?: { placeId: string; place: string; title: string | null; message: string; profile: LaunchProfile; model?: NonNullable<Proposal["fields"]["model"]> };
     chain?: {
-      after: { itemId: string; handle: string; lastRunAt: string | null }; notBefore?: number; next: { itemId: string; handle: string; group?: string; message: string }[]; tail: Tail | null; watchMs: number;
+      after: ProposalTarget & { lastRunAt: string | null }; notBefore?: number; next: (ProposalTarget & { message: string })[]; tail: Tail | null; watchMs: number;
       finished?: boolean; sent?: JustSent;
     };
   }, write: (rule: LaterRule) => void): Promise<{ rule: LaterRule; line: string } | { refused: string }> {
     const now = this.now();
-    const items = new Map((await this.d.adapter.list().catch(() => [] as WorkItem[])).map((i) => [i.id, i]));
-    const missing = [...(o.send?.targets ?? []), ...(o.chain?.next ?? [])].find((t) => !items.has(t.itemId));
+    const live = await this.d.adapter.list().catch(() => [] as WorkItem[]);
+    const items = new Map(live.map((i) => [i.id, i]));
+    const names = [...(o.send?.targets ?? []), ...(o.chain?.next ?? []), ...(o.chain ? [o.chain.after] : [])];
+    const changed = changedNames(names, live);
+    // A chain can still watch a trigger whose computer hasn't loaded its view yet (finishedSince).
+    const missing = names.find((t) => changed.has(t.itemId) || items.get(t.itemId)?.settled ||
+      (!items.has(t.itemId) && (t !== o.chain?.after || listedOn(this.d.adapter, t.itemId))));
     if (missing) return { refused: notFound(missing.handle) };
+    if (o.start) {
+      const place = spokenPlaces(this.d.adapter.places?.() ?? []).find((p) => p.id === o.start!.placeId);
+      if (place ? place.name.normalize() !== o.start.place.normalize() : listedOn(this.d.adapter, o.start.placeId)) return { refused: notFound(o.start.place) };
+    }
     const id = `${LATER_PREFIX}${o.proposalId}`;
     // A first step judged here: the follow-up just sent, and its last look a minute before its watch ends, set as it's
     // written, so neither waits on a judge that can list the threads (the skeptic's review of 4-J).
@@ -535,7 +549,15 @@ export class Later {
       const link = this.linkOf(t.itemId);
       const local = link?.prefix && t.itemId.startsWith(link.prefix) ? t.itemId.slice(link.prefix.length) : t.itemId;
       const machine = link?.machine ?? "your computer";
-      const g = guard(items.get(t.itemId)!);
+      const item = items.get(t.itemId)!;
+      const replyPrompt = replyPromptOf(item);
+      // The guard at firing must refer to the question the user agreed to. A schedule's
+      // wire format can only bind a question by ID. Don't queue an unidentifiable answer.
+      if ((t.replyPrompt !== undefined && !sameReplyPrompt(t.replyPrompt, replyPrompt)) ||
+        (replyPrompt && (!replyPrompt.id || replyPrompt.kind === "held" || replyPrompt.kind === "approval"))) {
+        return { refused: changedPrompt(t.handle) };
+      }
+      const g = guard(item);
       let step: LaterTarget["step"];
       if (c) {
         const after = i === 0 ? c.after : { itemId: sends[i - 1].itemId, handle: sends[i - 1].handle, lastRunAt: null };
@@ -547,13 +569,13 @@ export class Later {
         };
       }
       targets.push({
-        id: `${id}-${c ? i + 1 : 1}:${local}`, machine, prefix: link?.prefix ?? "", itemId: t.itemId, handle: t.handle, ...(t.group !== undefined ? { group: t.group } : {}), guard: g, state: "pending",
+        id: `${id}-${c ? i + 1 : 1}:${local}`, machine, prefix: link?.prefix ?? "", itemId: t.itemId, handle: t.handle, ...(t.group !== undefined ? { group: t.group } : {}), replyPrompt, guard: g, state: "pending",
         ...(step ? { step } : {}),
       });
     }
     if (o.start) {
       const link = this.linkOf(o.start.placeId);
-      const project = o.start.place.replace(/, on [\w-]+$/, "");
+      const project = withoutMachine(o.start.place);
       const machine = link?.machine ?? "your computer";
       const cross = !!c && this.linkOf(c.after.itemId)?.machine !== machine;
       const step = c ? { step: { after: c.after, message: o.start.message, armed: true, ...(c.notBefore !== undefined ? { notBefore: c.notBefore } : {}), cross, ...judged(cross, c) } } : {};
@@ -562,7 +584,7 @@ export class Later {
     const rule: LaterRule = {
       v: c ? 2 : 1, kind: "later", id, made: { at: now, via: o.via, conversationId: o.conversationId, proposalId: o.proposalId, said: o.said },
       ...(o.send ? { send: { message: o.send.message } } : {}),
-      ...(o.start ? { start: { ...o.start, project: o.start.place.replace(/, on [\w-]+$/, "") } } : {}),
+      ...(o.start ? { start: { ...o.start, project: withoutMachine(o.start.place) } } : {}),
       at: o.at, until: c ? now + c.watchMs : o.at + WINDOW_MS, zone: o.zone, targets,
       ...(c ? { chain: { watchMs: c.watchMs, tail: c.tail } } : {}),
     };
@@ -639,7 +661,8 @@ export class Later {
     const strip = (id: string) => (t.prefix && id.startsWith(t.prefix) ? id.slice(t.prefix.length) : id);
     const action: Action = rule.start
       ? { kind: "start_work", placeId: strip(rule.start.placeId), ...(rule.start.title ? { title: rule.start.title } : {}), message: rule.start.message, profile: rule.start.profile, ...(rule.start.model ? { model: rule.start.model.id } : {}) }
-      : { kind: "follow_up", itemId: strip(t.itemId!), message: wordsOf(rule, t) };
+      : { kind: "follow_up", itemId: strip(t.itemId!), message: wordsOf(rule, t),
+          ...(t.replyPrompt?.kind === "input" && t.replyPrompt.id ? { questionId: t.replyPrompt.id } : {}) };
     // A chain's step (4-J): judged on its own computer as `after` (the thread there, and its run it waits past), or here
     // and handed over as due now once its thread finished.
     const s = t.step;
@@ -817,7 +840,8 @@ export class Later {
       const s = rule.start;
       this.d.store.keepReply(s
         ? { id: kept, threadId: newThreadTarget({ placeId: s.placeId, profile: s.profile.name, ...(!s.model ? {} : s.model.said ? { model: keptName(s.model) } : { defaultModel: s.model.name, defaultProvider: s.model.provider ?? null }) }), threadName: s.place, project: s.place, text: s.message, note: null, draftId: null, conversationId: rule.made.conversationId, keptAt: done.at }
-        : { id: kept, threadId: t.itemId!, threadName: t.handle, project: t.group ?? "", text: words, note: null, draftId: null, conversationId: rule.made.conversationId, keptAt: done.at });
+        : { id: kept, threadId: t.itemId!, threadName: t.handle, project: t.group ?? "", text: words, note: null, draftId: null, conversationId: rule.made.conversationId, keptAt: done.at,
+            ...(t.replyPrompt !== undefined ? { replyPrompt: t.replyPrompt } : {}) });
     }
     // A chain's step is due when its thread finished (`met`, its computer's or this brain's), not at a time (4-J).
     const at = t.step ? (done.met ?? (t.step.met !== undefined ? dueOf(t) : undefined) ?? done.firedAt ?? done.at) : rule.at;
@@ -1696,7 +1720,7 @@ export type LaterReadback = { names: string[]; at: number | null };
 
 /** `p`'s names and time, as a stop names it (`LaterReadback`): a start's project as `make` writes the rule's. */
 export function readbackOf(p: { targets: { handle: string }[]; fields: { place?: string; at?: number } }): LaterReadback {
-  const project = p.fields.place?.replace(/, on [\w-]+$/, "");
+  const project = p.fields.place && withoutMachine(p.fields.place);
   return { names: [...p.targets.map((t) => t.handle), ...(project ? [project, `new thread in ${project}`] : [])], at: p.fields.at ?? null };
 }
 

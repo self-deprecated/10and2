@@ -48,7 +48,13 @@ runs_what_exists() {
 
 # --- the stand-ins (standin.mjs), and the user's systemd ---
 mkdir -p /run/standin
-echo "127.0.0.1 10and2.selfdep.com" >> /etc/hosts
+echo "127.0.0.1 10and2.selfdep.com mcp.lovable.dev" >> /etc/hosts
+# The user's browser, where they approve what they're shown: it follows the address it's given, redirects and all.
+cat > /usr/local/bin/xdg-open <<'EOF'
+#!/bin/sh
+exec node -e 'fetch(process.argv[1]).then((r) => r.text(), () => {})' "$1"
+EOF
+chmod 755 /usr/local/bin/xdg-open
 # npm's `latest`: the release to upgrade from, else the package under test.
 if [[ $scenario == upgrade ]]; then echo "$old"; else echo "$new"; fi > /run/standin/latest
 node /test/standin.mjs >/run/standin/standin.log 2>&1 &
@@ -87,8 +93,10 @@ upgrade)
   check "status ends well" is "$code" 0
   check "status says it starts at login" has "Starts at login"
   check "every file the service runs is there" runs_what_exists
-  # The connector that was running carries on until the service starts again: at the next login, or now.
-  service restart
+  # Restart the older service the way status and the README tell the user to.
+  check "status explains how to start the installed version" has "10and2 autostart on"
+  run "10and2 autostart on"
+  check "the login service restarts" is "$code" 0
   check "after a restart it's linked again, as $new" linked "$new"
   run "10and2 status"
   check "status says it's connected" has "Connected to"
@@ -114,6 +122,13 @@ readme)
         check "status ends well" is "$code" 0
         check "status says it's connected" has "Connected to"
         check "status says it starts at login" has "Starts at login" ;;
+      "10and2 check")
+        # This fresh computer is connected, but the README hasn't added the first project yet.
+        check "check asks the cloud with this computer's key" grep -q "cloud: check$" /run/standin/events
+        check "check exits unsuccessfully with no projects" is "$code" 1
+        check "check identifies the empty computer" has "No projects are visible on installtest"
+        check "check explains how to continue" has "Open a project"
+        check "check never claims to have read a reply" lacks "read one reply on" ;;
       "10and2 whoami")
         check "whoami ends well" is "$code" 0
         check "whoami names the account" has "Signed in as driver@example.com"
@@ -122,6 +137,21 @@ readme)
         check "agents ends well" is "$code" 0
         check "agents saves the choice" has "Saved"
         check "agents restarts the connector" has "restarted" ;;
+      "10and2 project")
+        # Typed in the home folder, so that's the folder it registers.
+        check "project add ends well" is "$code" 0
+        check "project add says what it added" has "Added node"
+        check "the folder is saved in connector.json" node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).registeredProjects?.includes("/home/node") ? 0 : 1)' "$CONFIG/connector.json"
+        check "project add restarts the connector" has "restarted"
+        check "it's linked again, as $new" linked "$new" ;;
+      "10and2 features")
+        check "features ends well" is "$code" 0
+        check "features lists documents" has "documents" ;;
+      "10and2 lovable")
+        check "lovable login ends well" is "$code" 0
+        check "lovable login says it's signed in" has "Signed in to Lovable"
+        check "Lovable handed this computer its tokens" grep -q "lovable: token$" /run/standin/events
+        check "lovable login restarts the connector" has "restarted" ;;
       "10and2 revoke")
         check "revoke ends well" is "$code" 0
         check "revoke says it's disconnected" has "Disconnected"

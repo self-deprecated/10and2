@@ -2,7 +2,7 @@
 // (fixtures/cursor/cursor.mjs) for its runs. No real Cursor, no model, no network.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -66,6 +66,18 @@ test("paths are Cursor's own: the folder's MD5 for chats, its slug for transcrip
   assert.deepEqual(transcriptPaths("/c", "/home/me/proj", "abc").map((p) => p.replaceAll(sep, "/")), ["/c/projects/home-me-proj/agent-transcripts/abc/abc.jsonl", "/c/projects/home-me-proj/agent-transcripts/abc.jsonl"]);
   assert.equal(asked("<user_info>OS</user_info>\n<user_query>\nFix it\n</user_query>"), "Fix it");
   assert.equal(asked("Plain words"), "Plain words");
+});
+
+test("a setup check refuses a Cursor transcript that disappeared while its chat is still visible", async (t) => {
+  const h = harness(t), chat = h.chat([user("Ask"), assistant("Canary"), ended()]);
+  await h.adapter.start();
+  assert.equal((await h.adapter.report(chat.id, "setup")).text, "Canary");
+  const contents = readFileSync(chat.path, "utf8");
+  writeFileSync(chat.path, contents.replace("Canary", "      "));
+  assert.equal((await h.adapter.report(chat.id, "setup")).text.trim(), "");
+  unlinkSync(chat.path);
+  assert.equal((await h.adapter.report(chat.id)).text, "Canary");
+  await assert.rejects(h.adapter.report(chat.id, "setup"), /couldn't be read/);
 });
 
 test("chats are listed with their state, title and folder; subagents, empty, hidden and old ones aren't", async (t) => {

@@ -10,8 +10,8 @@
 import { randomUUID } from "node:crypto";
 import type { WorkItem } from "../adapter.ts";
 import {
-  afterHandoff, assembleDecisionReply, BATCH_MAX, cardOf, carriedOut, chunked, commitSaid, commitVetoSaid, currentKey, DECK_GOES, decisionCoverageOf, driftOf, handled, handoffMessage, lessSettled, namesActionSaid, namesHandle, planCommit,
-  planHash, safeName, sameSource, snapOf, stageDecision, startDecisionWalk, stepDecisionWalk, undecidedCount, undoDecision,
+  afterHandoff, assembleDecisionReply, BATCH_MAX, cardOf, carriedOut, chunked, commitSaid, commitVetoSaid, currentKey, DECK_GOES, decisionCoverageOf, driftOf, handled, handoffMessage, lessSettled, namesActionSaid, namesHandle, planCommit, positiveOf,
+  keptWritten, planHash, safeName, sameSource, snapOf, stageDecision, startDecisionWalk, stepDecisionWalk, undecidedCount, undoDecision,
   type CommitStep, type DeckCommit, type DecisionMember, type DecisionWalk, type DeckStep, type ExecutedReceipt, type MemberSnap, type TriageScope,
 } from "../decisions.ts";
 import { buildReplyDeck, DECIDE_AT_ONCE, type DeckThread, type DecisionModel } from "../decisions-extract.ts";
@@ -140,6 +140,16 @@ function present(deps: ToolDeps, ctx: Ctx, id: string, w: DecisionWalk, step: Ex
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const listed = (xs: string[]) => (xs.length <= 2 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
 
+/** User utterances that decline, defer, or negate picking an affirmative option (guards against backend translating "Of course, not now." / "Not everyone." / "Absolutely no opt-in." / "No." into an option's label). */
+const PICK_REFUSAL = /\b(?:not now|not right now|not yet|don't|do not|never|nope|nah|no thanks|(?:of course|absolutely|definitely)\s+(?:not|no)|hold off|hold on|pause it|pause that|skip it|skip this|pass on|cancel|scratch\s+(?:that|it)|forget\s+(?:that|it)|disregard|abort|never\s*mind|strike\s+(?:that|it)|take\s+(?:that|it)\s+back|undo(?:\s+(?:that|it))?)\b|(?:^|[.!?]\s*)\W*(?:not|no|wait|stop)\b|^\W*(?:nope|nah|never|pass|skip)\W*$|^\W*(?:of course|absolutely|definitely|sure|yeah|yes)[\s,.;:!-]+(?:not|no)\b/i;
+const NEGATIVE_OPTION = /^(?:no\b|hold\b|skip\b|pause\b|don'?t\b|do not\b|keep\b|none\b|defer\b|cancel\b|leave\b)/i;
+const namesOptionLabel = (said: string, label: string) => {
+  const words = label.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 3 && !/^(?:the|and|for|with|only|from|that|this|yes|yeah|yep|sure|okay|ahead|option|choice)$/.test(w));
+  if (!words.length) return false;
+  const norm = ` ${said.toLowerCase().replace(/[^a-z0-9\s]/g, " ")} `;
+  return words.some((w) => norm.includes(` ${w} `));
+};
+
 /** A step of the commit as it's said: "Settle 5 threads, keeping Connect ASOAtlas open". */
 function describeStep(s: CommitStep, handleOf: (id: string) => string): string {
   const ts = s.targetIds.map(handleOf);
@@ -215,6 +225,15 @@ export async function runDeck(args: any, deps: ToolDeps, ctx: Ctx): Promise<Tool
     };
   }
 
+  // Messages sent to its threads since the deck was made: a card or member answered that way is decided, kept.
+  if (w.source.kind === "triage" && !w.commit) {
+    const synced = keptWritten(w, writtenSince(deps, Date.parse(w.sourceAt) || 0));
+    if (synced !== w) {
+      w = synced;
+      deps.store.saveDecisionWalk(id, w, now);
+    }
+  }
+
   if (go === "more") {
     const key = currentKey(w);
     const c = key ? cardOf(w, key) : null;
@@ -226,6 +245,42 @@ export async function runDeck(args: any, deps: ToolDeps, ctx: Ctx): Promise<Tool
     const was = w;
     const r = stageDecision(w, { n: typeof args.n === "number" ? args.n : null, choice: typeof args.choice === "string" ? args.choice : null, answer: typeof args.answer === "string" ? args.answer : null, until: typeof args.until === "string" ? args.until : null });
     if ("error" in r) return { error: r.error };
+    const userSaid = ctx.lastSaid?.()?.trim() ?? "";
+    const userNorm = userSaid.replace(/[‘’]/g, "'");
+    const pos = userNorm ? positiveOf(userNorm) : "";
+    const normWords = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const hasNegatedClause = !!userNorm && normWords(pos) !== normWords(userNorm);
+    const rawClauses = userNorm
+      ? userNorm.split(/(?<=[.!?])\s+|[,;—–]+|\s+-+\s+|(?=\bbut\b)|\band\s+(?=(?:(?:i|we|let'?s|please|kindly)\s+)*(?:don'?t|do\s+not|never|not\b|no\b|wait\b|stop\b|cancel\b|scratch\b|forget\b|undo\b))/i).map((c) => c.trim()).filter(Boolean)
+      : [];
+    const CLAUSE_RETRACT = /^(?:(?:but|and|actually|well|so|um|uh|oh|please|just)\s+)*(?:wait|stop|hold\s+on|hold\s+off|cancel|scratch|forget|undo|never\s*mind|disregard|abort|pass|skip|not|no|nope|nah)\b/i;
+    const isNegClause = (cl: string) => !positiveOf(cl) || PICK_REFUSAL.test(cl) || CLAUSE_RETRACT.test(cl);
+    if (userNorm && (PICK_REFUSAL.test(userNorm) || hasNegatedClause || rawClauses.some(isNegClause))) {
+      const safeNegative = r.staged.intent === "keep" || r.staged.intent === "park" || NEGATIVE_OPTION.test(r.option.label.trim());
+      const pickedCard = cardOf(w, r.key)?.card;
+      const partialBatch = !!pickedCard && pickedCard.members.length > 1 && r.staged.excludedHandles.length > 0;
+      // An option echoed before a refusal ("Everyone? No.", "Everyone, absolutely not.", "Everyone, not now.") or
+      // followed by a retraction ("Pick everyone, wait.", "Pick everyone, stop.", "Pick everyone. Actually, wait.") is
+      // NEVER an explicit positive pick: only a non-question positive clause AFTER a negation or with a selection verb
+      // that isn't later retracted can override.
+      const SELECT_VERB = /\b(?:do|pick|choose|select|use|keep|want|prefer|go\s+with|take|approve|settle|archive|snooze|merge)\b/i;
+      let sawNeg = false;
+      const positiveChoices: string[] = [];
+      for (const cl of rawClauses) {
+        if (isNegClause(cl)) {
+          sawNeg = true;
+          const contrastsOther = !!pickedCard && pickedCard.options.some((o) => o.id !== r.option.id && namesOptionLabel(cl, o.label));
+          if (!contrastsOther || namesOptionLabel(cl, r.option.label)) positiveChoices.length = 0;
+          continue;
+        }
+        if (cl.endsWith("?")) continue;
+        if (sawNeg || SELECT_VERB.test(cl)) positiveChoices.push(cl);
+      }
+      const explicitPositivePick = positiveChoices.some((cl) => namesOptionLabel(cl, r.option.label));
+      if (!safeNegative && !partialBatch && !explicitPositivePick) {
+        return { error: "The user's words sound like a refusal or deferral, not an affirmative pick for that option. Do not stage it; ask whether they want to skip, pick another option, or come back to it later." };
+      }
+    }
     w = cancelCommit(deps, r.walk);
     deps.store.saveDecisionWalk(id, w, now);
     const handleOf = handles(deps, w);
@@ -279,10 +334,23 @@ export async function runDeck(args: any, deps: ToolDeps, ctx: Ctx): Promise<Tool
     const r = undoDecision(w, typeof args.n === "number" ? args.n : null);
     if ("error" in r) return { error: r.error };
     const stopped = !!r.walk.commit;
+    const pid = w.commit?.pending?.proposalId;
+    const inFlight = !!w.commit?.claimed || (pid ? deps.store.proposal(pid)?.state === "executing" : false);
+    const hadExecuted = w.executed.length > 0 || inFlight;
     const next = cancelCommit(deps, r.walk);
     deps.store.saveDecisionWalk(id, next, now);
     const c = cardOf(next, r.key);
-    return { undone: r.staged.label, n: c?.n, instruction: `Say in a few words that the pick for card ${c?.n ?? ""} (${r.staged.label}) is taken back; nothing had changed.${stopped ? " The commit under way is called off too." : ""} Then wait.` };
+    const target = c && c.card !== c.parent ? `card ${c.n} (${safeName(c.card.title)})` : `card ${c?.n ?? ""}`;
+    const unchanged = inFlight
+      ? "a step already in flight may still complete, and no further changes will be made"
+      : hadExecuted ? "no further changes were made" : "nothing had changed";
+    const stopNote = stopped
+      ? (inFlight ? " The rest of the commit is stopped." : " The commit under way is called off too.")
+      : "";
+    const lead = `Say in a few words that the pick for ${target} (${r.staged.label}) is taken back; ${unchanged}.${stopNote} We're back on ${target}: present it so they can make a new pick, or wait.`;
+    const again = stepDecisionWalk(next, { go: "again" }, ctx.conversationId);
+    if (again.kind === "card") return { undone: r.staged.label, ...present(deps, ctx, id, again.walk, again, [lead]) };
+    return { undone: r.staged.label, n: c?.n, instruction: lead };
   }
 
   if (go === "review") return review(deps, w, name);
@@ -727,6 +795,18 @@ function receiptOf(step: CommitStep, state: string, result: string | null, ids: 
 
 /** The threads proposal `pid` went to, by its operations. */
 const wentOf = (deps: ToolDeps, pid: string, ids: readonly string[]) => new Set(ids.filter((i) => deps.store.operation(`${pid}:${i}`)?.state === "done"));
+
+/** The threads a message of the user's (never a deck's own step) went to since `since` (ms). */
+function writtenSince(deps: ToolDeps, since: number): Set<string> {
+  const out = new Set<string>();
+  for (const p of deps.store.recentProposals(50)) {
+    if (p.createdAt < since || p.action !== "follow_up" || p.fields.deckWalkId || p.fields.walkId) continue;
+    const ids = p.targets.map((t) => t.itemId);
+    if (p.state === "executed") ids.forEach((i) => out.add(i));
+    else if (p.state === "partial") wentOf(deps, p.id, ids).forEach((i) => out.add(i));
+  }
+  return out;
+}
 
 /** Steps whose skipped threads mean the pick can't be counted done: a message (its answers kept staged) and a merge. */
 const keepsStagedWhenMoved = (s: CommitStep) => s.kind === "reply" || s.kind === "answer" || s.kind === "follow_up" || s.kind === "handoff";

@@ -5,8 +5,8 @@ import { execFileCommand } from "../command.ts";
 
 export type T3Session = { token: string; sessionId: string; expiresAt: string };
 
-/** Read the thread list and run thread commands; nothing else (no provider, file or terminal access). */
-export const CONNECTOR_SCOPES = ["orchestration:read", "orchestration:operate"] as const;
+/** Read the thread list, usage summaries and run thread commands (no provider management, file or terminal access). */
+export const CONNECTOR_SCOPES = ["orchestration:read", "orchestration:operate", "diagnostics:read"] as const;
 
 /** The locally installed T3 CLI, with optional leading arguments. */
 export type Cli = readonly string[];

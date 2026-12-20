@@ -17,10 +17,10 @@ import { t3Home } from "./t3/adapter.ts";
 import { geminiDir, isGemini } from "./gemini/source.ts";
 import { copilotDir } from "./copilot/source.ts";
 import { processes } from "./acp/processes.ts";
-import { cursorConfigDir } from "./cursor/paths.ts";
+import { cursorConfigDir, cursorDataDir } from "./cursor/paths.ts";
 import { openChats } from "./cursor/open.ts";
 
-export type Found = { agent: Agent; name: string; installed: boolean; version: string | null; sessions: number | null; open: number | null };
+export type Found = { agent: Agent; name: string; installed: boolean; version: string | null; sessions: number | null; open: number | null; hint?: string };
 
 export const NAMES: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
 /** The order they're shown in. */
@@ -107,10 +107,13 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
   const opencodeData = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode");
   const oc = (() => { try { return openCodeCounts(opencodeData); } catch { return null; } })();
   const t3Cli = env.T3_CLI ?? "t3";
-  const cursorChats = join(cursorConfigDir(env), "chats");
+  const cursorDir = cursorConfigDir(env);
+  const cursorChats = join(cursorDir, "chats");
+  const cursorIdePresent = hasCursorDir(env);
   const gemini = geminiDir(env), copilot = copilotDir(env);
   const commands: [Agent, string][] = [["claude", "claude"], ["codex", "codex"], ["pi", "pi"], ["opencode", "opencode"], ["t3", t3Cli], ["gemini", "gemini"], ["copilot", "copilot"], ["cursor", "cursor-agent"]];
   const [claude, codex, pi, opencode, t3, geminiV, copilotV, cursor] = await Promise.all(commands.map(([agent, bin]) => only && !only(agent) ? null : onPath(bin, env, answerMs, leave)));
+  const cursorMissingCli = (!only || only("cursor")) && cursor === null && cursorIdePresent;
   const found: Found[] = [
     { agent: "claude", name: NAMES.claude, installed: claude !== null || existsSync(join(claudeDir, "projects")), version: claude || null,
       sessions: recentFiles(join(claudeDir, "projects"), /\.jsonl$/, 1), open: liveRegistries(join(claudeDir, "sessions")) },
@@ -120,7 +123,8 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
       sessions: recentFiles(join(piDir, "sessions"), /\.jsonl$/, 1), open: liveRegistries(join(piDir, "10and2")) },
     // Cursor's CLI agent: each chat is `chats/<folder hash>/<id>/` with a meta.json Cursor rewrites as it changes.
     { agent: "cursor", name: NAMES.cursor, installed: cursor !== null || existsSync(cursorChats), version: cursor || null,
-      sessions: recentFiles(cursorChats, /^meta\.json$/, 2), open: (() => { try { return openChats(cursorChats).size; } catch { return null; } })() },
+      sessions: recentFiles(cursorChats, /^meta\.json$/, 2), open: (() => { try { return openChats(cursorChats).size; } catch { return null; } })(),
+      ...(cursorMissingCli ? { hint: "cursor-agent CLI not on PATH" } : {}) },
     { agent: "opencode", name: NAMES.opencode, installed: opencode !== null || existsSync(opencodeData), version: opencode || null, sessions: oc?.sessions ?? null, open: oc?.open ?? null },
     // Gemini CLI keeps no record of what's open: its running processes are counted instead.
     { agent: "gemini", name: NAMES.gemini, installed: geminiV !== null || existsSync(join(gemini, "tmp")), version: geminiV || null,
@@ -137,10 +141,29 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
   return ORDER.map((a) => found.find((f) => f.agent === a)!);
 }
 
+/** Whether a Cursor folder (`~/.cursor`, or CURSOR_CONFIG_DIR / CURSOR_DATA_DIR when explicitly set) exists on disk. */
+function hasCursorDir(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.CURSOR_CONFIG_DIR?.trim() || env.CURSOR_DATA_DIR?.trim()) {
+    return [env.CURSOR_CONFIG_DIR?.trim(), env.CURSOR_DATA_DIR?.trim()].some((d) => !!d && existsSync(d));
+  }
+  const home = env.HOME || env.USERPROFILE || homedir();
+  return [cursorConfigDir(env), cursorDataDir(env), join(home, ".cursor")].some((d) => existsSync(d));
+}
+
+/**
+ * Actionable warning when Cursor IDE (`~/.cursor`) is present or Cursor is enabled in settings, while the
+ * `cursor-agent` CLI isn't on PATH. Null when `cursor-agent` is available or Cursor isn't relevant on this machine.
+ */
+export function cursorCliWarning(env: NodeJS.ProcessEnv = process.env, enabled = false): string | null {
+  if (which("cursor-agent", env)) return null;
+  if (!enabled && !hasCursorDir(env)) return null;
+  return "Cursor was detected on this computer, but the `cursor-agent` CLI isn't on PATH. 10 & 2 connects to Cursor's CLI agent, not the editor directly. Install it from https://cursor.com/cli, sign in with `cursor-agent login`, and verify with `cursor-agent --version`.";
+}
+
 /** "2.1.321 · 14 sessions · 2 open now", or "not found". */
 export function describeFound(f: Found): string {
   if (isBuilder(f.agent)) return f.installed ? "signed in" : `not signed in · 10and2 ${f.agent} login`;
-  if (!f.installed) return "not found";
-  const parts = [f.version, f.sessions === null ? null : `${f.sessions} session${f.sessions === 1 ? "" : "s"}`, f.open ? `${f.open} open now` : null];
+  if (!f.installed) return f.hint ?? "not found";
+  const parts = [f.version, f.hint, f.sessions === null ? null : `${f.sessions} session${f.sessions === 1 ? "" : "s"}`, f.open ? `${f.open} open now` : null];
   return parts.filter(Boolean).join(" · ") || "found";
 }

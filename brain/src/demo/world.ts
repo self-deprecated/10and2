@@ -73,7 +73,7 @@ export async function demoWorld(shared: DemoShared): Promise<ServerDeps & { ring
   // The account's phone (`Ringer.mirror`, from the host) and the demo's own engine, on Long Haul's limits (the review
   // account's), as main.ts and the cloud wire the real brain's.
   const ringer = new Ringer({ waits, store, send: shared.ringSend, canSend: shared.ringCanSend, log, track, clock: shared.clock });
-  const engine = new Engine({ adapter, store, waits, ringer, notify: shared.noteSend, name: (i) => briefing.names().get(i.id) ?? i.title, read: questionReader(briefing, adapter, store), log, track, clock: shared.clock });
+  const engine = new Engine({ adapter, store, waits, ringer, notify: shared.noteSend, name: (i) => briefing.names().get(i.id) ?? i.title, read: questionReader(briefing, adapter), log, track, clock: shared.clock });
   // A demo thread's reply ends a demo call-back's wait as a machine's report would, and wakes the engine.
   wake(adapter, briefing, waits, engine);
   await briefing.refresh();

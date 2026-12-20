@@ -9,7 +9,7 @@ import type { Action, Report, WorkItem } from "../src/contract.ts";
 import { Ledger } from "../src/ledger.ts";
 import { Local } from "../src/local.ts";
 import { parsePolicy } from "../src/policy.ts";
-import { endsAsking, MAX_HELD, parseSchedule, Schedules, SKEW_MS, SLEEP_GAP_MS, TICK_MS, type Held } from "../src/schedules.ts";
+import { endsAsking, KEPT_MS, MAX_HELD, parseSchedule, Schedules, SKEW_MS, SLEEP_GAP_MS, TICK_MS, type Held } from "../src/schedules.ts";
 import { envelope, setUp } from "../src/claude/inbox.ts";
 import { FakeAdapter, item } from "./fakes.ts";
 import { removeDir } from "./fixtures/platform.ts";
@@ -59,7 +59,7 @@ test("a send fires once at its time, never before, through the Ledger under its 
   await run(AT - 1000);
   assert.equal(fake.executed.length, 0, "nothing before its time");
   env.now = AT; await s.tick();
-  assert.deepEqual(fake.executed, [{ action: { kind: "follow_up", itemId: "a", message: "carry on" }, key: "R-r1-1:a" }]);
+  assert.deepEqual(fake.executed, [{ action: { kind: "follow_up", itemId: "a", message: "carry on", replyPrompt: null }, key: "R-r1-1:a" }]);
   await run(AT + 10 * MIN);
   assert.equal(fake.executed.length, 1, "once");
   const h = one()!;
@@ -69,6 +69,34 @@ test("a send fires once at its time, never before, through the Ledger under its 
   assert.equal(h.code, undefined, "on time: no reason it was late");
   assert.deepEqual(h.after, { lastRunAt: null, questionId: null }, "the target at firing, a chain's baseline");
   assert.ok(changes.includes(AT), "an outcome tells the link to notify");
+});
+
+test("a scheduled message cannot answer a new question during the work system's final check", async (t) => {
+  const x = setup(t);
+  let checks = 0;
+  Object.assign(x.fake, { check: async () => {
+    if (++checks === 2) x.fake.items[0] = item("a", { pendingQuestion: true, questionId: "late", questionKind: "input" });
+    return null;
+  } });
+  held(x.set([send()]));
+  await x.run(AT);
+  assert.equal(checks, 2, "preflight, then the check inside the ledger");
+  assert.deepEqual(x.fake.executed, []);
+  assert.equal(x.one()!.state, "not_sent");
+});
+
+test("a scheduled answer to a closed question and a message facing an unidentifiable question both stop", async (t) => {
+  for (const [questionId, live, code] of [
+    ["first", { pendingQuestion: false }, "answered"],
+    [null, { pendingQuestion: true }, "asking"],
+    ["first", { pendingQuestion: true, questionId: "first", questionKind: "approval" }, "asking"],
+  ] as const) {
+    const x = setup(t, { items: [item("a", live)] });
+    held(x.set([send({ guard: { ...send().guard, questionId } })]));
+    await x.run(AT);
+    assert.deepEqual(x.fake.executed, []);
+    assert.deepEqual([x.one()!.state, x.one()!.code], ["not_sent", code]);
+  }
 });
 
 test("asleep over its time: sent on waking inside the window, told as asleep; past the window it's missed, never sent", async (t) => {
@@ -167,7 +195,7 @@ test("an entry for an id still held that can't be taken (other content, a newer 
     assert.ok(!answer.some((h) => h.state === "refused"), "the brain would take it as not sent while it goes");
   }
   await run(AT);
-  assert.deepEqual(fake.executed.map((e) => e.action), [{ kind: "follow_up", itemId: "a", message: "carry on" }], "it goes as first set");
+  assert.deepEqual(fake.executed.map((e) => e.action), [{ kind: "follow_up", itemId: "a", message: "carry on", replyPrompt: null }], "it goes as first set");
   assert.deepEqual(held(set([send({ v: 2 })])).map((h) => [h.id, h.state]), [["R-r1-1:a", "sent"]], "and is answered as sent after");
   assert.equal(one()!.state, "sent");
 });
@@ -273,6 +301,17 @@ test("a restart while firing for T3 Code is sent again only as any send goes: in
   kept.env.gate = true;
   await kept.run(AT + 2 * MIN);
   assert.deepEqual([kept.one()!.state, kept.fake.executed.map((e) => e.key)], ["sent", ["R-r1-1:a"]]);
+  assert.deepEqual(kept.fake.executed[0].action, { ...send().action, replyPrompt: null });
+  // An answer appearing during recovery is as dangerous as one on the first attempt.
+  const lateQuestion = await crashed();
+  let rechecks = 0;
+  Object.assign(lateQuestion.fake, { check: async () => {
+    if (++rechecks === 2) lateQuestion.fake.items[0] = item("a", { pendingQuestion: true, questionId: "late", questionKind: "input" });
+    return null;
+  } });
+  await lateQuestion.s.tick();
+  assert.equal(rechecks, 2);
+  assert.deepEqual([lateQuestion.one()!.state, lateQuestion.fake.executed.length], ["unknown", 0]);
   // The policy lowered over the restart (nothing set up for later now): never sent.
   const lowered = await crashed({ policy: { rules: "off" } });
   await lowered.run(AT + MIN);
@@ -359,6 +398,7 @@ test("each check at firing: what holds it, and what means it's never sent (engin
   await same.run(AT);
   assert.equal(same.one()!.state, "sent", "the question it asked at the yes: the words answer it");
   assert.deepEqual(same.one()!.after, { lastRunAt: null, questionId: "q1" });
+  assert.deepEqual(same.fake.executed[0].action, { ...send().action, replyPrompt: { kind: "unknown", id: "q1" } });
 
   // The work system's own refusal, and 2a's questionId guard, are final.
   const own = setup(t);
@@ -410,7 +450,7 @@ test("the policy's rules, actions and ceiling: refused when it's set, and again 
   assert.deepEqual(refusals({ rules: "send" }, start()), { id: "R-r2-1:start", state: "refused", code: "policy", why: "This computer isn't set to start threads for later." });
   assert.deepEqual(refusals({ rules: undefined }, start()), { id: "R-r2-1:start", state: "refused", code: "policy", why: "This computer isn't set to start threads for later." }, "send, on every install that hasn't chosen");
   assert.deepEqual(refusals({ actions: ["settle"] }, send()), { id: "R-r1-1:a", state: "refused", code: "policy", why: "10 & 2 isn't allowed to send messages on this computer." });
-  assert.deepEqual(refusals({ maxRuntimeMode: "auto" }, start()), { id: "R-r2-1:start", state: "refused", code: "ceiling", why: "This computer doesn't allow that much access for a thread started later." });
+  assert.deepEqual(refusals({ maxRuntimeMode: "auto" }, start()), { id: "R-r2-1:start", state: "refused", code: "ceiling", why: "The Full access profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json." });
 
   // Changed after it was handed over (10and2 agents restarts the connector with the new policy): final at firing.
   for (const [policy, code] of [[{ rules: "send" }, "policy"], [{ rules: "off" }, "policy"], [{ maxRuntimeMode: "auto" }, "ceiling"], [{ actions: ["follow_up"] }, "policy"]] as const) {
@@ -456,8 +496,22 @@ test("a set's entries are checked: its end in the past or more than 74 hours and
   assert.deepEqual(answer[MAX_HELD], { id: `R-r${MAX_HELD}-1:a`, state: "refused", code: "full", why: "This computer holds at most 50 for later." });
 });
 
+test("after an empty view the runner sees a new schedule through the same ledger without another view", async (t) => {
+  const { dir, ledger, s, env, fake, one } = setup(t);
+  const writer = setup(t, { dir, ledger });
+  env.now = AT - TICK_MS;
+  assert.deepEqual(s.view(), []);
+  await s.tick();
+  held(writer.set([send()]));
+  env.now = AT;
+  await s.tick();
+  assert.equal(one()?.firedAt, iso(AT));
+  assert.equal(fake.executed.length, 1);
+});
+
 test("a row written by a newer 10and2 is left as written, reported as needing one, and never fired or cancelled", async (t) => {
   const { s, ledger, fake, set, run } = setup(t);
+  assert.deepEqual(s.view(), []);
   // A newer connector's row, otherwise in this one's shape and due: this one must neither fire nor touch it.
   const body = JSON.stringify({ ...send({ id: "R-new-1:a", v: 2 }), newer: "a field this connector doesn't know" });
   ledger.handle.prepare("INSERT INTO schedules (id, v, device, hash, body, state, extra, set_at) VALUES ('R-new-1:a', 2, 'device-1', 'h', ?, 'waiting', '{}', 1)").run(body);
@@ -482,6 +536,9 @@ test("rows given to another pairing (set up again for another account) are cance
   await now.run(AT);
   assert.equal(now.fake.executed.length, 0);
   assert.ok("held" in now.set([], 1), "the new pairing's seq starts again");
+  now.env.now = T0 + KEPT_MS + 1;
+  await now.s.tick();
+  assert.equal(ledger.handle.prepare("SELECT 1 FROM schedules").get(), undefined, "an empty view still prunes another pairing's old rows");
 });
 
 test("revoked: every waiting row is cancelled", async (t) => {
@@ -590,6 +647,69 @@ test("after: when a thread on this computer finishes cleanly, the message goes; 
   assert.equal(busy.fake.executed.length, 1);
   assert.equal(busy.one("R-c1-1:a")!.state, "sent");
   assert.deepEqual(busy.one("R-c1-1:a")!.after, { lastRunAt: iso(T0 + 71 * MIN), questionId: null }, "the baseline for the step after it");
+});
+
+test("an idle runner has one heartbeat, coalesces a burst and cancels pending work on stop", async (t) => {
+  const { s, fake, env, set, one } = setup(t);
+  const tick = s.tick.bind(s);
+  let looks = 0;
+  s.tick = async () => { looks++; await tick(); };
+  const drain = () => new Promise<void>((done) => setImmediate(done));
+  s.start();
+  try {
+    await drain();
+    assert.equal(looks, 1, "initial recovery");
+    assert.equal((s as any).timer, null, "no second timer for an empty queue");
+    held(set([send()]));
+    for (let n = 0; n < 1000; n++) fake.emit(["a"]);
+    await drain();
+    assert.equal(looks, 2, "one look covers the set and all the changes");
+    assert.equal((s as any).timer, null, "a distant deadline has a heartbeat first");
+    env.now = AT - 1000;
+    await s.tick();
+    assert.ok((s as any).timer, "a near deadline gets its own timer");
+    held(set([]));
+    await drain();
+    assert.equal((s as any).timer, null);
+    assert.equal(one()?.state, "cancelled");
+    env.now += KEPT_MS;
+    fake.emit(["a"]);
+    await drain();
+    assert.equal(one()?.state, "cancelled", "retained at the boundary");
+    env.now++;
+    fake.emit(["a"]);
+    await drain();
+    assert.equal(one(), undefined, "a work change still cleans expired rows");
+    const count = looks;
+    fake.emit(["a"]);
+    s.stop();
+    await drain();
+    assert.equal(looks, count, "no queued callback touches a closed ledger");
+  } finally { s.stop(); }
+});
+
+test("the next heartbeat arms a deadline between two beats and fires exactly once", async (t) => {
+  const { s, fake, env, set, one } = setup(t);
+  env.now = AT - TICK_MS - 3000;
+  held(set([send()]));
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const advance = async (ms: number) => {
+    env.now += ms;
+    t.mock.timers.tick(ms);
+    await new Promise<void>((done) => setImmediate(done));
+  };
+  try {
+    s.start();
+    await advance(0);
+    assert.equal((s as any).timer, null, "the first heartbeat comes before the deadline");
+    await advance(TICK_MS);
+    await advance(2999);
+    assert.equal(fake.executed.length, 0);
+    await advance(1);
+    assert.equal(one()?.firedAt, iso(AT));
+    await advance(TICK_MS);
+    assert.equal(fake.executed.length, 1);
+  } finally { s.stop(); t.mock.timers.reset(); }
 });
 
 test("started, the runner looks by itself at each one's time, and again at a work system's change", async (t) => {

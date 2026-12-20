@@ -1,8 +1,8 @@
 {
   "name": "10and2",
   "type": "module",
-  "version": "0.15.0",
-  "description": "The connector for 10 & 2: lets you talk to the coding agents on your computer (Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi, T3 Code) from the 10 & 2 iPhone app.",
+  "version": "0.16.0",
+  "description": "The connector for 10 & 2: lets you talk to your coding agents (Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi, T3 Code) and app builders (Lovable, v0 by Vercel) from the 10 & 2 app on iPhone and Android.",
   "keywords": [
     "10and2",
     "coding agents",
@@ -14,7 +14,15 @@
     "copilot cli",
     "gemini cli",
     "cursor",
-    "voice"
+    "lovable",
+    "v0",
+    "vercel",
+    "app builders",
+    "voice",
+    "hands-free",
+    "iphone",
+    "android",
+    "carplay"
   ],
   "homepage": "https://10and2.app",
   "repository": {
@@ -66,6 +74,6 @@
     "esbuild": "^0.28.2",
     "openai": "7.24.0",
     "typescript": "^7.0.2",
-    "ws": "8.22.0"
+    "ws": "8.23.1"
   }
 }

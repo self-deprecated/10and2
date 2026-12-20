@@ -10,7 +10,9 @@ import type { Proposal, Store } from "./store.ts";
  * paragraph (the brain's, from 0; -1 for the lead-in) it answers.
  */
 export type DraftPart = { text: string; readingId: string | null; paragraph: number | null };
-export type Draft = { id: string; itemId: string; parts: DraftPart[] };
+export type Draft = { id: string; itemId: string; parts: DraftPart[]; questionKey?: string };
+
+export const isQuestionKey = (key: unknown): key is string => typeof key === "string" && /^[0-9a-f]{24}$/.test(key);
 
 /**
  * A draft for a thread not started yet (`dictate` with no thread): maybe where to start it (`placeId`, when the user
@@ -117,6 +119,7 @@ export function parseDraft(raw: unknown): Draft | null {
   }
   if (!d || typeof d !== "object" || typeof d.id !== "string" || !/^[\w-]{8,64}$/.test(d.id)) return null;
   if (typeof d.itemId !== "string" || !d.itemId || d.itemId.length > 300 || !Array.isArray(d.parts)) return null;
+  if (d.questionKey !== undefined && (!isQuestionKey(d.questionKey) || isNewThread(d.itemId))) return null;
   const parts: DraftPart[] = [];
   for (const p of d.parts.slice(0, 100)) {
     const text = typeof p?.text === "string" ? p.text.trim() : "";
@@ -125,7 +128,7 @@ export function parseDraft(raw: unknown): Draft | null {
     const paragraph = Number.isInteger(p.paragraph) && p.paragraph >= -1 ? p.paragraph : null;
     parts.push({ text, readingId, paragraph: readingId === null ? null : paragraph });
   }
-  return parts.length ? { id: d.id, itemId: d.itemId, parts } : null;
+  return parts.length ? { id: d.id, itemId: d.itemId, parts, ...(d.questionKey ? { questionKey: d.questionKey } : {}) } : null;
 }
 
 export const wordCount = (d: Draft) => d.parts.reduce((n, p) => n + (p.text.match(/\S+/g)?.length ?? 0), 0);

@@ -8,11 +8,11 @@
  * "stopped": stopped or cancelled, as a held command or a proposal called off is (stage 4; Fable's review: a made-up
  * "Cancelled." for a send set up for later, which still goes at its time, must be corrected).
  */
-export type Claim = "sent" | "started" | "settled" | "snoozed" | "archived" | "kept" | "flagged" | "starred" | "scheduled" | "stopped" | "done";
+export type Claim = "sent" | "started" | "settled" | "unsettled" | "snoozed" | "archived" | "kept" | "flagged" | "starred" | "scheduled" | "stopped" | "done";
 
 /** What a change carried out is, as a claim of it: a reply is "sent". */
 export const CLAIM_OF: Record<string, Claim> = {
-  follow_up: "sent", start_work: "started", settle: "settled", settle_subagents: "settled", snooze: "snoozed", archive: "archived", stop: "stopped",
+  follow_up: "sent", start_work: "started", settle: "settled", unsettle: "unsettled", settle_subagents: "settled", snooze: "snoozed", archive: "archived", stop: "stopped",
 };
 
 /**
@@ -27,7 +27,7 @@ export function claimsOf(p: { action: string; state: string; fields: { itemId?: 
   return p.action === "start_work" && p.fields.itemId ? ["started", "starred"] : [CLAIM_OF[p.action]];
 }
 
-const VERBS = ["sent", "started", "settled", "snoozed", "archived", "kept", "flagged", "starred", "scheduled", "stopped", "cancelled", "canceled"];
+const VERBS = ["sent", "started", "settled", "unsettled", "snoozed", "archived", "kept", "flagged", "starred", "scheduled", "stopped", "cancelled", "canceled"];
 /** A verb's claim: "cancelled" is "stopped". */
 const CLAIM_BY: Record<string, Claim> = { cancelled: "stopped", canceled: "stopped" };
 /** "I've stopped watching it": a watch or a recording ended, not something stopped from going. */
@@ -40,7 +40,7 @@ const OBJECT = /^(?:the|it|that|this|your|them|all|both|until|to|for|and|its|the
 const MINE = new RegExp(String.raw`\bI(?:'ve|’ve| have)?(?: just| now| also)? (${VERBS.join("|")})\b`, "g");
 /** It as done: "It's sent.", "The message has been sent to Alpha.", not "It's sent the build" (the thread did that). */
 const PASSIVE = new RegExp(
-  String.raw`\b(?:it|that|this|the (?:message|reply|follow-up|moment))(?:'s|’s| is| was| has been|'s been|’s been)(?: now| just| all)? (sent|snoozed|archived|kept|flagged|starred|scheduled|stopped|cancelled|canceled)(?=\s*(?:$|[.!,;:—]|to\b|now\b|off\b|for\b))`,
+  String.raw`\b(?:it|that|this|the (?:message|reply|follow-up|moment))(?:'s|’s| is| was| has been|'s been|’s been)(?: now| just| all)? (sent|unsettled|snoozed|archived|kept|flagged|starred|scheduled|stopped|cancelled|canceled)(?=\s*(?:$|[.!,;:—]|to\b|now\b|off\b|for\b))`,
   "gi",
 );
 const DONE = /^(?:(?:all|that's|that’s|that is|it's|it’s)\s+)?done\W*$/i;
@@ -62,18 +62,20 @@ function unquoted(text: string): string {
 /**
  * A claim a sentence makes, and whether it's surely Driver's own (`own`): said in the first person, or of what only
  * Driver does (kept, flagged, starred, "Done."). "Sent the message to Alpha." could be a thread's news put briefly.
+ * `named`: the name it's said of, when the verb comes first and a name follows ("Settled Fix login." → "Fix login"), up
+ * to a comma or "until": the claim check tells a change told again from one of another thread by it.
  */
-export type Said = { claim: Claim; own: boolean };
+export type Said = { claim: Claim; own: boolean; named?: string };
 
 /** The claims one sentence makes, if any. */
 export function claimIn(sentence: string): Said[] {
   const s = sentence.trim();
   if (!s || /\?\s*$/.test(s) || NEGATED.test(s) || NOT_YET.test(s)) return [];
   const out: Said[] = [];
-  const add = (verb: string, first: boolean) => {
+  const add = (verb: string, first: boolean, named?: string) => {
     const claim = CLAIM_BY[verb.toLowerCase()] ?? verb.toLowerCase() as Claim;
     const own = first || claim === "kept" || claim === "flagged" || claim === "starred" || claim === "scheduled" || claim === "done";
-    if (!out.some((o) => o.claim === claim)) out.push({ claim, own });
+    if (!out.some((o) => o.claim === claim)) out.push({ claim, own, ...(named ? { named } : {}) });
   };
   const bare = s.replace(/^[\s'"‘’“”(]+/, "").replace(LEAD, "");
   if (DONE.test(bare)) add("done", true);
@@ -81,7 +83,8 @@ export function claimIn(sentence: string): Said[] {
   if (head && VERBS.includes(head[1].toLowerCase())) {
     const rest = head[2].trim();
     // Before a name ("Settled Fix login."), an object ("Kept your reply"), or nothing ("Kept.").
-    if (!rest || /^[.!,;:—-]/.test(rest) || OBJECT.test(rest) || /^[\d“"‘']/.test(rest) || /^[A-Z]/.test(rest)) add(head[1], false);
+    const name = /^[\d“"‘'A-Z]/.test(rest);
+    if (!rest || /^[.!,;:—-]/.test(rest) || OBJECT.test(rest) || name) add(head[1], false, name ? rest.split(/,|\buntil\b/)[0].replace(/[.!;:—\s-]+$/, "") : undefined);
   }
   for (const m of s.matchAll(MINE)) if (!/^stopped$/i.test(m[1]) || !STOPPED_DOING.test(s.slice(m.index! + m[0].length))) add(m[1], true);
   for (const m of s.matchAll(PASSIVE)) add(m[1], false);

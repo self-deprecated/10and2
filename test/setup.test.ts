@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
-import { Credentials, parseCredential, powershellArgs, type Runner } from "../src/credential.ts";
+import { Credentials, parseCredential, powershellArgs, runWithin, type Runner } from "../src/credential.ts";
 import { Expired, linkUrl, originOf, pair } from "../src/pair.ts";
 import { carried, launchAgent, launchFor, NO_SYSTEMD, Service, systemdUnit, temporary } from "../src/service.ts";
 import { opener } from "../src/browser.ts";
@@ -97,6 +97,49 @@ test("a key kept plainly while the keyring was locked goes from the file once th
     assert.equal(await new Credentials({ runner, platform, env }).save(origin, credential), store);
     assert.equal(JSON.parse(readFileSync(file, "utf8"))[origin], undefined, platform);
   }
+});
+
+test("a read that hangs (a lookup asked while the keyring was locked) is given up, so the service waiting for its key asks again", { skip: WINDOWS }, async (t) => {
+  const started = Date.now();
+  assert.equal(await runWithin(200)("sleep", ["30"]), null);
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(await runWithin(5000)("echo", ["readable"]), "readable\n");
+
+  // A lookup can ignore SIGTERM. Its pipe should close and it must be gone even with no service left to retry.
+  const dir = temp(t, "creds-trap-");
+  const pidFile = join(dir, "child.pid");
+  assert.equal(await runWithin(1000)("sh", ["-c", 'trap "" TERM; echo $$ > "$1"; exec sleep 30', "sh", pidFile]), null);
+  await assertGone(Number(readFileSync(pidFile, "utf8")));
+});
+
+async function assertGone(pid: number) {
+  assert.ok(Number.isInteger(pid) && pid > 0);
+  for (const end = Date.now() + 3000; Date.now() < end;) {
+    try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return; throw e; }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  process.kill(pid, "SIGKILL");
+  assert.fail("keyring helper survived its caller");
+}
+
+test("stopping the login service while it waits on a locked keyring also stops the lookup", { skip: process.platform !== "linux" }, async (t) => {
+  const dir = temp(t, "creds-sigterm-");
+  const bin = join(dir, "bin");
+  const cfg = join(dir, "config");
+  const pidFile = join(dir, "secret-tool.pid");
+  mkdirSync(bin);
+  mkdirSync(join(cfg, "10and2"), { recursive: true });
+  writeFileSync(join(cfg, "10and2", "connector.json"), JSON.stringify({ brain: "ws://127.0.0.1:9/connector", projects: "*" }));
+  writeFileSync(join(bin, "secret-tool"), '#!/bin/sh\ntrap "" TERM\necho $$ > "$HOME/secret-tool.pid"\nexec sleep 30\n', { mode: 0o755 });
+  const env = testEnv(dir, { PATH: `${bin}:${process.env.PATH}`, XDG_CONFIG_HOME: cfg, XDG_STATE_HOME: join(dir, "state") });
+  const child = spawn(NODE, [main, "run", "--wait-for-credential"], { env, stdio: "ignore" });
+  const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+  t.after(() => { child.kill("SIGKILL"); });
+  for (const end = Date.now() + 10_000; !existsSync(pidFile) && Date.now() < end;) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(existsSync(pidFile), "fake secret-tool started");
+  child.kill("SIGTERM");
+  assert.equal(await exited, 0);
+  await assertGone(Number(readFileSync(pidFile, "utf8")));
 });
 
 test("a key that `security -i` would read as more than one word never reaches it; it's kept in the file instead", async (t) => {
@@ -482,7 +525,8 @@ test("setup pairs in the browser, keeps the credential private, writes a policy;
 
   const again = await cli(["setup", "--no-autostart"], env);
   assert.equal(again.status, 0);
-  assert.match(again.out, /already connected/);
+  assert.match(again.out, /already has a key/);
+  assert.doesNotMatch(again.out, /already connected/);
   assert.equal(seen.filter((s) => s.path === "/connector/pair").length, 1);
 
   const status = await cli(["status"], env);

@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
@@ -171,6 +172,26 @@ test("Claude's question, held by the hook, is read out with its options and answ
     updatedInput: { questions, answers: { "Should lap times show seconds or milliseconds?": "Milliseconds" } } } } });
 });
 
+test("words sent when the transcript shows Claude asking, before its hook holds the question, wait for the hook and answer it, never a message", async (t) => {
+  const h = harness(t), f = h.completed(undefined, h.cwd, "auto");
+  const questions = [{ question: "Seconds or milliseconds?", multiSelect: false, options: [{ label: "Seconds" }, { label: "Milliseconds" }] }];
+  f.append({ type: "user", uuid: "prompt-2", promptId: "turn-2", permissionMode: "auto", message: { content: "Ask me about the format." } });
+  f.append({ type: "assistant", uuid: "ask-1", message: { content: [{ type: "tool_use", id: "toolu_ask", name: "AskUserQuestion", input: { questions } }], stop_reason: "tool_use" } });
+  const sock = ipcPath(h.root, "inbox.sock"), sent = await inbox(t, sock);
+  h.registry(f.id, "waiting", { messagingSocketPath: sock });
+  await h.adapter.start();
+  assert.match((await h.adapter.report(f.id)).question ?? "", /Seconds or milliseconds\?/, "the transcript shows the question");
+  const answer = h.adapter.execute({ kind: "follow_up", itemId: f.id, message: "Milliseconds, please." }, "answer");
+  // The hook, a process of its own, connects a moment later.
+  await new Promise((r) => setTimeout(r, 300));
+  let printed = "";
+  const hook = relayHook(JSON.stringify({ session_id: f.id, hook_event_name: "PermissionRequest", tool_name: "AskUserQuestion", tool_input: { questions } }), h.adapter.socketPath, (s) => { printed += s; });
+  assert.deepEqual(await answer, { ok: true });
+  await hook;
+  assert.deepEqual(JSON.parse(printed).hookSpecificOutput.decision.updatedInput.answers, { "Seconds or milliseconds?": "Milliseconds" });
+  assert.deepEqual(sent, [], "never sent as a message");
+});
+
 test("a question the hook holds is input, with its options as choices, and a tap with its questionId answers it with that option", async (t) => {
   const h = harness(t), { f, questions } = asking(h); await h.adapter.start();
   const local = new Local([{ prefix: "claude", adapter: h.adapter }], h.policy);
@@ -297,7 +318,11 @@ const normal: LaunchProfile = { name: "Normal", runtimeMode: "auto", workspace: 
 
 test("new work starts as a background session, named, in a worktree or kept in the checkout, and returns its id", async (t) => {
   env(t, "FAKE_CLAUDE_BG", "1");
-  const h = harness(t, { policy: { maxRuntimeMode: "full-access" } }); h.completed(); await h.adapter.start();
+  const h = harness(t, { policy: { maxRuntimeMode: "full-access" } });
+  rmSync(join(h.cwd, ".git"), { recursive: true, force: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", h.cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "ignore" });
+  git("init", "-q", "-b", "main"); writeFileSync(join(h.cwd, "README"), "hi\n"); git("add", "."); git("commit", "-qm", "first");
+  h.completed(); await h.adapter.start();
   const place = h.adapter.places()[0]!.id;
   const started = await h.adapter.execute({ kind: "start_work", placeId: place, title: "Fastest lap", message: "--show the fastest lap", profile: build }, "bg-start");
   assert.equal(started.ok, true);

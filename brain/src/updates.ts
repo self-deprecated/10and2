@@ -89,6 +89,9 @@ export class WatchedReplies {
       if (!adapter.connected(id)) { unavailable.push(id); return; }
       const item = items.get(id);
       if (!item || !briefable(item)) return;
+      // Still working: a message mid-run isn't its reply. A call tells a thread's reply only once it has stopped
+      // (`VoiceSession.checkLive`), so the tone rang on 8 December for a progress message the call couldn't name.
+      if (item.status === "running" && !item.pendingQuestion) return;
       if (item.lastRunAt && Date.parse(item.lastRunAt) <= stars.get(id)!.runAt) return;
       let cached: Latest;
       try {

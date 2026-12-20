@@ -6,7 +6,7 @@ import { createConnection, type Socket } from "node:net";
 import { sessionId } from "./registry.ts";
 import { matchesOf } from "../guard.ts";
 import { hidesCode, shownWhole } from "../gate.ts";
-import { defaultPolicyPath, readGuard } from "../policy.ts";
+import { defaultPolicyPath, orgGuardPath, readGuard } from "../policy.ts";
 import { proves, randomHex, replaceFile } from "../util.ts";
 import { hookSocket, type HookSocket } from "../paths.ts";
 import { envVar, which } from "../command.ts";
@@ -247,15 +247,15 @@ function withHooks(s: any, entryIn: string, command: string, gate: boolean, poli
  * connector would write them (its settings, its socket, `FILES` beside `GATE`) when they differ, with the command
  * they already run (taken from 10and2's other hooks), so the socket a session asks is the one the connector listens at,
  * whatever the environment setup ran in, and an entry from an older 10and2 is brought up to this one's. True when
- * rewritten; nothing is added where the gate isn't installed.
+ * rewritten. An organization can enable the gate on already installed hooks.
  */
-export async function refreshGate(configDir: string, policy = defaultPolicyPath(), socket = entrySocket()): Promise<boolean> {
+export async function refreshGate(configDir: string, policy = defaultPolicyPath(), socket = entrySocket(), enable = false): Promise<boolean> {
   const s = await settings(configDir), before = JSON.stringify(s);
   const of = (event: string): string[] => (Array.isArray(s.hooks?.[event]) ? s.hooks[event] : [])
     .flatMap((x: any) => (Array.isArray(x?.hooks) ? x.hooks : []).filter(ours).map((h: any) => h.command as string));
   // The command 10and2's other hooks run (`<command> hook # 10and2-hook`): the gate's is the same.
   const plain = [...NOTIFY, ASK.event].flatMap(of).find((c) => c.endsWith(` hook${MARKER}`));
-  if (!of(GATE.event).length || !plain) return false;
+  if ((!enable && !of(GATE.event).length) || !plain) return false;
   withHooks(s, join(configDir, "settings.json"), plain.slice(0, -` hook${MARKER}`.length), true, policy, socket);
   if (JSON.stringify(s) === before) return false;
   await save(configDir, s);
@@ -392,7 +392,7 @@ async function gateHook(r: any, raw: string, target: HookSocket | null, out: (s:
       const path = r ? r.tool_input?.file_path : pathOf(raw);
       if (typeof path !== "string" || !path) return say(gateDeny(GATE_UNCHECKED));
       const cwd = r && typeof r.cwd === "string" ? r.cwd : process.cwd();
-      if (protects.some((p) => samePath(resolve(cwd, path), p))) return say(gateDeny(GATE_SETTINGS));
+      if (protects.some((p) => samePath(resolve(cwd, path), p) || samePath(resolve(cwd, path), orgGuardPath(p)))) return say(gateDeny(GATE_SETTINGS));
       return;
     }
     let list: readonly string[] | null;

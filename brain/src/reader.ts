@@ -732,8 +732,8 @@ export function sentenceOf(r: Checked): string {
       return "While a Focus that has 10 & 2's filter is on: no calls. What would have called comes as a notification you can answer. I can't see your calendar.";
     case "car":
       return r.does === "call"
-        ? "For 30 minutes after a 10 & 2 call through CarPlay: a question calls you, and everything else is kept and told first in your next call. Otherwise I can't tell you're in the car."
-        : `For 30 minutes after a 10 & 2 call through CarPlay: everything is kept and told first in your next call. Otherwise I can't tell you're in the car.${notOnly}`;
+        ? "For 30 minutes after a 10 & 2 call through CarPlay or Android Auto: a question calls you, and everything else is kept and told first in your next call. Otherwise I can't tell you're in the car."
+        : `For 30 minutes after a 10 & 2 call through CarPlay or Android Auto: everything is kept and told first in your next call. Otherwise I can't tell you're in the car.${notOnly}`;
     case "unanswered":
       return `A call ${r.minutes} minutes after a question's notification, if you haven't answered or opened it. Not while a hold-back rule or Quiet for a while is on.`;
   }
@@ -792,14 +792,14 @@ export function allowAsk(r: Checked, night = !!r.night): string {
     case "failed": return night ? `Allow a call, even at night, when ${who(r.scope)} fails?` : `Allow a call when ${who(r.scope)} fails?`;
     case "asks": return `Allow a call when an agent ${where(r.scope)} asks you a question or waits for your OK?`;
     case "unanswered": return `Allow a call ${r.minutes} minutes after a question's notification, if you haven't answered or opened it?`;
-    default: return "Allow a call when an agent asks you a question, for 30 minutes after a 10 & 2 call through CarPlay?";
+    default: return "Allow a call when an agent asks you a question, for 30 minutes after a 10 & 2 call through CarPlay or Android Auto?";
   }
 }
 
 /** What a call does until it can call: its quiet form, after "Until you allow it" or "Until then". */
 function quietOf(r: Checked): string {
   if (r.on === "unanswered") return ", this does nothing.";
-  if (r.on === "car") return ": for 30 minutes after a 10 & 2 call through CarPlay, everything is kept and told first in your next call, questions too. Otherwise I can't tell you're in the car.";
+  if (r.on === "car") return ": for 30 minutes after a 10 & 2 call through CarPlay or Android Auto, everything is kept and told first in your next call, questions too. Otherwise I can't tell you're in the car.";
   const quiet = sentenceOf({ does: "tell", on: r.on, scope: r.scope });
   return `: ${quiet.charAt(0).toLowerCase()}${quiet.slice(1)}`;
 }

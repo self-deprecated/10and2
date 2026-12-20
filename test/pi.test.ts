@@ -2,7 +2,7 @@
 // `pi` run through the headless runner. No real Pi, no model, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -47,6 +47,19 @@ test("sessions at both folder levels are listed with their state, title and grou
   assert.ok(items.get(done.id)!.lastRunAt);
   assert.equal(h.adapter.places().length, 1);
   assert.deepEqual(h.adapter.places()[0]!.name, "project");
+});
+
+test("a setup read checks that the current Pi session is still there", async (t) => {
+  const h = harness(t), s = h.completed();
+  await h.adapter.start();
+  assert.equal((await h.adapter.report(s.id, "setup")).text, "Synthetic answer.");
+  const contents = readFileSync(s.path, "utf8");
+  writeFileSync(s.path, contents.replace("Synthetic answer.", (text) => " ".repeat(text.length)));
+  assert.equal((await h.adapter.report(s.id, "setup")).text.trim(), "", "a rewrite of the same length");
+  writeFileSync(s.path, contents.replace(s.id, randomUUID()));
+  await assert.rejects(h.adapter.report(s.id, "setup"), /isn't visible/);
+  unlinkSync(s.path);
+  await assert.rejects(h.adapter.report(s.id, "setup"), /isn't visible/);
 });
 
 test("the reply is the active branch's: the parent chain up from the file's last entry", async (t) => {
@@ -283,7 +296,7 @@ test("continuing a closed session needs the extension, and a ceiling that allows
   assert.match((await bare.adapter.check(follow(b.id, "x")))!, /10and2 pi install/);
 
   const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }), c = capped.completed(); await capped.adapter.start();
-  assert.equal(await capped.adapter.check(follow(c.id, "x")), "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed.");
+  assert.equal(await capped.adapter.check(follow(c.id, "x")), "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
   const limited = harness(t, { policy: { limits: { pi: { maxRuntimeMode: "approval-required" } } } }), l = limited.completed(); await limited.adapter.start();
   assert.match((await limited.adapter.check(follow(l.id, "x")))!, /runs its tools without asking/);
   assert.equal(capped.calls().length + limited.calls().length + bare.calls().length, 0);
@@ -456,7 +469,7 @@ test("new work is refused for plan mode, a profile short of full access, or a ce
 
   const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }); capped.completed(); await capped.adapter.start();
   const cappedPlace = capped.adapter.places()[0]!.id;
-  assert.equal(await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: build }), "Pi runs its tools without asking, so this computer's settings don't allow starting it.");
+  assert.equal(await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: build }), "Pi runs its tools without asking, so this computer's settings don't allow starting it. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
   assert.equal(h.calls().length + capped.calls().length, 0);
 
   const noStart = harness(t, { policy: { limits: { pi: { actions: ["follow_up"] } } } }); noStart.completed(); await noStart.adapter.start();

@@ -8,7 +8,7 @@
 // Audio is never kept (only its size), nor credentials. Recording never holds up or breaks a session: a file that can't
 // be written, a disk that doesn't keep up, or a file past its size cap is logged once and the session carries on.
 import { createWriteStream, type WriteStream } from "node:fs";
-import type { Files } from "../files.ts";
+import { soonest, type Files } from "../files.ts";
 import { performance } from "node:perf_hooks";
 import type { Writable } from "node:stream";
 import type { LiveConn } from "./live.ts";
@@ -414,17 +414,33 @@ export class Recordings {
     this.now = opts.now;
   }
 
-  /** The sessions flags name, as the start of their recordings' names (a flag's file name keeps the id's first 16 characters). */
-  private async flagged(): Promise<Set<string>> {
+  /** The sessions flags name: in-call flags keep the id's first 8–16 chars in their filename (`prefixes`); user-submitted
+   *  `report_*` files list their linked sessions' recordings under the standalone `## Where to look` heading (`exact`). */
+  private async flagged(): Promise<{ prefixes: Set<string>; exact: Set<string> }> {
     // Reviewed ones too (on Lattice a reviewer moves the file to reviewed/ next to it): it's still a flag.
     const dirs = ["flags", "demo-flags", "flags/reviewed", "demo-flags/reviewed"];
     const names = (await Promise.all(dirs.map((dir) => this.files.list(dir).catch(() => [])))).flat();
-    const fragments = new Set<string>();
+    const prefixes = new Set<string>();
+    const exact = new Set<string>();
     for (const f of names) {
-      const m = /^\d{8}-\d{6}-([\w-]{8,16})\.md$/.exec(f.path.split("/").pop()!);
-      if (m) fragments.add(m[1]);
+      const base = f.path.split("/").pop()!;
+      if (/^\d{8}-\d{6}-report_[\w-]+\.md$/.test(base)) {
+        const raw = await this.files.read(f.path).catch(() => null);
+        if (!raw) continue;
+        const text = new TextDecoder().decode(raw);
+        // Match only a standalone server-authored heading (never user text quoted with `> `).
+        const heading = /^## Where to look$/m.exec(text);
+        if (!heading) continue;
+        const bodyStart = heading.index + heading[0].length;
+        const nextHeading = /\n## [^\n]+/.exec(text.slice(bodyStart));
+        const section = nextHeading ? text.slice(bodyStart, bodyStart + nextHeading.index) : text.slice(bodyStart);
+        for (const m of section.matchAll(/^  - `[^`]+`: .*; `[^`]*sessions\/([\w.-]+\.jsonl)`/gm)) exact.add(m[1]);
+        continue;
+      }
+      const m = /^\d{8}-\d{6}-([\w-]{8,16})\.md$/.exec(base);
+      if (m) prefixes.add(m[1]);
     }
-    return fragments;
+    return { prefixes, exact };
   }
 
   /** Where a session's recording is: `sessions/<id>.jsonl`. */
@@ -453,17 +469,20 @@ export class Recordings {
   /**
    * Deletes recordings past the retention, then the oldest while they take more than the cap. A recording a flag names
    * (`flags/`, `demo-flags/`: the user said "debug this") is kept for `FLAGGED_DAYS` and isn't counted against the cap,
-   * as the privacy policy says, so a flag still has its recording when someone gets to it.
+   * as the privacy policy says, so a flag still has its recording when someone gets to it. Answers when what's kept is
+   * next due to go (null: nothing is), or `now` when a part failed, to be tried again.
    */
-  async prune(now = Date.now()) {
+  async prune(now = Date.now()): Promise<number | null> {
+    let next: number | null = null;
     try {
       const flagged = await this.flagged();
       const files = [];
       for (const f of await this.files.list("sessions")) {
         if (!f.path.endsWith(".jsonl")) continue;
         const name = f.path.split("/").pop()!;
-        if ([...flagged].some((fragment) => name.startsWith(fragment))) {
+        if (flagged.exact.has(name) || [...flagged.prefixes].some((fragment) => name.startsWith(fragment))) {
           if (now - f.at > FLAGGED_DAYS * 86_400_000) await this.files.remove(f.path);
+          else next = soonest(next, f.at + FLAGGED_DAYS * 86_400_000);
           continue;
         }
         if (now - f.at > this.keepMs) await this.files.remove(f.path);
@@ -471,13 +490,19 @@ export class Recordings {
       }
       let total = files.reduce((n, f) => n + f.size, 0);
       for (const f of files.sort((a, b) => a.at - b.at)) {
-        if (total <= this.maxTotal) break;
-        await this.files.remove(f.path);
-        total -= f.size;
+        if (total <= this.maxTotal) next = soonest(next, f.at + this.keepMs);
+        else {
+          await this.files.remove(f.path);
+          total -= f.size;
+        }
       }
     } catch (e) {
       this.log(`recording: couldn't clear out old recordings (${describe(e)})`);
+      next = now;
     }
-    await pruneCallAudio(this.files, now).catch((e) => this.log(`recording: couldn't clear out old call audio (${describe(e)})`));
+    return soonest(next, await pruneCallAudio(this.files, now).catch((e) => {
+      this.log(`recording: couldn't clear out old call audio (${describe(e)})`);
+      return now;
+    }));
   }
 }

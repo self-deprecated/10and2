@@ -6,9 +6,9 @@
 // builder has them. Every send counts once: a send that may have reached the builder is never sent again.
 import { createHash } from "node:crypto";
 import type { Action, Adapter, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, steers, withinCeiling, type Policy } from "../policy.ts";
+import { allows, answers, ceilingRefusal, steers, withinCeiling, type Policy } from "../policy.ts";
 import { Store } from "../claude/store.ts";
-import { ANSWERED, describe } from "../util.ts";
+import { ANSWERED, describe, promptRefusal } from "../util.ts";
 import { firstAsk } from "../work.ts";
 import { SignedOut } from "./oauth.ts";
 import { ToolError, Unknown } from "./mcp.ts";
@@ -76,6 +76,7 @@ export class BuilderAdapter implements Adapter {
     if (this.loaded) return;
     await this.poll();
     this.loaded = true;
+    for (const l of this.listeners) l([], false);
     this.schedule();
     if (!this.up) throw new Error(this.lastError ?? `couldn't reach ${this.builder.name}`);
   }
@@ -95,6 +96,8 @@ export class BuilderAdapter implements Adapter {
 
   private async round(): Promise<void> {
     if (this.closed || !this.opts.policy[this.builder.agent]) return;
+    const wasUp = this.up;
+    const places = this.placeList;
     const changed: string[] = [];
     let urgent = false;
     try {
@@ -134,7 +137,10 @@ export class BuilderAdapter implements Adapter {
       if (this.up) changed.push(...this.rows.keys());
       this.up = false;
     }
-    if (changed.length) for (const l of this.listeners) l(changed, urgent);
+    // A builder can go offline, recover or rename a workspace without a single thread changing.
+    if (changed.length || (this.loaded && (wasUp !== this.up || JSON.stringify(places) !== JSON.stringify(this.placeList)))) {
+      for (const l of this.listeners) l(changed, urgent);
+    }
   }
 
   private row(thread: Thread, reading: Reading, readAt: number): Row {
@@ -180,7 +186,14 @@ export class BuilderAdapter implements Adapter {
       return next;
     } catch { return row; }
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
+    if (purpose === "setup") {
+      // Read through the builder, even with a recent listing. Never put back a row
+      // the builder removed while this was in flight.
+      const fresh = await this.builder.read(this.rowOf(id).thread);
+      this.rowOf(id);
+      return { text: fresh.replies[0]?.text ?? "", question: null };
+    }
     const r = await this.fresh(id), last = r.reading.replies[0] ?? null, ask = r.reading.ask;
     return {
       text: last?.text ?? "", progress: r.item.status === "running" ? r.reading.progress : null,
@@ -207,14 +220,14 @@ export class BuilderAdapter implements Adapter {
     if (action.kind === "start_work") {
       if (!this.placeList.some((p) => p.id === action.placeId)) return `That ${b.name} workspace isn't visible to 10 & 2.`;
       if (action.model !== undefined) return `${b.name} can't start on a chosen model through 10 & 2 yet.`;
-      if (!withinCeiling(this.opts.policy, action.profile, b.agent)) return "That profile asks for more than this computer allows.";
+      if (!withinCeiling(this.opts.policy, action.profile, b.agent)) return ceilingRefusal(this.opts.policy, action.profile, b.agent, b.name);
       return null;
     }
     const row = this.rows.get(action.itemId);
     if (!row || this.store.overlay(action.itemId).archived) return `That ${b.name} project isn't visible to 10 & 2.`;
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
     if (action.kind === "stop") return `${b.name} doesn't let 10 & 2 stop a running turn. Stop it in ${b.name}.`;
-    if (action.kind === "follow_up") return this.followUpRefusal(row, action.questionId);
+    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(row, action.questionId);
     return null;
   }
   private followUpRefusal(row: Row, questionId?: string): string | null {

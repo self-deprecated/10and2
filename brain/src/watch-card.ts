@@ -101,7 +101,7 @@ export function howOf(s: Spec): string | null {
   if (s.how === "either") return "a call for whichever comes first";
   if (s.how === "used") return "a notification; today's call-back is used";
   if (s.how === "held") return s.held ? `a notification; ${s.held}` : "a notification";
-  if (s.how === "off") return "a notification; Call me back is off";
+  if (s.how === "off") return "a notification; Ring Me Back is off";
   return null;
 }
 
@@ -148,13 +148,13 @@ export type Form = {
 /** The sheet's lines (Fable, topic 3), each built here; a refusal shows under its rows, and the sheet stays. */
 export const SHEET = {
   /** Nothing can reach the phone: Call me back and Notifications are both off. */
-  blocked: "Turn on Call me back or Notifications first.",
+  blocked: "Turn on Ring Me Back or Notifications first.",
   /**
    * Nothing can reach the phone though Call me back is on: today's call-back on Commute is used and Notifications are off,
    * so only Notifications would help (the third review of stage 5).
    */
   usedNotesOff: "Today's call-back is used. Turn on Notifications first.",
-  off: "Call me back is off. Turn it on in Settings → Calls to be called.",
+  off: "Ring Me Back is off. Turn it on in Settings → Calls to be called.",
   /**
    * Notifications are off and a call can be made: Then is a call, and a notification asked for is refused, since it would
    * reach nothing (the second review of stage 5). "Sent one instead": a notification, not the call under it (the third).
@@ -312,12 +312,12 @@ export function setLine(handle: string, when: When, how: How, notBefore: string 
 export function siriLine(handle: string, how: How, isNamed: boolean, notifies = true, held?: string): string {
   if (how === "used") return `You've had today's call-back${isNamed ? " on Commute" : ""}. I'll send a notification when ${handle} replies.`;
   if (how === "held" && held) return `${held}. I'll send a notification when ${handle} replies.`;
-  if (how === "off") return `Call me back is off, so I'll send a notification when ${handle} replies.`;
+  if (how === "off") return `Ring Me Back is off, so I'll send a notification when ${handle} replies.`;
   return setLine(handle, "replies", how, null, notifies);
 }
 
 /** Siri, when neither a call nor a notification can reach the phone and Call me back is off: nothing is set. */
-export const SIRI_NEITHER = "Turn on Call me back in 10 & 2 first.";
+export const SIRI_NEITHER = "Turn on Ring Me Back in 10 & 2 first.";
 /** Siri, when a call can be made but what's watched asks for a notification, and Notifications are off. */
 export const SIRI_NOTES_OFF = "Turn on Notifications in 10 & 2 first.";
 

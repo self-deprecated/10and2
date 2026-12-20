@@ -31,7 +31,6 @@
 <h2>Opener</h2><div id="opener"><small>loading…</small></div>
 <h2>Recent changes</h2><div id="proposals"></div>
 <h2>Briefing</h2><div id="cards"></div>
-<h2>Remembered</h2><div id="memory"></div>
 <script>
 const $ = (id) => document.getElementById(id);
 // Every API call goes through here: JSON (the server refuses other POSTs) plus the access code,
@@ -130,7 +129,6 @@ async function poll() {
     $("cards").innerHTML = s.cards.map((c) => `<div class="card"><div class="state">${esc(c.state.replace(/_/g, " "))} · ${esc(c.group)}</div><b>${esc(c.handle)}</b> — ${esc(c.summary)}${c.ask ? `<br><small>Asks: ${esc(c.ask)}</small>` : ""}</div>`).join("")
       + `<p><small>${s.clutter.total} finished subagent threads could be settled.</small></p>`;
     $("proposals").innerHTML = s.proposals.length ? s.proposals.map((p) => `<div class="card"><div class="state">${esc(p.state)}</div>${esc(p.readback)}${p.result ? `<br><small>${esc(p.result)}</small>` : ""}</div>`).join("") : "<small>None yet.</small>";
-    $("memory").innerHTML = s.memory.length ? s.memory.map((m) => `<div class="card">${esc(m.note)}</div>`).join("") : "<small>Nothing yet.</small>";
   } catch {}
 }
 poll();

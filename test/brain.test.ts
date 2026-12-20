@@ -118,7 +118,11 @@ test("brain setup links this computer to a brain of its own, and another compute
   const add = /10and2 brain add (\S+) (\S+)/.exec(join_.out)!;
   assert.deepEqual([add[1], add[2]], ["laptop", sha256(otherToken)]);
   assert.match(join_.out, /connects once your brain accepts it|10and2 run/);
-  assert.match((await cli(["setup", "--no-autostart"], other)).out, /already connected to your brain at 127\.0\.0\.1:18799/);
+  assert.match((await cli(["setup", "--no-autostart"], other)).out, /already has a key for your brain at 127\.0\.0\.1:18799/);
+  const check = await cli(["check"], other);
+  assert.equal(check.status, 1);
+  assert.match(check.out, /10and2 status.*Inbox/);
+  assert.ok(!check.out.includes(otherToken));
   assert.match((await cli(["setup", "--token", "--no-autostart"], home(temp(t)))).out, /give its address too/);
 
   assert.equal((await cli(["brain", "add", add[1], add[2]], env)).status, 0);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { discoverProjectIcon, extractIcoPng, htmlIconHrefs, iconTarget, MAX_ICON_BYTES, ProjectIcons, toIconDataUri } from "../src/icon.ts";
@@ -57,7 +57,8 @@ function makeIcoWith32BitBmp(): Buffer {
 function withDir(fn: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), "10and2-icon-"));
   try {
-    fn(dir);
+    // Absolute link targets must start inside the real root. On macOS /tmp itself is a link.
+    fn(realpathSync(dir));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -86,6 +87,25 @@ test("t3.json refuses path traversal and symlinks escaping the repository root",
 
     symlinkSync(join(outer, "secret.png"), join(repo, "favicon.png"));
     assert.equal(discoverProjectIcon(repo), null);
+  });
+});
+
+test("a missing icon folder is probed again at expiry and directory links still have to stay inside the root", () => {
+  withDir((outer) => {
+    let now = 0;
+    const icons = new ProjectIcons(() => now);
+    const repo = join(outer, "repo"), brand = join(repo, "brand");
+    mkdirSync(brand, { recursive: true });
+    writeFileSync(join(brand, "favicon.png"), MINI_PNG);
+    writeFileSync(join(outer, "favicon.png"), BLUE_PNG);
+    assert.equal(icons.forRoot(repo), null);
+    const kind = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(outer, join(repo, "public"), kind);
+    symlinkSync(brand, join(repo, "assets"), kind);
+    now = 5 * 60_000 - 1;
+    assert.equal(icons.forRoot(repo), null);
+    now++;
+    assert.equal(icons.forRoot(repo)?.dataUri, `data:image/png;base64,${MINI_PNG.toString("base64")}`);
   });
 });
 
@@ -147,6 +167,47 @@ test("skips oversized icon candidates and falls through to smaller fitting favic
   });
 });
 
+test("oversized config and HTML files cannot override the fallback icon", () => {
+  withDir((dir) => {
+    const padding = " ".repeat(128 * 1024);
+    writeFileSync(join(dir, "brand.png"), BLUE_PNG);
+    writeFileSync(join(dir, "favicon.png"), MINI_PNG);
+    writeFileSync(join(dir, "t3.json"), padding + JSON.stringify({ iconPath: "brand.png" }));
+    writeFileSync(join(dir, "index.html"), padding + '<link rel="icon" href="brand.png">');
+    assert.equal(discoverProjectIcon(dir)?.dataUri, `data:image/png;base64,${MINI_PNG.toString("base64")}`);
+  });
+});
+
+test("an icon under a directory link must still resolve inside a linked checkout", () => {
+  withDir((dir) => {
+    const repo = join(dir, "real"), checkout = join(dir, "checkout"), assets = join(repo, "images");
+    const outside = join(dir, "other");
+    mkdirSync(assets, { recursive: true });
+    mkdirSync(outside);
+    const kind = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(repo, checkout, kind);
+    symlinkSync(outside, join(repo, "public"), kind);
+    symlinkSync(assets, join(repo, "app"), kind);
+    writeFileSync(join(outside, "favicon.png"), BLUE_PNG);
+    writeFileSync(join(assets, "icon.png"), MINI_PNG);
+    assert.equal(discoverProjectIcon(checkout)?.dataUri, `data:image/png;base64,${MINI_PNG.toString("base64")}`);
+  });
+});
+
+test("a partial directory listing never rules out an icon and expiry picks up a new override", () => {
+  withDir((dir) => {
+    let now = 0;
+    const icons = new ProjectIcons(() => now);
+    for (let i = 0; i < 40; i++) writeFileSync(join(dir, "a" + i), "");
+    writeFileSync(join(dir, "favicon.png"), MINI_PNG);
+    assert.equal(icons.forRoot(dir)?.dataUri, `data:image/png;base64,${MINI_PNG.toString("base64")}`);
+    writeFileSync(join(dir, "t3.json"), JSON.stringify({ iconPath: "brand.png" }));
+    writeFileSync(join(dir, "brand.png"), BLUE_PNG);
+    now += 5 * 60_000;
+    assert.equal(icons.forRoot(dir)?.dataUri, `data:image/png;base64,${BLUE_PNG.toString("base64")}`);
+  });
+});
+
 test("ProjectIcons caches lookups and Sent sends icons once on full read and only new ones on deltas", () => {
   let now = 1000;
   const cache = new ProjectIcons(() => now);
@@ -156,6 +217,7 @@ test("ProjectIcons caches lookups and Sent sends icons once on full read and onl
     assert.ok(first);
     writeFileSync(join(dir, "favicon.png"), BLUE_PNG);
     assert.equal(cache.forRoot(dir)?.key, first.key, "cached within TTL");
+    assert.equal(cache.forRoot(dir + "/.")?.key, first.key, "equivalent paths share the resolved key");
     now += 6 * 60_000;
     assert.notEqual(cache.forRoot(dir)?.key, first.key, "refreshed after TTL");
   });

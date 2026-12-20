@@ -1,16 +1,21 @@
 // Threads on several machines as one work system. The brain's own machine keeps its ids; another machine's are
 // "<machine>|<id>", and their group says where they are ("expo, on Quartz"), so names and commands go to the right
 // machine. A machine that hasn't answered yet (asleep, offline) contributes nothing rather than holding everyone up.
-import type { Action, Adapter, DocumentText, FirstAsk, LaterLink, PastReply, Place, Receipt, Report, WorkItem } from "./adapter.ts";
+import type { Action, Adapter, DocumentText, FirstAsk, LaterLink, PastReply, Place, Receipt, Report, SignalLink, UsageQuery, UsageSnapshot, WorkItem } from "./adapter.ts";
 import { describe } from "./util.ts";
 
 /** A machine's own adapter, when it can be handed sends and starts for later (connector-client.ts `RemoteAdapter`). */
-type Later = { laterLink(): Omit<LaterLink, "machine" | "prefix">; onLater(l: (why: "linked" | "report") => void): () => void };
+type Later = {
+  laterLink(): Omit<LaterLink, "machine" | "prefix">;
+  onLater(l: (why: "linked" | "report") => void): () => void;
+  signalLink?(): Omit<SignalLink, "deviceId" | "machine" | "prefix">;
+  onSignals?(l: (why: "linked" | "signals") => void): () => void;
+};
 
 export type Machine = {
   /** Its configured machine name, which is also how it's said: "on Quartz". */
   name: string;
-  adapter: Adapter & { readonly isLoaded?: boolean } & Partial<Later>;
+  adapter: Adapter & { readonly isLoaded?: boolean; orgRefusal?(action: Action): string | null } & Partial<Later>;
   /** The brain's own machine: its ids are kept as they are, and its failures are the brain's failures. */
   local?: boolean;
   /** How it's said when it isn't its name: the brain's own machine, by its host name ("Lattice"). */
@@ -67,6 +72,13 @@ export class Machines implements Adapter {
     return r.m.adapter.appOf?.(r.id) ?? null;
   }
 
+  threadGroupOf(itemId: string) {
+    try {
+      const { m, id } = this.route(itemId);
+      return m.adapter.threadGroupOf?.(id);
+    } catch { return undefined; }
+  }
+
   isLocal(itemId: string): boolean {
     return this.route(itemId).m.local === true;
   }
@@ -117,6 +129,25 @@ export class Machines implements Adapter {
     return r.m.adapter.readDocument?.(r.id, docId) ?? null;
   }
 
+  async readUsage(query: UsageQuery): Promise<UsageSnapshot[] | null> {
+    let anySupported = false;
+    const out: UsageSnapshot[] = [];
+    await Promise.all(
+      this.machines.map(async (m) => {
+        if (!m.adapter.readUsage || !m.adapter.connected()) return;
+        const snaps = await m.adapter.readUsage(query).catch((e) => {
+          this.log(`${m.name}: readUsage failed: ${describe(e)}`);
+          return null;
+        });
+        if (snaps === null) return;
+        anySupported = true;
+        const label = m.said ?? spoken(m.name);
+        for (const s of snaps) out.push({ ...s, machine: label });
+      }),
+    );
+    return anySupported ? out : null;
+  }
+
   /** The time zone of the machine holding `itemId`, as its connector said it; null when it didn't, or no machine has it. */
   timeZone(itemId: string): string | null {
     try {
@@ -146,8 +177,8 @@ export class Machines implements Adapter {
 
   async check(action: Action): Promise<string | null> {
     const r = this.route(action.kind === "start_work" ? action.placeId : action.itemId);
-    if (!r.m.adapter.actions.includes(action.kind)) return `The app isn't allowed to ${action.kind.replaceAll("_", " ")} on ${r.m.said ?? spoken(r.m.name)}.`;
     const local = action.kind === "start_work" ? { ...action, placeId: r.id } : { ...action, itemId: r.id };
+    if (!r.m.adapter.actions.includes(action.kind)) return r.m.adapter.orgRefusal?.(local) ?? `The app isn't allowed to ${action.kind.replaceAll("_", " ")} on ${r.m.said ?? spoken(r.m.name)}.`;
     return r.m.adapter.check?.(local) ?? null;
   }
 
@@ -186,6 +217,24 @@ export class Machines implements Adapter {
 
   watchLater(l: (link: LaterLink, why: "linked" | "report") => void): () => void {
     const stops = this.machines.flatMap((m) => (m.adapter.onLater ? [m.adapter.onLater((why) => l(this.laterOf(m), why))] : []));
+    return () => stops.forEach((s) => s());
+  }
+
+  devices(): { deviceId: string; name: string }[] {
+    return this.machines.map((m) => ({ deviceId: m.name, name: m.said ?? spoken(m.name) }));
+  }
+
+  signalLinks(): SignalLink[] {
+    return this.machines.flatMap((m) => (m.adapter.signalLink ? [this.signalOf(m)] : []));
+  }
+
+  private signalOf(m: Machine): SignalLink {
+    const own = m.adapter.signalLink!();
+    return Object.defineProperties({ deviceId: m.name, machine: m.said ?? spoken(m.name), prefix: m.local ? "" : `${m.name}${SEP}` } as SignalLink, Object.getOwnPropertyDescriptors(own));
+  }
+
+  watchSignals(l: (link: SignalLink, why: "linked" | "signals") => void): () => void {
+    const stops = this.machines.flatMap((m) => (m.adapter.onSignals ? [m.adapter.onSignals((why) => l(this.signalOf(m), why))] : []));
     return () => stops.forEach((s) => s());
   }
 

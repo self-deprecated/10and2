@@ -160,10 +160,11 @@ test("on Windows a key that's there but can't be read is tried again before the 
   const config = join(dir, "config", "10and2");
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "connector.json"), JSON.stringify({ brain: "ws://127.0.0.1:9/connector", projects: "*", actions: [], t3: false, claude: true }));
-  // A DPAPI key whose PowerShell can't start here (there's none on this machine), as one failed start at sign-in.
+  // PowerShell is found by its absolute path under SystemRoot. Give the child an empty
+  // Windows folder after Node starts, so the simulated failure never runs the host's PowerShell.
   writeFileSync(join(config, "credentials.json"), JSON.stringify({ "http://127.0.0.1:9": "dpapi:AAAA" }));
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: join(dir, "state"), CLAUDE_CONFIG_DIR: join(dir, "claude"), TENANDTWO_TOKEN: "", PATH: join(dir, "nothing") };
-  const win32 = `--import=data:text/javascript,Object.defineProperty(process, "platform", { value: "win32" })`;
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: join(dir, "state"), CLAUDE_CONFIG_DIR: join(dir, "claude"), TENANDTWO_TOKEN: "" };
+  const win32 = `--import=data:text/javascript,Object.defineProperty(process, "platform", { value: "win32" }); process.env.SystemRoot = process.env.USERPROFILE`;
   const started = Date.now();
   const r = spawnSync(NODE, [win32, main, "run", "--wait-for-credential"], { env, encoding: "utf8", timeout: timeout + 10_000 });
   assert.equal(r.status, 78, `${r.stdout}${r.stderr}`);
@@ -240,6 +241,73 @@ test("status says what this computer may do for later, and lists what it holds, 
   assert.match(badFeat.stderr, /Unknown feature "nope"/);
 });
 
+test("features poll shows, saves and resets this computer's interval without touching other choices", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "connector-poll-"));
+  t.after(() => removeDir(dir));
+  const config = join(dir, "config", "10and2"), path = join(config, "connector.json");
+  mkdirSync(config, { recursive: true });
+  const before = { brain: "ws://127.0.0.1:9/connector", projects: [], agents: { t3: { answer: false } }, reach: "ask", guard: ["terraform apply*"] };
+  writeFileSync(path, JSON.stringify(before));
+  const env = isolated(dir);
+  const run = (...args: string[]) => spawnSync(NODE, [main, ...args], { env, encoding: "utf8", timeout: 10_000 * SLOW });
+  const poll = (...args: string[]) => run("features", "poll", ...args);
+  const saved = () => JSON.parse(readFileSync(path, "utf8"));
+  assert.match(poll().stdout, /every 30 seconds \(default\)/);
+  assert.equal(readFileSync(path, "utf8"), JSON.stringify(before), "showing the default leaves the file alone");
+  const result = poll("5");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /every 5 seconds/);
+  assert.match(result.stdout, /next starts/);
+  assert.deepEqual(saved(), { ...before, pollSeconds: 5 });
+  assert.match(run("features", "list").stdout, /poll +every 5 seconds/);
+  assert.match(run("status").stdout, /Local checks +every 5 seconds/);
+  assert.doesNotMatch(poll("5").stdout, /saved|restarted|next starts/, "an unchanged interval does not restart the connector");
+  for (const input of ["0", "1.5", "5s", "1e2", "2147484"]) {
+    const invalid = poll(input);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /whole number of seconds/);
+  }
+  assert.deepEqual(saved(), { ...before, pollSeconds: 5 });
+  assert.equal(run("features", "reach", "notify").status, 0);
+  assert.equal(saved().pollSeconds, 5);
+  assert.equal(poll("default").status, 0);
+  assert.deepEqual(saved(), { ...before, reach: "notify" });
+  assert.match(poll().stdout, /every 30 seconds \(default\)/);
+  writeFileSync(path, JSON.stringify({ ...before, pollSeconds: -1 }));
+  assert.equal(poll("default").status, 0, "can fix an invalid hand-edited interval");
+  assert.deepEqual(saved(), before);
+});
+
+test("features poll restarts the running service once per change and reports an unconfirmed restart", { skip: WINDOWS && "fake launchctl or systemctl on PATH" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "connector-poll-service-"));
+  t.after(() => removeDir(dir));
+  const mac = process.platform === "darwin";
+  const bin = join(dir, "bin"), config = join(dir, "config", "10and2");
+  const service = mac ? join(dir, "Library", "LaunchAgents") : join(dir, "config", "systemd", "user");
+  for (const folder of [bin, config, service]) mkdirSync(folder, { recursive: true });
+  writeFileSync(join(service, mac ? "com.selfdeprecated.10and2.plist" : "10and2.service"), "");
+  const path = join(config, "connector.json");
+  writeFileSync(path, JSON.stringify({ brain: "ws://127.0.0.1:9/connector" }));
+  writeFileSync(join(bin, mac ? "launchctl" : "systemctl"), `#!/bin/sh
+case "$*" in
+  print*) echo 'state = running' ;;
+  *is-active*) echo active ;;
+  kickstart*|*restart*) echo restart >> "$HOME/calls"; test ! -f "$HOME/refuse" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const env = { ...isolated(dir), PATH: bin, TENANDTWO_NO_SERVICE: "0" };
+  const poll = (value: string) => spawnSync(NODE, [main, "features", "poll", value], { env, encoding: "utf8", timeout });
+  assert.match(poll("5").stdout, /restarted/);
+  assert.equal(poll("5").status, 0);
+  assert.equal(readFileSync(join(dir, "calls"), "utf8"), "restart\n");
+  writeFileSync(join(dir, "refuse"), "");
+  const reset = poll("default");
+  assert.match(reset.stdout + reset.stderr, /didn't confirm a restart.*10and2 autostart on/);
+  assert.doesNotMatch(reset.stdout, /restarted/);
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).pollSeconds, undefined);
+});
+
 /** A computer of the test's own: nothing of this one's agents, settings or login services is read or changed. */
 function isolated(dir: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -285,6 +353,15 @@ test("status says when the running connector is an older version than the one in
   assert.doesNotMatch(current("status").stdout, /It's running/);
 });
 
+test("status distinguishes the active polling interval from a change waiting for restart", { skip: WINDOWS && "Windows tells a running connector by its ledger's lock" }, (t) => {
+  const run = connectedComputer(t, { pid: process.pid, pollSeconds: 5, linked: true, since: new Date().toISOString() });
+  const status = run("status");
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /Local checks +every 5 seconds for missed updates/);
+  assert.match(status.stdout, /After restart, checks will run every 30 seconds/);
+  assert.match(run("features", "poll").stdout, /every 30 seconds \(default\)/);
+});
+
 test("uninstall removes 10and2's Copilot extension too, and turns off the experimental features it turned on", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "connector-uninstall-copilot-"));
   t.after(() => removeDir(dir));
@@ -299,6 +376,28 @@ test("uninstall removes 10and2's Copilot extension too, and turns off the experi
   assert.equal(existsSync(extension), false);
   assert.equal(JSON.parse(readFileSync(join(dir, "copilot", "settings.json"), "utf8")).experimental, false);
   assert.doesNotMatch(run("uninstall", "--yes").stdout, /Removed/, "nothing left to remove");
+});
+
+test("uninstall signs out of Lovable and v0 and deletes their OAuth tokens; setup error names Lovable and v0", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "connector-uninstall-builders-"));
+  t.after(() => removeDir(dir));
+  const config = join(dir, "config", "10and2");
+  mkdirSync(config, { recursive: true });
+  const credsPath = join(config, "credentials.json");
+  writeFileSync(credsPath, JSON.stringify({
+    "oauth-lovable": Buffer.from(JSON.stringify({ access: "a", clientId: "c", tokenEndpoint: "https://mcp.lovable.dev/token" })).toString("base64url"),
+  }), { mode: 0o600 });
+  const env = isolated(dir);
+  const run = (...args: string[]) => spawnSync(process.execPath, [main, ...args], { env, encoding: "utf8", timeout: 10_000 * SLOW });
+  const r = run("uninstall", "--yes");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Signed out of Lovable and v0/);
+  assert.equal(existsSync(credsPath), false);
+
+  // With no local coding agent and no builder tokens, setup names Lovable and v0 and how to sign in.
+  const noAgents = run("setup", "--yes", "--no-autostart");
+  assert.notEqual(noAgents.status, 0);
+  assert.match(noAgents.stdout + noAgents.stderr, /10and2 lovable login.*10and2 v0 login/);
 });
 
 test("status shows an email mostly hidden: two characters (one of a two-character name), three stars, the whole domain", () => {

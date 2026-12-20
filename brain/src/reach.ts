@@ -300,6 +300,8 @@ export type ReachOut = {
   opened?: number;
   /** Stage 3.5: a judged line's yes, its check's reason (the card's ask, or the clause's why), for its notification. */
   reason?: string | null;
+  /** Ring origin persisted at delivery: standing-rule or CLI agent rings connect only on answer and isolate agent pause. */
+  ringOrigin?: "user" | "rule" | "agent";
 };
 
 /**

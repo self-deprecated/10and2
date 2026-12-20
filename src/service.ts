@@ -3,11 +3,11 @@
 // A revoked or replaced connector exits so that none of them restarts it, and a crash is restarted.
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, delimiter, dirname, join, sep } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { envVar, spawnCommand, which } from "./command.ts";
 import { run, type Runner } from "./credential.ts";
 import { ledgerHeld } from "./ledger.ts";
-import { stateDirectory } from "./paths.ts";
+import { appName, stateDirectory } from "./paths.ts";
 import { ask, controlPipe, HIDDEN, logFile, loginFile, readLogin, saveLogin, withPath } from "./supervisor.ts";
 
 export const LABEL = "com.selfdeprecated.10and2";
@@ -26,7 +26,7 @@ export type Launch = { program: string[]; path: string; env?: Record<string, str
  */
 export const CARRIED = [
   "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "T3CODE_HOME", "T3_CLI", "OPENCODE_DB", "TENANDTWO_OPENCODE_DIR",
-  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TENANDTWO_COMMAND", "TENANDTWO_CREDENTIAL_STORE",
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TENANDTWO_COMMAND", "TENANDTWO_CREDENTIAL_STORE", "TENANDTWO_MANAGED_CONFIG",
   "VOLTA_HOME",
   "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
   "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
@@ -40,7 +40,7 @@ export function carried(env: NodeJS.ProcessEnv): { env: Record<string, string>; 
     const value = env[name];
     if (!value || /[\0\r\n]/.test(value)) continue;
     if (PROXY.test(name) && /^[a-z][\w+.-]*:\/\/[^/@]*@/i.test(value)) { left.push(name); continue; }
-    out[name] = value;
+    out[name] = name === "TENANDTWO_MANAGED_CONFIG" ? resolve(value) : value;
   }
   return { env: out, left };
 }
@@ -115,6 +115,10 @@ export const CONNECTOR: Job = {
   // launchd can't skip one exit status, so a stop that mustn't be restarted exits 0 there.
   launchdArgs: ["run", "--fatal-exit=0"],
 };
+export function connectorJob(env = process.env): Job {
+  const name = appName(env);
+  return name === "10and2" ? CONNECTOR : { ...CONNECTOR, label: `com.selfdeprecated.${name}`, unit: `${name}.service`, logName: `${name}.log` };
+}
 export const BRAIN: Job = {
   name: "brain", label: `${LABEL}.brain`, unit: "10and2-brain.service", logName: "10and2-brain.log",
   description: "10and2 brain: your own 10 & 2 brain, for your phone and your computers' connectors",
@@ -197,9 +201,12 @@ const lasting = (path: string) => path.split(";").filter((dir) => !TEMPORARY.tes
 export function runEntry(job: Job, env: NodeJS.ProcessEnv): string {
   const cmd = `"${systemRoot(env)}\\System32\\cmd.exe"`;
   const command = commandName(env);
-  if (PLAIN.test(command)) return `${cmd} /d /c ${command} login-service ${job.name}`;
+  // Login has its own environment. Carry the override as one shell-safe word.
+  const path = job.name === "connector" && env.TENANDTWO_MANAGED_CONFIG;
+  const args = `login-service ${job.name}` + (path ? ` --managed-config=${Buffer.from(resolve(path)).toString("base64url")}` : "");
+  if (PLAIN.test(command)) return `${cmd} /d /c ${command} ${args}`;
   // A path with spaces (TENANDTWO_COMMAND): with /s, cmd.exe takes off only the outer quotes.
-  return `${cmd} /d /s /c ""${command}" login-service ${job.name}"`;
+  return `${cmd} /d /s /c ""${command}" ${args}"`;
 }
 
 /**
@@ -239,7 +246,7 @@ export class Service {
     this.start = opts.start ?? ((command, env) => {
       spawnCommand(command[0]!, command.slice(1), { detached: true, stdio: "ignore", cwd: this.home, env }).on("error", () => {}).unref();
     });
-    this.job = opts.job ?? CONNECTOR;
+    this.job = opts.job ?? connectorJob(opts.env);
     this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.platform = opts.platform ?? process.platform;
     this.home = opts.home ?? homedir();
@@ -255,7 +262,7 @@ export class Service {
   private get target() { return `${this.domain}/${this.job.label}`; }
   private get reg() { return `${systemRoot(this.env)}\\System32\\reg.exe`; }
   /** The Run entry's name: what Task Manager's Startup apps and the registry show. */
-  private get value() { return this.job.name === "connector" ? "10and2" : `10and2-${this.job.name}`; }
+  private get value() { return this.job.name === "connector" ? appName(this.env) : `10and2-${this.job.name}`; }
 
   /**
    * Asks the Windows supervisor, at the pipe named from its token; null when there's none, it doesn't answer, or what
@@ -448,9 +455,11 @@ export class Service {
     return this.program()?.find((a) => a.startsWith("/") && !existsSync(a)) ?? null;
   }
 
-  async restart(): Promise<void> {
-    if (this.platform === "darwin") await this.runner("launchctl", ["kickstart", "-k", `${this.domain}/${this.job.label}`]);
-    if (this.platform === "linux") await this.runner("systemctl", ["--user", "restart", this.job.unit]);
-    if (this.platform === "win32") await this.supervisor("restart", 15_000);
+  /** Whether the service manager acknowledged the restart. */
+  async restart(): Promise<boolean> {
+    if (this.platform === "darwin") return await this.runner("launchctl", ["kickstart", "-k", this.target]) !== null;
+    if (this.platform === "linux") return await this.runner("systemctl", ["--user", "restart", this.job.unit]) !== null;
+    if (this.platform === "win32") return await this.supervisor("restart", 15_000) === "ok";
+    return false;
   }
 }

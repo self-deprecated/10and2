@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { uptime } from "node:os";
@@ -110,6 +110,19 @@ test("a follow-up to a session open where 10 & 2 can't reach it is refused in wo
   const foreign = { ...row.live[0], foreign: true, socket: null, status: null, verified: false };
   assert.equal((h.adapter as any).followUpRefusal(f.id, { ...row, live: [foreign] }, false), "It's open where 10 & 2 can't reach it, such as an administrator terminal. Answer it there.");
   assert.match((h.adapter as any).followUpRefusal(f.id, { ...row, live: [{ ...foreign, foreign: false }] }, false), /older Claude Code/, "one without an inbox, as before");
+});
+
+test("a setup read checks that the current Claude Code transcript is still there", async (t) => {
+  const h = harness(t, { adapter: { readCacheMs: 60_000 } }), f = h.completed();
+  await h.adapter.start();
+  assert.equal((await h.adapter.report(f.id, "setup")).text, "Synthetic answer.");
+  const contents = readFileSync(f.path, "utf8");
+  writeFileSync(f.path, contents.replace("Synthetic answer.", (s) => " ".repeat(s.length)));
+  assert.equal((await h.adapter.report(f.id, "setup")).text.trim(), "", "a rewrite of the same length");
+  writeFileSync(f.path, contents.replaceAll(h.cwd.replaceAll("\\", "\\\\"), "elsewhere"));
+  await assert.rejects(h.adapter.report(f.id, "setup"), /isn't visible/);
+  rmSync(f.path);
+  await assert.rejects(h.adapter.report(f.id, "setup"), /isn't visible/);
 });
 
 test("Claude Code's folders for transcripts are named by its own rule, on every system", () => {

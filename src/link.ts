@@ -2,20 +2,24 @@
 // initializes, lists tools, reads `tenandtwo://work` and calls tools. The connector speaks first only to say the view
 // changed, and otherwise sends nothing but a keep-alive every 30 s, so a brain with nothing to do can sleep.
 import { WebSocket } from "ws";
-import type { PastReply, Receipt } from "./contract.ts";
+import { readReplyPrompt, type PastReply, type Receipt } from "./contract.ts";
 import type { Ledger } from "./ledger.ts";
 import type { Local } from "./local.ts";
 import { actionOf, CLOSE, reportOut, ERR, MAX_FRAME, MAX_REQUESTS, MAX_TTL_MS, MCP_VERSION, PING, PING_MS, PONG, SILENCE_MS, SUBPROTOCOL, text, tools, TOOL_ACTIONS, VERSION, WORK_URI } from "./protocol.ts";
 import { linkAgent } from "./net.ts";
-import { defaultPolicyPath } from "./policy.ts";
+import { defaultPolicyPath, ORG_REFUSAL, type PolicyCeiling } from "./policy.ts";
 import { redactOutbound } from "./redact.ts";
 import { describe } from "./util.ts";
-import { Sent, type View } from "./view.ts";
+import { encodeRead, Sent, type View } from "./view.ts";
 import type { Schedules } from "./schedules.ts";
+import type { Signals } from "./signals.ts";
 
 type Options = {
   url: string;
   token: string;
+  /** Managed connections serve no tools or data before the server sends its ceiling. */
+  requireCeiling?: boolean;
+  onCeiling?: (ceiling: PolicyCeiling) => void;
   adapter: Local;
   ledger: Ledger;
   log: (s: string) => void;
@@ -24,13 +28,15 @@ type Options = {
   onRevoked?: () => void;
   /** What this computer holds for later (schedules.ts): `set_schedules`, and the view's `schedules`. */
   schedules?: Schedules;
+  /** Connector-wide CLI signals (`signals.ts`): `ack_signal`, `answer_signal`, and the view's `signals`. */
+  signals?: Signals;
   /** Told when the link comes up (initialized) and goes down, for `10and2 status`. */
   onState?: (s: { linked: boolean; error?: string }) => void;
   /** After each read, a delta too: how much 10 & 2 can see here (the whole view), for `setup` and `status`. */
   onView?: (n: { threads: number; projects: number }) => void;
   /** Tests can reconnect promptly without changing the production backoff. */
   retryMs?: number;
-  /** How often the view is recomputed here to notice changes no work system announces (places, health). Local only. */
+  /** Tests can override the configured fallback in milliseconds. Events still wake the link directly. */
   stateMs?: number;
   /** The shortest gap between two change notifications that aren't urgent. */
   notifyMs?: number;
@@ -134,7 +140,8 @@ export class Link {
    */
   start() {
     if (this.ws || this.stopped || this.retry) return;
-    if (this.ready()) { this.connect(); return; }
+    // Managed builders wait for the first ceiling before contacting their hosts.
+    if (this.opts.requireCeiling || this.ready()) { this.connect(); return; }
     this.retry = setTimeout(() => { this.retry = null; this.start(); }, 100);
   }
   private ready() { return this.opts.adapter.allLoaded || Date.now() - this.startedAt >= (this.opts.loadGraceMs ?? 25_000); }
@@ -144,16 +151,21 @@ export class Link {
     const agent = linkAgent(this.opts.url);
     const ws = new WebSocket(this.opts.url, SUBPROTOCOL, { headers: { authorization: `Bearer ${this.opts.token}` }, maxPayload: MAX_FRAME, handshakeTimeout: 10_000, ...(agent ? { agent } : {}) });
     this.ws = ws;
-    const sent = new Sent();
+    let sent = new Sent();
+    let awaitingCeiling = !!this.opts.requireCeiling;
+    const adapter = this.opts.adapter;
+    const signalTools = () => !!this.opts.signals && adapter.reach !== "off";
+    const capabilities = () => JSON.stringify([adapter.actions, adapter.holds, adapter.documentsEnabled, adapter.supportsUsage, signalTools()]);
     let initialized = false;
     let requests = 0;
     let lastFrame = Date.now();
     const openedAt = Date.now();
     /** A notification is out and the brain hasn't read since; one is enough. */
     let notified = false;
-    let lastNotice = 0;
+    let lastNotice = -Infinity;
     let listed = "";
-    let checking = false;
+    let checkQueued = false;
+    let trailing: NodeJS.Timeout | undefined;
     let synced = false;
     this.fireable = () => this.ws === ws && ws.readyState === WebSocket.OPEN && initialized && synced && Date.now() - lastFrame <= SILENCE_MS;
 
@@ -167,6 +179,7 @@ export class Link {
         const why = `this machine's view is ${(bytes / 1048576).toFixed(1)} MB, over the 8 MB a message may be: list fewer folders in "projects" (${defaultPolicyPath()})`;
         this.opts.log(`connector: ${why}`);
         this.opts.onState?.({ linked: false, error: why });
+        this.opts.signals?.setLinkState(false, false);
         ws.close(1009, "view too large");
         return;
       }
@@ -174,27 +187,73 @@ export class Link {
       ws.send(data);
     };
     const ready = () => this.ready();
-    const view = async (): Promise<View> => {
-      const a = this.opts.adapter;
-      const items = await a.list();
-      const icons = a.icons();
-      const schedules = this.opts.schedules?.view();
-      return { items, places: a.places(), ...(Object.keys(icons).length ? { icons } : {}), connections: a.connections(), refusals: a.refusals(), ceiling: a.ceiling, rules: a.rules, ...(schedules ? { schedules } : {}) };
+    const stateMs = this.opts.stateMs ?? this.opts.adapter.pollMs;
+    let wake: NodeJS.Timeout | undefined;
+    // Keep the periodic fallback independent of events. One earlier check suffices for the
+    // nearest deadline, and the next snapshot replaces it if a snooze was moved or cancelled.
+    const wakeBy = (at: number) => {
+      if (this.ws !== ws) return;
+      if (wake) clearTimeout(wake);
+      const delay = at - Date.now();
+      wake = delay < stateMs ? setTimeout(() => check(), Math.max(0, delay)) : undefined;
     };
-    /** Looks at the view, and tells the brain to read when something it cares about changed. */
-    const check = async () => {
-      if (!initialized || this.ws !== ws || checking || !ready()) return;
-      checking = true;
+    const view = async (): Promise<View> => {
       try {
-        const now = JSON.stringify([this.opts.adapter.actions, this.opts.adapter.documentsEnabled]);
+        const started = Date.now();
+        const local = await this.opts.adapter.view();
+        const schedules = this.opts.schedules?.view();
+        const sigs = this.opts.signals;
+        const signals = sigs?.list();
+        // Recheck a deadline crossed during this read, but never spin on an already stale row.
+        let next = local.nextSnooze > started ? local.nextSnooze : Infinity;
+        for (const s of signals ?? []) {
+          if (s.state !== "open" && s.state !== "handed_off") continue;
+          const at = Date.parse(s.expiresAt);
+          if (at > started && at < next) next = at;
+        }
+        wakeBy(next);
+        return { ...local, ...(schedules ? { schedules } : {}), ...(sigs ? { signals, signalsRev: sigs.signalsRev } : {}) };
+      } catch (e) {
+        wakeBy(Date.now() + 5000); // Keep the short retry after a failed check or read.
+        throw e;
+      }
+    };
+    // A slow adapter can outlive a second request. Commit snapshots in request order, without
+    // serializing pings or tool calls. An error in one read mustn't prevent the next.
+    let views = Promise.resolve();
+    const inOrder = <T>(fn: () => Promise<T>): Promise<T> => {
+      const result = views.then(fn);
+      views = result.then(() => {}, () => {});
+      return result;
+    };
+    // Hand Sent only the ids known when the snapshot starts. A reply announced while list() is
+    // pending must survive for the next delta, even when it didn't change any listed field.
+    const pending = new Set<string>();
+    const snapshot = () => {
+      if (pending.size) { sent.touch([...pending]); pending.clear(); }
+      return view();
+    };
+    const remaining = () => (this.opts.notifyMs ?? 1000) - (performance.now() - lastNotice);
+    const later = () => {
+      trailing ??= setTimeout(() => { trailing = undefined; check(); }, Math.max(0, remaining()));
+    };
+    /** One queued check suffices for a burst. Questions and signals can bypass the usual interval. */
+    const check = (immediate = true) => {
+      if (checkQueued || !initialized || awaitingCeiling || this.ws !== ws || !ready()) return;
+      if (!immediate && remaining() > 0) { later(); return; }
+      checkQueued = true;
+      void inOrder(async () => {
+        checkQueued = false;
+        if (this.ws !== ws) return;
+        const now = capabilities();
         if (now !== listed) { listed = now; send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }); }
         if (notified) return;
-        const { any, urgent } = sent.changed(await view());
-        if (!any || (!urgent && Date.now() - lastNotice < (this.opts.notifyMs ?? 1000))) return;
-        notified = true; lastNotice = Date.now();
+        const { any, urgent } = sent.changed(await snapshot());
+        if (!any || this.ws !== ws) return;
+        if (!urgent && remaining() > 0) { later(); return; }
+        notified = true; lastNotice = performance.now();
         send({ jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: WORK_URI } });
-      } catch (e) { this.opts.log(`connector: reading this machine failed (${describe(e)})`); }
-      finally { checking = false; }
+      }).catch((e) => this.opts.log(`connector: reading this machine failed (${describe(e)})`));
     };
 
     const handle = async (m: any): Promise<unknown> => {
@@ -203,18 +262,25 @@ export class Link {
       if (m.method === "initialize") {
         initialized = true;
         this.backoff = 1000;
+        const brainSignals = p?.capabilities?.experimental?.["tenandtwo/signals"] === true;
+        this.opts.signals?.setLinkState(true, brainSignals);
         this.opts.onState?.({ linked: true });
-        listed = JSON.stringify([this.opts.adapter.actions, this.opts.adapter.documentsEnabled]);
-        const unwatch = this.opts.adapter.watch((ids) => { sent.touch(ids); void check(); });
+        listed = capabilities();
+        const unwatch = this.opts.adapter.watch((ids, urgent) => {
+          for (const id of ids) pending.add(id);
+          check(urgent || !ids.length);
+        }, () => check()); // A first load may already be in this read. Only real updates need a forced resend.
         const unheld = this.opts.schedules?.watch(() => void check());
-        this.unwatch = () => { unwatch(); unheld?.(); };
-        this.timers.push(setInterval(() => void check(), this.opts.stateMs ?? 5000));
+        const unsig = this.opts.signals?.watch(() => void check());
+        this.unwatch = () => { unwatch(); unheld?.(); unsig?.(); if (trailing) clearTimeout(trailing); if (wake) clearTimeout(wake); };
+        this.timers.push(setInterval(() => void check(), stateMs));
         const timeZone = ianaZone(hostZone());
-        return { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: true }, resources: { subscribe: true } }, serverInfo: { name: "10and2", version: VERSION, ...(timeZone ? { timeZone } : {}) } };
+        return { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: true }, resources: { subscribe: true }, ...(this.opts.signals ? { experimental: { "tenandtwo/signals": true } } : {}) }, serverInfo: { name: "10and2", version: VERSION, ...(timeZone ? { timeZone } : {}) } };
       }
+      if (awaitingCeiling) throw invalid("Waiting for your organization’s policy.");
       if (!initialized) throw new RpcError(ERR.invalidRequest, "The session isn't initialized.");
       switch (m.method) {
-        case "tools/list": listed = JSON.stringify([this.opts.adapter.actions, this.opts.adapter.documentsEnabled]); return { tools: tools(this.opts.adapter.actions, !!this.opts.schedules, this.opts.adapter.holds, this.opts.adapter.documentsEnabled) };
+        case "tools/list": listed = capabilities(); return { tools: tools(adapter.actions, !!this.opts.schedules, adapter.holds, adapter.documentsEnabled, signalTools(), adapter.supportsUsage) };
         case "resources/list": return { resources: [{ uri: WORK_URI, name: "work", mimeType: "application/json", description: "This machine's threads, places and work-system health." }] };
         case "resources/subscribe": case "resources/unsubscribe":
           if (p.uri !== WORK_URI) throw invalid("There's no such resource.");
@@ -222,18 +288,24 @@ export class Link {
         case "resources/read": {
           const uri = typeof p.uri === "string" ? new URL(p.uri) : null;
           if (!uri || `${uri.protocol}//${uri.host}` !== WORK_URI) throw invalid("There's no such resource.");
-          // Until every work system has loaded (or the grace is over), a view would say their threads had gone.
-          while (!ready()) await new Promise((r) => setTimeout(r, 100));
-          const first = sent.rev === null;
-          const now = await view();
-          const read = sent.read(now, uri.searchParams.get("since"));
-          notified = false;
-          const text = JSON.stringify(redactOutbound(read));
-          this.opts.onView?.({ threads: now.items.length, projects: now.places.length });
-          if (first) this.opts.log(`connector: linked; first view ${read.items.length} items, ${read.places.length} places, ${Math.round(Buffer.byteLength(text) / 1024)} KB`);
-          // A change that landed while this read was being answered still gets its own notification.
-          setTimeout(() => void check(), 0);
-          return { contents: [{ uri: WORK_URI, mimeType: "application/json", text }] };
+          return inOrder(async () => {
+            // Until every work system has loaded (or the grace is over), a view would say their threads had gone.
+            while (!ready() && this.ws === ws) await new Promise((r) => setTimeout(r, 100));
+            if (this.ws !== ws) throw new Error("The link closed before the read.");
+            if (trailing) { clearTimeout(trailing); trailing = undefined; }
+            // This request answers the notice. If the snapshot fails, the next check must
+            // be able to announce it again. Sent keeps the touches until a successful read.
+            notified = false;
+            let current: Sent, now: View;
+            do { current = sent; now = await snapshot(); } while (current !== sent);
+            const first = sent.rev === null;
+            if (this.ws !== ws) throw new Error("The link closed during the read.");
+            const read = sent.read(now, uri.searchParams.get("since"));
+            const text = encodeRead(read);
+            this.opts.onView?.({ threads: now.items.length, projects: now.places.length });
+            if (first) this.opts.log(`connector: linked; first view ${read.items.length} items, ${read.places.length} places, ${Math.round(Buffer.byteLength(text) / 1024)} KB`);
+            return { contents: [{ uri: WORK_URI, mimeType: "application/json", text }] };
+          });
         }
         case "tools/call": return p?.name === "set_schedules" && this.opts.schedules ? setSchedules(p) : this.call(p);
         default: throw new RpcError(ERR.noMethod, `${m.method} isn't supported.`);
@@ -272,12 +344,42 @@ export class Link {
         // The connector sends no requests, so the brain never owes it a response.
         ws.close(1002, "JSON-RPC request required"); return;
       }
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (m.id === undefined && m.method === "driver/policyCeiling") {
+        try {
+          const ceiling = m.params?.policyCeiling;
+          if (!ceiling) throw new Error("Missing organization policy.");
+          adapter.setCeiling(ceiling);
+          this.opts.onCeiling?.(ceiling);
+          this.opts.signals?.policyChanged(adapter);
+          this.opts.schedules?.policyChanged();
+          awaitingCeiling = false;
+        } catch (e) {
+          this.opts.log(`connector: cannot apply organization policy (${describe(e)})`);
+          ws.close(CLOSE.protocol, "invalid organization policy");
+          return;
+        }
+        // Force a full view, including removal of cached signals and icons. A
+        // change in authority must not wait on a pending notice or the timer.
+        sent = new Sent();
+        listed = capabilities();
+        if (initialized) {
+          send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+          send({ jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: WORK_URI } });
+        }
+        return;
+      }
       // Before anything else, a busy answer included: a set this link may never apply can't leave an older one in force.
       if (m.method === "tools/call" && m.params?.name === "set_schedules") synced = false;
       if (m.id === undefined) return; // notifications/initialized, notifications/cancelled: nothing to do
       if (requests >= MAX_REQUESTS) { send({ jsonrpc: "2.0", id: m.id, error: { code: ERR.busy, message: "Too many requests are waiting on this machine." } }); return; }
       requests++;
-      void handle(m).then((result) => send({ jsonrpc: "2.0", id: m.id, result }), (e) => send({ jsonrpc: "2.0", id: m.id, error: {
+      const revision = adapter.policyRevision;
+      const reading = m.method === "tools/call" && ["read_report", "past_replies", "first_ask", "read_document", "read_usage"].includes(m.params?.name);
+      void handle(m).then((result) => {
+        if (reading && revision !== adapter.policyRevision) send({ jsonrpc: "2.0", id: m.id, error: { code: ERR.invalidParams, message: ORG_REFUSAL } });
+        else send({ jsonrpc: "2.0", id: m.id, result });
+      }, (e) => send({ jsonrpc: "2.0", id: m.id, error: {
         code: e instanceof RpcError ? e.code : ERR.internal,
         message: describe(e),
       } })).finally(() => requests--);
@@ -315,6 +417,7 @@ export class Link {
       if (this.ws !== ws) return;
       if (initialized) this.opts.log(`connector: link closed (${code}${reason.length ? ` ${reason}` : ""})`);
       this.opts.onState?.({ linked: false, error: failure ?? (code === CLOSE.protocol ? "the brain closed the link (protocol)" : undefined) });
+      this.opts.signals?.setLinkState(false, false);
       this.ws = null;
       this.clear();
       if (this.stopped) return;
@@ -339,7 +442,12 @@ export class Link {
     switch (p.name) {
       case "read_report": {
         if (!text(args.id)) throw invalid("A thread is required.");
-        const report = reportOut(await a.report(args.id));
+        if (p._meta?.["tenandtwo/checkReply"] === true) {
+          return { content: [], structuredContent: { setup: await a.checkReply(args.id) } };
+        }
+        const raw = await a.report(args.id);
+        const declared = this.opts.signals?.declaredFor(args.id);
+        const report = reportOut(declared ? { ...raw, declared } : raw);
         return result(report, report.text);
       }
       case "past_replies": {
@@ -354,10 +462,29 @@ export class Link {
         return result({ first: await a.firstAsk(args.id) }, "");
       }
       case "read_document": {
+        if (a.orgDocumentsOff) throw invalid(ORG_REFUSAL);
         if (!a.documentsEnabled) throw new RpcError(ERR.noMethod, "There's no such tool.");
         if (!text(args.id) || !text(args.docId)) throw invalid("A thread and a document id are required.");
         const doc = await a.readDocument(args.id, args.docId);
         return result(doc, doc.text);
+      }
+      case "read_usage": {
+        if (!a.supportsUsage) throw new RpcError(ERR.noMethod, "There's no such tool.");
+        const allowedKeys = new Set(["kind", "sinceDay", "untilDay", "timeZone", "refresh"]);
+        if (Object.keys(args).some((k) => !allowedKeys.has(k))) throw invalid("Unknown read_usage fields aren't supported.");
+        if (args.kind !== "tokens" && args.kind !== "limits" && args.kind !== "all") throw invalid("kind must be tokens, limits, or all.");
+        if (args.sinceDay !== undefined && (!text(args.sinceDay) || !/^\d{4}-\d{2}-\d{2}$/.test(args.sinceDay))) throw invalid("sinceDay must be YYYY-MM-DD.");
+        if (args.untilDay !== undefined && (!text(args.untilDay) || !/^\d{4}-\d{2}-\d{2}$/.test(args.untilDay))) throw invalid("untilDay must be YYYY-MM-DD.");
+        if (args.timeZone !== undefined && (!text(args.timeZone) || args.timeZone.length > 100)) throw invalid("timeZone must be a valid zone name.");
+        if (args.refresh !== undefined && typeof args.refresh !== "boolean") throw invalid("refresh must be a boolean.");
+        const snapshots = (await a.readUsage({
+          kind: args.kind,
+          ...(args.sinceDay !== undefined ? { sinceDay: args.sinceDay } : {}),
+          ...(args.untilDay !== undefined ? { untilDay: args.untilDay } : {}),
+          ...(args.timeZone !== undefined ? { timeZone: args.timeZone } : {}),
+          ...(args.refresh !== undefined ? { refresh: args.refresh } : {}),
+        })) ?? [];
+        return result({ snapshots }, "");
       }
       case "mark_read": {
         if (!text(args.id) || !text(args.watermark) || !Number.isFinite(Date.parse(args.watermark))) throw invalid("A thread and a read watermark are required.");
@@ -371,11 +498,51 @@ export class Link {
         const r = await a.answerHold(args.itemId, args.questionId, args.run);
         return r === "unsupported" ? result({ unsupported: true }, "Nothing is held there.", true) : result(r, r.ok ? "Done." : r.error, !r.ok);
       }
+      case "ack_signal": {
+        if (!this.opts.signals) throw new RpcError(ERR.noMethod, "There's no such tool.");
+        if (!text(args.id) || !["delivered", "pending", "cancelled"].includes(args.status) || !["call", "ring", "notification", "kept"].includes(args.channel) || typeof args.rang !== "boolean") {
+          throw invalid("ack_signal requires id, status, channel and rang.");
+        }
+        const r = this.opts.signals.ackSignal({
+          id: args.id, status: args.status, channel: args.channel, rang: args.rang,
+          ...(typeof args.quiet === "boolean" ? { quiet: args.quiet } : {}),
+          ...(typeof args.downgraded === "boolean" ? { downgraded: args.downgraded } : {}),
+          ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+          ...(typeof args.note === "string" ? { note: args.note } : {}),
+        });
+        return result(r, r.ok ? "Done." : r.error, !r.ok);
+      }
+      case "answer_signal": {
+        if (!this.opts.signals) throw new RpcError(ERR.noMethod, "There's no such tool.");
+        if (!text(args.id) || !text(args.questionId) || typeof args.answer !== "string" || !["tap", "reply", "voice", "cancel"].includes(args.by)) {
+          throw invalid("answer_signal requires id, questionId, answer and by.");
+        }
+        if (args.choiceIndex !== undefined && (typeof args.choiceIndex !== "number" || !Number.isInteger(args.choiceIndex) || args.choiceIndex < 0)) {
+          throw invalid("choiceIndex must be a non-negative integer.");
+        }
+        const r = await this.opts.signals.answerSignal({
+          id: args.id, questionId: args.questionId, answer: args.answer,
+          ...(typeof args.choiceIndex === "number" ? { choiceIndex: args.choiceIndex } : {}),
+          by: args.by,
+        });
+        return result(r, r.ok ? "Done." : r.error, !r.ok);
+      }
     }
     if (!TOOL_ACTIONS.includes(p.name)) throw new RpcError(ERR.noMethod, "There's no such tool.");
-    if (!a.actions.includes(p.name)) throw invalid(`10 & 2 isn't allowed to ${String(p.name).replaceAll("_", " ")} on this machine.`);
     let action;
     try { action = actionOf({ ...args, kind: p.name }); } catch (e) { throw invalid(describe(e)); }
+    const prompt = p._meta?.["tenandtwo/replyPrompt"];
+    if (prompt !== undefined) {
+      const replyPrompt = readReplyPrompt(prompt);
+      if (action.kind !== "follow_up" || replyPrompt === undefined ||
+        (replyPrompt?.kind === "input" ? replyPrompt.id || undefined : undefined) !== action.questionId) {
+        throw invalid("The reply doesn't match its question.");
+      }
+      action.replyPrompt = replyPrompt;
+    }
+    const org = a.orgRefusal(action);
+    if (org) throw invalid(org);
+    if (!a.actions.includes(p.name)) throw invalid(`10 & 2 isn't allowed to ${String(p.name).replaceAll("_", " ")} on this machine.`);
     if ("kind" in args) throw invalid("Unknown action fields aren't supported.");
     const key = keyOf();
     const ttl = p._meta?.["tenandtwo/ttlMs"];
@@ -401,6 +568,7 @@ export class Link {
     this.stopped = true;
     if (this.retry) clearTimeout(this.retry);
     this.clear();
+    this.opts.signals?.setLinkState(false, false);
     this.ws?.close();
     this.ws = null;
   }

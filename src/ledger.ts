@@ -44,6 +44,10 @@ const uncertain = (): Receipt => ({ ok: false, unknown: true, error: "The connec
 export class Ledger {
   private readonly db: DatabaseSync;
   private readonly audit: number;
+  // The ledger owns the only connection. Local can reuse message attribution until a write here,
+  // even when a read falls between recording a send and learning that the work system rejected it.
+  private sendsRev = 0;
+  get sendsVersion(): number { return this.sendsRev; }
   private readonly pending = new Map<string, { hash: string; result: Promise<Receipt> }>();
 
   constructor(directory = stateDirectory()) {
@@ -119,7 +123,7 @@ export class Ledger {
       this.sending(action, key);
       this.log({ key, actionHash: hash, action, state: "dispatching" });
       const receipt = await opts.execute().catch((e): Receipt => ({ ok: false, unknown: true, error: describe(e) }));
-      if (opts.leftOut?.() === true) this.db.prepare("DELETE FROM sent WHERE key = ?").run(key);
+      if (opts.leftOut?.() === true) this.forgetSend(key);
       this.finish(key, receipt);
       return receipt;
     }).finally(() => this.pending.delete(key));
@@ -134,6 +138,7 @@ export class Ledger {
   private sending(action: Action, key: string) {
     if (action.kind !== "follow_up" && action.kind !== "start_work") return;
     const now = Date.now();
+    this.sendsRev++;
     this.db.prepare("DELETE FROM sent WHERE at < ?").run(now - SENT_KEPT_MS);
     this.db.prepare("INSERT OR REPLACE INTO sent (key, item, digest, at) VALUES (?, ?, ?, ?)").run(key, action.kind === "follow_up" ? action.itemId : null, digestOf(action.message), now);
   }
@@ -153,14 +158,20 @@ export class Ledger {
    * after a restart too, never a later one with the same words (the review of 45ec9eccdf6f, F5).
    */
   claim(key: string, found: Found): void {
+    this.sendsRev++;
     this.db.prepare("UPDATE sent SET found_item = ?, found_at = ? WHERE key = ? AND found_at IS NULL").run(found.item, found.at, key);
+  }
+
+  private forgetSend(key: string) {
+    this.sendsRev++;
+    this.db.prepare("DELETE FROM sent WHERE key = ?").run(key);
   }
 
   private finish(key: string, receipt: Receipt) {
     const state = receipt.ok ? "accepted" : receipt.unknown ? "unknown" : "rejected";
     this.db.prepare("UPDATE actions SET state = ?, receipt = ? WHERE key = ?").run(state, JSON.stringify(receipt), key);
     // Refused by the work system: nothing of it will show.
-    if (!receipt.ok && !receipt.unknown) this.db.prepare("DELETE FROM sent WHERE key = ?").run(key);
+    if (!receipt.ok && !receipt.unknown) this.forgetSend(key);
     this.log({ key, state, receipt });
   }
   private log(value: object) {

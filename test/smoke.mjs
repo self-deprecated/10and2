@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createServer } from "node:net";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 
@@ -20,15 +21,29 @@ const own = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(X
 const env = { ...own, HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: join(dir, "c"), XDG_STATE_HOME: join(dir, "s"), XDG_RUNTIME_DIR: dir, TENANDTWO_CREDENTIAL_STORE: "file", TENANDTWO_NO_SERVICE: "1" };
 const run = (...args) => spawnSync(process.execPath, [bin, ...args], { env, encoding: "utf8", timeout, input: "" });
 try {
+  const helper = new URL("../dist/win32/folder.node", import.meta.url);
+  assert.ok(existsSync(helper), "the npm package needs its Windows folder helper, even when built elsewhere");
+  if (WINDOWS && process.arch === "x64" && !process.permission && !process.versions.bun &&
+      !process.execArgv.includes("--no-addons") && !process.env.NODE_OPTIONS?.includes("--no-addons")) {
+    const inspect = createRequire(import.meta.url)(fileURLToPath(helper));
+    assert.equal(typeof inspect, "function", "the packaged helper exports a Node-API function");
+    assert.equal(inspect("relative"), undefined);
+  }
   // Every file the bundled brain reads beside its code is in the package, including any it reads only later, which
   // starting it below wouldn't show (18 November: the AAC encoder wasn't, and `10and2 brain run` stopped at once).
   const brainBundle = new URL("../dist/brain/main.js", import.meta.url);
   for (const [, path] of readFileSync(brainBundle, "utf8").matchAll(/new URL\("([^"]+)", import\.meta\.url\)/g)) {
     assert.ok(existsSync(new URL(path, brainBundle)), `the bundled brain reads ${path}, which isn't in dist/`);
   }
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const notices = readFileSync(new URL("../THIRD_PARTY_NOTICES", import.meta.url), "utf8");
+  for (const name of ["ws", "openai"]) {
+    const dependency = name + " " + manifest.devDependencies[name];
+    assert.ok(notices.includes(dependency + " ("), "missing notice for " + dependency);
+  }
   const version = run("version");
   assert.equal(version.status, 0, version.stderr);
-  assert.match(version.stdout, /^\d+\.\d+\.\d+\n$/);
+  assert.equal(version.stdout.trim(), manifest.version);
   assert.match(run().stdout, /10and2 setup/);
   assert.match(run("token").stdout, /^TENANDTWO_TOKEN=/);
   // Help for a command prints the help and does nothing else: no pairing, no browser.
@@ -89,7 +104,7 @@ try {
     assert.match(page, /<html/i);
     assert.equal((await fetch(`${origin}/api/state`)).status, 401);
     const state = await until("the brain's state, with the access code", () => fetch(`${origin}/api/state`, { headers: { "x-driver-access": code }, signal: AbortSignal.timeout(2000) }).then((r) => r.ok && r.json()));
-    assert.match(state.version.rev, /^10and2-\d/);
+    assert.equal(state.version.rev, `10and2-${manifest.version}`);
     const status = await until("the connector linked to the brain", async () => { const s = spawnSync(process.execPath, [bin, "status"], { env: brainEnv, encoding: "utf8", timeout }).stdout; return /Connected to your brain at 127\.0\.0\.1/.test(s) && s; });
     assert.ok(status);
   } finally {

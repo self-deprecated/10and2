@@ -61,6 +61,20 @@ async function setup(t: TestContext, opts: { policy?: Partial<Policy>; acceptanc
 }
 const follow = (itemId: string, message: string): Action => ({ kind: "follow_up", itemId, message });
 
+test("setup never passes on cached Codex turns when the new read fails", async (t) => {
+  let id = "";
+  const { fake, adapter, policy } = await setup(t, { before: (fake, cwd) => {
+    id = fake.thread(cwd, { prompt: "Fix it", reply: "Fixed." }).id;
+  } });
+  const local = new Local([{ prefix: "codex", adapter }], policy);
+  assert.equal(await local.checkReply("codex:" + id), "read");
+  assert.equal(fake.last("thread/turns/list").itemsView, "summary");
+  fake.handlers["thread/turns/list"] = () => { throw Object.assign(new Error("unavailable"), { code: -32603 }); };
+  assert.equal(await local.checkReply("codex:" + id), "failed");
+  delete fake.handlers["thread/turns/list"];
+  assert.equal(await local.checkReply("codex:" + id), "read");
+});
+
 test("only the user's own threads are listed: not T3 Code's, internal ones or invisible ones, and old ones only while loaded", async (t) => {
   const days = (n: number) => Math.floor(Date.now() / 1000) - n * 86_400;
   let own = "", failed = "", stopped = "", empty = "", oldLoaded = "";
@@ -385,7 +399,7 @@ test("new work: plan profiles start in plan mode; more than the ceiling is refus
   assert.deepEqual({ a: fake.last("thread/start").approvalPolicy, s: fake.last("thread/start").sandbox }, { a: "untrusted", s: "read-only" });
   const full: LaunchProfile = { name: "Full", workspace: "root", runtimeMode: "full-access", interactionMode: "default" };
   assert.deepEqual(await adapter.execute({ kind: "start_work", placeId: place, message: "x", profile: full }, "full"),
-    { ok: false, error: "That launch profile exceeds this machine's permission ceiling." });
+    { ok: false, error: "The Full profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json." });
   assert.equal(fake.count("thread/start"), 1);
 });
 
@@ -533,11 +547,15 @@ test("reconnects when Codex's daemon restarts, and reads everything again", asyn
   let id = "";
   const { fake, adapter } = await setup(t, { before: (fake, cwd) => { id = fake.thread(cwd).id; } });
   assert.equal(adapter.connected(), true);
+  const health: boolean[] = [];
+  adapter.watch((ids) => { if (!ids.length) health.push(adapter.connected()); });
   await fake.stop();
   await until(() => !adapter.connected());
   assert.equal(await adapter.check(follow(id, "x")), "Codex isn't connected right now.");
   await fake.listen();
-  await until(() => adapter.connected(), 5000);
+  await until(() => health.length === 2, 5000);
+  assert.deepEqual(health, [false, true]);
+  assert.equal(adapter.connected(), true);
   assert.equal(fake.count("initialize"), 2);
   assert.deepEqual((await adapter.list()).map((i) => i.id), [id]);
 });

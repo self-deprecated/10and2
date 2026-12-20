@@ -9,7 +9,7 @@ import { basename, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import type { Action, Adapter, CodingModel, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, ceilingFor, visible, withinCeiling } from "../policy.ts";
+import { allows, ceilingFor, ceilingRefusal, registeredPlaces, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart, sessionId } from "../claude/registry.ts";
@@ -43,7 +43,7 @@ export type Options = {
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whether Cursor received that. 10 & 2 won't send it again." };
 const OPEN = "It's open in Cursor, which 10 & 2 can't send to yet. Say it there, or close it there and ask again.";
-const NO_ASK = "Cursor runs edits without asking when 10 & 2 runs it, so this computer's settings don't allow it.";
+const NO_ASK = "Cursor runs edits without asking when 10 & 2 runs it, so this computer's settings don't allow it. Run `10and2 agents` on this computer and raise the permission ceiling to accept edits or higher (or update `maxRuntimeMode` in connector.json).";
 const MODELS_MS = 6 * 3600_000;
 
 type Row = { chat: CursorChat; cwd: string; open: boolean; item: WorkItem };
@@ -115,7 +115,7 @@ export class CursorAdapter implements Adapter {
     }
   }
   get isLoaded(): boolean { return this.loaded; }
-  connected(): boolean { return this.loaded && !this.closed && !this.closing && !!this.opts.policy.cursor && existsSync(this.chatsDir); }
+  connected(): boolean { return this.loaded && !this.closed && !this.closing && !!this.opts.policy.cursor && (existsSync(this.chatsDir) || this.roots.size > 0); }
 
   /** What `cursor-agent models` offers: Cursor's servers say, for the signed-in account. */
   private async readModels(): Promise<void> {
@@ -194,6 +194,10 @@ export class CursorAdapter implements Adapter {
       const root = gitRoot(row.cwd);
       if (root && visible(policy, root)) this.roots.set(hash(root).slice(0, 12), root);
     }
+    for (const root of registeredPlaces(policy)) {
+      const id = hash(root).slice(0, 12);
+      if (!this.roots.has(id)) this.roots.set(id, root);
+    }
     const changed: string[] = [];
     for (const [id, row] of next) {
       const w = row.item, reply = row.chat.projection.replies[0];
@@ -228,7 +232,7 @@ export class CursorAdapter implements Adapter {
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => gitRoot(r.cwd) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: this.models }));
+      activeAt: [...this.rows.values()].filter((r) => (gitRoot(r.cwd) ?? r.cwd) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: this.models }));
   }
   async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   private row(id: string): Row {
@@ -241,7 +245,15 @@ export class CursorAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.cwd)) return null;
     return { agent: "cursor", cwd: row.cwd, projectRoot: gitRoot(row.cwd) ?? row.cwd };
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
+    if (purpose === "setup") {
+      // A chat can still be listed from its metadata after the transcript disappears.
+      const { chat, cwd } = this.row(id);
+      const fresh = new CursorChat(id, chat.dir);
+      fresh.read(this.dataDir, cwd);
+      if (!fresh.path) throw new Error("Cursor's transcript couldn't be read.");
+      return { text: fresh.projection.replies[0]?.text ?? "", question: null };
+    }
     this.fresh();
     const r = this.row(id), p = r.chat.projection, last = p.replies[0] ?? null;
     return { text: last?.text ?? "", progress: r.item.status === "running" ? p.progress : null, question: null,
@@ -268,7 +280,7 @@ export class CursorAdapter implements Adapter {
       if (!root) return "That project isn't visible to 10 & 2.";
       if (action.model !== undefined && !this.models.some((m) => m.id === action.model)) return "Cursor doesn't offer that model now.";
       if (action.profile.workspace === "worktree" && existsSync(join(root, ".cursor", "worktrees")) && !visible(policy, join(root, ".cursor", "worktrees"))) return "That project's worktree folder is outside 10 & 2's visible folders.";
-      if (!withinCeiling(policy, action.profile, "cursor")) return "That profile asks for more than this computer allows.";
+      if (!withinCeiling(policy, action.profile, "cursor")) return ceilingRefusal(policy, action.profile, "cursor", "Cursor");
       if (!modeFlags(action.profile.runtimeMode)) return NO_ASK;
       return null;
     }
@@ -353,7 +365,7 @@ export class CursorAdapter implements Adapter {
     }
     let id: string;
     try { id = await createChat(this.command, cwd, this.childEnv()); }
-    catch { return this.store.finish(key, { ok: false, error: "Cursor couldn't be started. Check that it's installed and signed in on this machine." }); }
+    catch { return this.store.finish(key, { ok: false, error: "Cursor's CLI (cursor-agent) couldn't be started. Install cursor-agent from https://cursor.com/cli and sign in with `cursor-agent login` on this machine." }); }
     this.store.db.prepare("INSERT OR IGNORE INTO claude_runs(sessionId) VALUES(?)").run(id);
     return this.launch(action, key, id, cwd);
   }
@@ -388,7 +400,7 @@ export class CursorAdapter implements Adapter {
       child = spawnCommand(command, [...prefix, ...args], { cwd, detached: true, env: this.childEnv(), stdio: ["pipe", outFd, errFd] });
     } catch {
       closeSync(outFd); closeSync(errFd); this.store.ended(id);
-      return finish({ ok: false, error: "10 & 2 couldn't start Cursor on this machine." });
+      return finish({ ok: false, error: "10 & 2 couldn't start Cursor's CLI (cursor-agent) on this machine. Check that `cursor-agent` is installed and on PATH." });
     }
     closeSync(outFd); closeSync(errFd);
     const pid = child.pid;
@@ -408,8 +420,8 @@ export class CursorAdapter implements Adapter {
       if (!chat) { const dir = join(this.chatsDir, bucketOf(cwd), id); chat = new CursorChat(id, dir); this.chats.set(id, chat); }
       chat.read(this.dataDir);
       if (chat.asksSince(before).includes(words)) return finish(starting ? { ok: true, itemId: id } : { ok: true });
-      if (failed) return finish({ ok: false, error: "Cursor couldn't be started. Check that it's installed on this machine." });
-      if (code !== undefined && code !== 0) return finish({ ok: false, error: "Cursor stopped before taking that. Check that it's signed in on this machine." });
+      if (failed) return finish({ ok: false, error: "Cursor's CLI (cursor-agent) couldn't be started. Install cursor-agent from https://cursor.com/cli and make sure it's on PATH." });
+      if (code !== undefined && code !== 0) return finish({ ok: false, error: "Cursor's CLI (cursor-agent) stopped before taking that. Check that `cursor-agent` is signed in on this machine (`cursor-agent login`)." });
       await new Promise((r) => setTimeout(r, code === undefined ? 100 : 200));
     }
     return finish(UNKNOWN);

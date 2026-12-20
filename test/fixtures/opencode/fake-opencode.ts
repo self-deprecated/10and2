@@ -2,8 +2,9 @@
 // --hostname H --port P` serves the fake (server.ts) with OpenCode's Basic auth from OPENCODE_SERVER_PASSWORD, and
 // prints OpenCode's "listening" line. $FAKE_OPENCODE names a JSON file it rereads as it runs ({db, log, accept, status,
 // questions, permissions}); each request and its start (with OPENCODE_PERMISSION and the mark 10 & 2 gave it) are
-// appended to `log`, with only whether the password was given and right.
-import { appendFileSync, readFileSync } from "node:fs";
+// appended to `log`, with only whether the password was given and right. With `busyMs`, the first one started answers
+// nothing for that long once it's listening, as OpenCode installing what its plugins need on its first look.
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fakeOpenCode } from "./server.ts";
 
 const args = process.argv.slice(2);
@@ -21,3 +22,7 @@ fake.seen.push = (...items) => { for (const i of items) appendFileSync(c.log, JS
 appendFileSync(c.log, JSON.stringify({ start: true, pid: process.pid, permission: process.env.OPENCODE_PERMISSION ?? null, password: !!password, user: process.env.OPENCODE_SERVER_USERNAME ?? null, mark: process.env.TENANDTWO_OPENCODE_SERVE ?? null }) + "\n");
 await fake.listen(port);
 console.log(`opencode server listening on http://127.0.0.1:${port}`);
+if (c.busyMs && !existsSync(`${c.log}.busy`)) {
+  writeFileSync(`${c.log}.busy`, "");
+  for (const end = Date.now() + c.busyMs; Date.now() < end; ) { /* answering nothing */ }
+}

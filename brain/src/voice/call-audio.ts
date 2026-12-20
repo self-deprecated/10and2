@@ -5,7 +5,7 @@
 // Files are `call-audio/<session>-<t>.wav`, `t` the ms into the session's recording where the piece starts, so they
 // line up with `sessions/<session>.jsonl`. A piece is at most a minute, and a new one starts after a gap, so memory
 // stays small and the timing stays right. They go after `CALL_AUDIO_DAYS`, like the other debugging records.
-import type { Files } from "../files.ts";
+import { soonest, type Files } from "../files.ts";
 
 export const CALL_AUDIO_DIR = "call-audio";
 export const CALL_AUDIO_DAYS = 14;
@@ -102,9 +102,14 @@ export class CallAudio {
   }
 }
 
-/** Deletes call audio older than `days`. */
-export async function pruneCallAudio(files: Files, now = Date.now(), days = CALL_AUDIO_DAYS) {
-  for (const f of await files.list(CALL_AUDIO_DIR).catch(() => [])) if (now - f.at > days * 86_400_000) await files.remove(f.path);
+/** Deletes call audio older than `days`. When what's kept is next due to go (null: nothing kept). */
+export async function pruneCallAudio(files: Files, now = Date.now(), days = CALL_AUDIO_DAYS): Promise<number | null> {
+  let next: number | null = null;
+  for (const f of await files.list(CALL_AUDIO_DIR)) {
+    if (now - f.at > days * 86_400_000) await files.remove(f.path);
+    else next = soonest(next, f.at + days * 86_400_000);
+  }
+  return next;
 }
 
 /**

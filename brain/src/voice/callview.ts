@@ -5,12 +5,13 @@
 // with the session, as the call's record in History and the Timeline. A call carried on in a new session (a rejoin, a
 // call-back, back from a reading) keeps the conversation's view.
 import { randomUUID } from "node:crypto";
-import type { Briefing, BriefingView } from "../briefing.ts";
+import { isWorkingNoReply, type Briefing, type BriefingView } from "../briefing.ts";
 import type { DraftCard } from "../engine.ts";
 import { forLater, heldAskedKey, KEPT, NOT_DONE, spokenDate } from "../proposals.ts";
 import type { Proposal, Store } from "../store.ts";
 import { LATER_PREFIX, validLater } from "../later.ts";
 import type { LaterCard } from "../later-lines.ts";
+import type { TodoCallEvent } from "../todos.ts";
 import { shownClock } from "../zone.ts";
 import { briefed } from "./prompts.ts";
 
@@ -23,7 +24,7 @@ export type ReceiptState = "proposed" | "executed" | "failed" | "cancelled" | "e
  * yes it refused (`proposalId` the change it was for), a claim it corrected, or the call hung up or ended.
  */
 export type ReceiptKind = "lookup" | "change" | "flag" | "refused" | "correction" | "call";
-export type Receipt = { id: string; at: number; kind: ReceiptKind; threadId?: string; text: string; state?: ReceiptState; words?: string; proposalId?: string };
+export type Receipt = { id: string; at: number; kind: ReceiptKind; threadId?: string; text: string; state?: ReceiptState; words?: string; proposalId?: string; todo?: TodoCallEvent };
 /**
  * `reason`: what the iPhone's own Face ID sheet says when the phone asks by itself (stage 2b: "Send to API"); only for a
  * reply to one thread or a new thread (`faceIdReason`), the phone asking by itself for nothing else. `card` (stage 4b): a
@@ -56,7 +57,8 @@ export const AGENDA_MAX = 8;
  */
 export function agendaThreads(view: BriefingView, t: number): BriefingView["cards"] {
   const waiting = (c: { state: string }) => c.state === "needs_decision" || c.state === "blocked";
-  const { shown } = briefed(view, t);
+  // A thread at work on its first reply is never news (`isWorkingNoReply`): no agenda or spoken briefing tells one.
+  const shown = briefed(view, t).shown.filter((c) => !isWorkingNoReply(c));
   return [...shown].sort((a, b) => Number(b.starred) - Number(a.starred) || Number(waiting(b)) - Number(waiting(a))).slice(0, AGENDA_MAX);
 }
 
@@ -89,10 +91,13 @@ export function receiptOf(name: string, args: any, result: Record<string, unknow
   const one = about.length === 1;
   const names = list(about.map((a) => a.handle));
   switch (name) {
+    case "list_groups":
+      return { kind: "lookup", text: "Looked at your thread groups", threads: [] };
     case "list": {
       const project = typeof args?.project === "string" && args.project.trim() ? ` in ${args.project.trim()}` : "";
-      if (args?.rundown === true) return { kind: "lookup", text: `Went through ${Number(result.count) || 0} threads${project}`, threads: [] };
-      return { kind: "lookup", text: `Looked at ${LISTS[args?.filter] ?? "your threads"}${project}`, threads: [] };
+      const group = result.ungrouped === true ? " without a group" : typeof result.thread_group === "string" ? ` in the group “${result.thread_group}”` : "";
+      if (args?.rundown === true) return { kind: "lookup", text: `Went through ${Number(result.count) || 0} threads${group}${project}`, threads: [] };
+      return { kind: "lookup", text: `Looked at ${LISTS[args?.filter] ?? "your threads"}${group}${project}`, threads: [] };
     }
     case "rundown": {
       if (result.ended === true) return { kind: "lookup", text: "Ended the rundown", threads: [] };
@@ -130,7 +135,7 @@ export function receiptOf(name: string, args: any, result: Record<string, unknow
     }
     case "details":
       return { kind: "lookup", text: one ? "Looked it up" : `Looked up ${names}`, threads };
-    // What a thread is for: looked up, or the user's own words for it noted (only the app's note changes, as with remember).
+    // What a thread is for: looked up, or the user's own words for it noted (only the app's note changes).
     case "purpose":
       return result.noted
         ? { kind: "change", state: "executed", text: one ? "Noted what it's for" : `Noted what ${names} is for`, threads }
@@ -148,8 +153,25 @@ export function receiptOf(name: string, args: any, result: Record<string, unknow
     }
     case "star":
       return { kind: "change", state: "executed", text: `${args?.starred === false ? "Stopped following" : "Following"} ${one ? "it" : names}`, threads };
-    case "remember":
-      return { kind: "change", state: "executed", text: "Noted for your next drives", threads: [] };
+    case "todos":
+      return { kind: "lookup", text: "Looked at your list", threads };
+    case "usage": {
+      const what = args?.what === "limits" ? "usage limits" : args?.what === "tokens" ? "token usage" : "usage";
+      const prov = typeof args?.provider === "string" && args.provider.trim() ? ` for ${args.provider.trim()}` : "";
+      return { kind: "lookup", text: `Checked ${what}${prov}`, threads: [] };
+    }
+    case "todo": {
+      const ev = result.todoEvent as TodoCallEvent | undefined;
+      if (!ev) return null;
+      const label =
+        ev.action === "add" ? (ev.kind === "note" ? "Saved a note" : "Added to your list") :
+        ev.action === "change" ? "Changed on your list" :
+        ev.action === "done" ? "Ticked off your list" :
+        ev.action === "reopen" || ev.action === "restore" ? "Put back on your list" :
+        ev.action === "remove" ? "Removed from your list" :
+        "Updated your list";
+      return { kind: "change", state: "executed", text: label, words: ev.title, threads, todo: ev };
+    }
     case "dictate":
       return result.dictating ? { kind: "call", text: typeof args?.handle === "string" && args.handle.trim() && !(typeof args?.project === "string" && args.project.trim()) ? "Hung up to take your reply" : "Hung up to take your prompt", threads } : null;
     case "ping_pong":
@@ -315,7 +337,7 @@ export class CallView {
   }
 
   /** A receipt of the brain's own: a moment flagged for review, or a claim it corrected. */
-  note(r: { kind: "flag" | "correction" | "call"; text: string; threadId?: string }) {
+  note(r: { kind: "flag" | "correction" | "call"; text: string; state?: ReceiptState; threadId?: string }) {
     const { threadId, ...rest } = r;
     this.lookups.push({ ...rest, id: this.nextId(), at: this.now(), threads: threadId ? [threadId] : [] });
   }

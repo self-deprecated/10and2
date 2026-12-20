@@ -1,34 +1,40 @@
 # 10and2
 
-The connector for [10 & 2](https://10and2.app), the iPhone app that lets you talk to your coding agents on the drive.
+The connector for [10 & 2](https://10and2.app), the iPhone and Android app that lets you talk to your coding agents on the drive.
 
-Install it on the Mac, Windows, or Linux computer where your coding agents work: Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi or T3 Code. Then the voice in the app can tell you what they did and what's waiting on you, and follow up when you say yes.
+Install it on the Mac, Windows, or Linux computer where your coding agents work: Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi or T3 Code. It can also follow your Lovable projects and v0 (Vercel) chats, reached by signing in. Then the voice in the app can tell you what they did and what's waiting on you, and follow up when you say yes.
 
 ```sh
 npm install -g 10and2
 10and2 setup
 ```
 
-Setup finds the coding agents on this computer and lets you switch off any you don't want 10 & 2 to reach, and choose what 10 & 2 may do: follow up, steer a session that's open, answer an agent's questions, start new work, and settle, snooze or archive. Each applies to every agent, and you can narrow it for one. Then setup opens your browser so you can approve this computer while signed in to your 10 & 2 account. It stays connected from then on. The connector dials out and nothing dials in, so your code stays on your computer.
+Setup finds the coding agents on this computer (and Lovable or v0, if you've signed in) and lets you switch off any you don't want 10 & 2 to reach. You can let 10 & 2 follow up, steer a session that's open, answer an agent's questions, start new work, and settle, snooze or archive. Each permission applies to every agent, and you can narrow it for one. Then setup opens your browser so you can approve this computer while signed in to your 10 & 2 account. The connector dials out and nothing dials in. For your computer's agents, your code stays on your computer.
+
+Finish the prompts in the terminal. With 10 & 2 Cloud, run `10and2 check` or tap **Check a reply** on your phone’s setup screen. Both show whether 10 & 2 could read one real reply. This leaves your threads unchanged and uses no minutes. If this computer doesn’t appear on your phone, run `10and2 whoami` and compare the accounts.
 
 Keep this computer awake while you drive: closing a laptop's lid sleeps it, and takes it offline.
 
 ```sh
-10and2 status    # whether it's connected, and what 10 & 2 can see and do
-10and2 whoami    # which 10 & 2 account it's signed in to
-10and2 agents    # choose again which agents to connect, and what 10 & 2 may do
-10and2 revoke    # disconnect this computer
-10and2 uninstall # remove everything 10and2 added: its service, hooks, extensions, settings and key
-10and2 help      # everything else
+10and2 status        # whether it's connected, and what 10 & 2 can see and do
+10and2 check         # check that 10 & 2 can read one reply, with no minutes needed
+10and2 whoami        # which 10 & 2 account it's signed in to
+10and2 agents        # choose again which agents to connect, and what 10 & 2 may do
+10and2 project add   # register a brand-new project folder so it shows up on your phone (also: list, remove)
+10and2 features      # turn opt-in features on or off (e.g. linked documents)
+10and2 lovable login # follow your Lovable projects (or: 10and2 v0 login)
+10and2 revoke        # disconnect this computer
+10and2 uninstall     # remove everything 10and2 added: its service, hooks, extensions, Lovable/v0 sign-ins, settings and key
+10and2 help          # everything else
 ```
 
-New work in T3 Code, Claude Code, Codex, Gemini CLI, Copilot CLI and Cursor can start on a coding model you name (in T3 Code, on the provider you name too), or the one you choose in the app's Settings → New threads → Coding model; otherwise, and in Pi and OpenCode, on the agent's own default.
+New work in T3 Code, Claude Code, Codex, Gemini CLI, Copilot CLI and Cursor can start on a coding model you name (in T3 Code, on the provider you name too), or the one you choose in the app's Settings → New threads → Coding model; otherwise, and in Pi, OpenCode, Lovable and v0, on the agent's own default. Starting from a brand-new empty `git` or `jj` folder? Run `10and2 project add` inside it so it appears under New thread right away (before any session has run there).
 
 On a Mac, if your projects are in Documents, Desktop, Downloads or iCloud Drive, macOS asks whether “node” may open them once 10and2 runs at login: choose Allow, or turn it on later in System Settings, Privacy & Security, Files & Folders. `10and2 status` says when it's still off.
 
 Needs Node 22.13 or newer. Setup and `10and2 status` say when one of your agents is too old for something 10 & 2 does, and how to update it.
 
-Without a terminal (a script, Nix), every agent found is connected with everything allowed, and flags narrow it: `--agents=claude,pi` (only these), `--off=codex`, `--no-steer`, `--no-answer`, `--no-start`, `--no-tidy`, `--read-only`. Given names, as in `--no-steer=codex`, a flag narrows only those agents.
+Without a terminal (a script, Nix), every agent found is connected with everything allowed, and flags narrow it: `--agents=claude,pi` (only these; `lovable` and `v0` can be named once signed in), `--off=codex`, `--no-steer`, `--no-answer`, `--no-start`, `--no-follow-up`, `--no-tidy`, `--read-only`, `--later=off|send|start`, `--documents=off|project|all`. Given names, as in `--no-steer=codex`, a flag narrows only those agents.
 
 ## Installing
 
@@ -40,11 +46,27 @@ Without a terminal (a script, Nix), every agent found is connected with everythi
 - **TLS inspection:** 10and2 trusts the certificates your computer trusts (the Keychain, Windows' certificate store, or Linux's bundle in `/etc/ssl/certs`) besides Node's own, with Node 22.19 or newer. On an older Node, point `NODE_EXTRA_CA_CERTS` at your company's root certificate.
 - **Where your agents keep their files:** setup reads `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `T3CODE_HOME` and the `XDG_*` folders from your terminal, and the login service is given the same, so run setup (or `10and2 autostart on`, after changing them) from a terminal that has them.
 
+## Updating
+
+Run `npm install -g 10and2` again, then `10and2 status`. Your computer stays paired. If an older version is still running, use `10and2 autostart on` to restart the login service. If you run the connector in a terminal, stop it and start `10and2 run` again.
+
 ## Starting at login
 
 On a Mac it's a LaunchAgent; on Windows, an entry in the apps it starts at sign-in (Task Manager's Startup apps), with its log in `%USERPROFILE%\.local\state\10and2\10and2.log`; on Linux, a systemd user service. Logged in over SSH (a server, a VM), setup turns on systemd's lingering for your account so it keeps running after you log out and starts at boot; where that needs an administrator, it says to run `sudo loginctl enable-linger $USER`. `10and2 autostart off` turns it off again.
 
 Without systemd (a container, WSL without systemd, Alpine), nothing starts it for you: keep `10and2 run` going some other way, for example in a tmux session, as your init system's service, or with a crontab line such as `@reboot 10and2 run --wait-for-credential >> ~/.local/state/10and2/10and2.log 2>&1` (give cron your PATH, so it finds `node` and your agents).
+
+## Checking for missed updates
+
+The connector checks this computer for missed updates every **30 seconds** by default. A shorter interval can catch a missed change sooner and uses more CPU while idle. The connector responds to agent events without waiting for the next check. Snoozes and signals keep their own deadlines, and each agent keeps its own refresh schedule.
+
+```sh
+10and2 features poll          # show the saved interval on this computer
+10and2 features poll 5        # check every 5 seconds
+10and2 features poll default  # go back to 30 seconds
+```
+
+Use a positive whole number of seconds. The command restarts the connector if it's running as a login service. If you run it in a terminal, stop it and start `10and2 run` again. `10and2 status` shows the interval in use.
 
 ## Claude Code
 
@@ -60,7 +82,11 @@ Without systemd (a container, WSL without systemd, Alpine), nothing starts it fo
 
 ## OpenCode
 
-10 & 2 works with your OpenCode sessions: what you tell it reaches a session open in OpenCode, and waits there if it's busy; it can answer OpenCode's questions, but never grants it a permission. A closed session, or new work, runs in an OpenCode server of 10 & 2's own on this computer, within what this computer allows. Reaching open sessions needs 10and2's OpenCode plugin, which setup offers to add (`10and2 opencode install` adds it later, `10and2 opencode uninstall` removes it). The first OpenCode you start after adding it needs the internet once, to fetch what plugins use. Needs OpenCode 1.14.34 or newer, and 1.14.49 or newer to reach a session open in OpenCode.
+With **OpenCode 2**, 10 & 2 can read and stop only the sessions it started. Starting work or sending a follow-up requires this computer to allow full access for OpenCode. OpenCode keeps its own permission settings. Answer questions in OpenCode.
+
+With **OpenCode 1**, 10 & 2 also works with existing sessions. Messages to an open session wait if it's busy. 10 & 2 can answer questions and leaves permission requests for you to handle in OpenCode. A closed session or new work runs in 10 & 2's own OpenCode server on this computer, within the permissions you've set.
+
+OpenCode 1 needs version 1.14.34 or newer. To reach an open session, use 1.14.49 or newer with the OpenCode plugin that setup offers to add. Run `10and2 opencode install` to add it later or `10and2 opencode uninstall` to remove it. The first time you start OpenCode after adding the plugin, it needs internet access to install the plugin's dependencies.
 
 ## Gemini CLI and Copilot CLI
 
@@ -74,7 +100,7 @@ What you tell it reaches a Copilot session open in a terminal as if you'd typed 
 
 ## Lovable and v0
 
-10 & 2 can follow your Lovable projects and v0 chats too, through their own servers: `10and2 lovable login` or `10and2 v0 login` signs this computer in through your browser. It reads what each one did and what it's waiting on. When you say yes, it sends a follow-up or starts something new, and it answers a plan or one of v0's questions. Each message it sends uses your credits there, as if you'd typed it. Approvals for a tool, a secret or a payment are answered in Lovable or v0 themselves. `10and2 lovable logout` signs out again.
+10 & 2 can follow your Lovable projects and v0 (Vercel) chats too, through their own servers: `10and2 lovable login` or `10and2 v0 login` signs this computer in through your browser (you can run either before or after `10and2 setup`). It reads what each one did and what it's waiting on. When you say yes, it sends a follow-up or starts something new, and it answers a plan or one of v0's questions. Each message it sends uses your credits there, as if you'd typed it. Approvals for a tool, a secret or a payment are answered in Lovable or v0 themselves. `10and2 lovable logout` or `10and2 v0 logout` signs out again; `10and2 lovable status` or `10and2 v0 status` says whether it's signed in and how many projects or chats it sees.
 
 ## Your own brain
 
@@ -86,7 +112,7 @@ What you tell it reaches a Copilot session open in a terminal as if you'd typed 
 
 It asks for your AI API key (the kind the app's Settings → Your own AI key takes) and keeps it in a file only you can read. It connects this computer to the brain and offers to start both at login. Then it prints an access code for your phone.
 
-Your phone talks to the brain over HTTPS. With [Tailscale](https://tailscale.com), run `tailscale serve --bg 8790` once on that computer. In the app, open Settings → Advanced → Self-hosted brain, or tap "I run my own brain" when you sign in. Enter `https://<this computer>.<your tailnet>.ts.net` and the access code. Any other HTTPS reverse proxy to `127.0.0.1:8790` works too.
+Your phone talks to the brain over HTTPS. With [Tailscale](https://tailscale.com), run `tailscale serve --bg 8790` once on that computer. In the app, open Settings → Advanced → Self-hosted setup, or tap "I run my own server" when you sign in. Enter `https://<this computer>.<your tailnet>.ts.net` and the access code. Any other HTTPS reverse proxy to `127.0.0.1:8790` works too.
 
 To connect another computer to it, run this on that computer:
 

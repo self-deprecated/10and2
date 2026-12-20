@@ -1,4 +1,4 @@
-// OpenCode (sst/opencode, measured on 1.19.5) as a work system: its sessions are read from its own database; what
+// OpenCode (1.19.5 and Driver-started turns on 2.6.4) as a work system: sessions come from its own database; what
 // only a running process knows (busy, a question, a permission request) is asked of the processes Driver can reach
 // (live.ts); a follow-up goes to the process that has the session open, or to Driver's own `opencode serve` (serve.ts)
 // when nothing has. Same rules as the Claude Code adapter: a write counts as sent only on evidence that OpenCode took
@@ -8,17 +8,18 @@ import type { FSWatcher } from "node:fs";
 import { basename, dirname, join, win32 } from "node:path";
 import { createHash } from "node:crypto";
 import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, ceilingFor, steers, visible, withinCeiling } from "../policy.ts";
+import { allows, answers, ceilingFor, ceilingRefusal, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy, RuntimeMode } from "../policy.ts";
 import { Store } from "../claude/store.ts";
 import { Tested } from "../checks.ts";
 import { t3Cwd } from "../claude/transcript.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
-import { ANSWERED, choicesOf } from "../util.ts";
+import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { childAncestors, dbPathFor, iso, isRunSession, messages, newUserMessages, projectRoots, questionsOf, runSteps, sessions, userMessageIds, view, withDb } from "./db.ts";
 import type { Asked, SessionRow, View } from "./db.ts";
-import { alive, call, CallError, defaultLiveDir, endpointKey, events, healthy, pluginEndpoints, processes } from "./live.ts";
+import { driverSessions, readTurnHistory, v2Only } from "./v2.ts";
+import { activeSessions, alive, call, CallError, defaultLiveDir, endpointKey, events, healthy, pluginEndpoints, processes } from "./live.ts";
 import type { Endpoint, Proc } from "./live.ts";
 import { atMost, isRules, reach, serveCeiling, sessionRules } from "./rules.ts";
 import type { Rule } from "./rules.ts";
@@ -37,6 +38,8 @@ export type Options = {
   now?: () => number;
   /** How long inactive sessions remain in the briefing. Ones a process is running are always included. */
   days?: number;
+  /** How long OpenCode is given to say what an agent may do (10 s: its first look at a project took 3.7 s on an idle VM). Tests use less. */
+  agentTimeoutMs?: number;
   /** The bounded wait for evidence a message arrived; never causes a resend. */
   acceptanceTimeoutMs?: number;
   /** Where the plugin announces processes (its own default). */
@@ -106,6 +109,9 @@ export function sameFolder(a: string | null, b: string | null, platform: NodeJS.
   return platform === "win32" ? win32.resolve(a).toLowerCase() === win32.resolve(b).toLowerCase() : a === b;
 }
 
+/** agentRules: 10 & 2's own server is still starting up. */
+const STARTING = Symbol("starting");
+
 export class OpenCodeAdapter implements Adapter {
   readonly name = "opencode";
   /** It reads its threads' test runs (`Report.checks`, docs/launch/engine.md §11 stage 3.10). */
@@ -124,6 +130,7 @@ export class OpenCodeAdapter implements Adapter {
   private rows = new Map<string, Row>();
   private live: Live = { endpoints: [], busy: new Map(), pending: [], unreachable: [] };
   private roots = new Map<string, string>();
+  private v2 = false;
   /** The last error reading OpenCode's database, until a read works again. */
   private dbError: string | null = null;
   private keys = new Map<string, string>();
@@ -161,22 +168,28 @@ export class OpenCodeAdapter implements Adapter {
     if (this.closed || this.closing) throw new Error("OpenCode adapter is closed");
     if (this.loaded) return;
     mkdirSync(this.opts.stateDir, { recursive: true, mode: 0o700 });
+    // On macOS the watch on an open SQLite log takes effect on the next I/O turn.
+    // Arm it before reading the plugin so a write just after start() can't slip past the first scan.
+    if (process.platform === "darwin") this.watchPaths();
     const plugin = await openCodePluginStatus(this.opts.configDir ?? defaultConfigDir()).catch(() => null);
-    if (plugin && !plugin.installed) this.opts.log("opencode: 10and2's plugin isn't installed, so sessions open in OpenCode can't be reached (10and2 opencode install)");
     await this.scan(true);
+    if (this.v2) this.opts.log("opencode: on OpenCode 2, only sessions started by 10 & 2 are available");
+    else if (plugin && !plugin.installed) this.opts.log("opencode: 10and2's plugin isn't installed, so sessions open in OpenCode can't be reached (10and2 opencode install)");
     if (this.closed || this.closing) throw new Error("OpenCode adapter is closed");
     this.loaded = true;
+    // The initial scan may have announced its rows before the connector could list them.
+    for (const l of this.listeners) l([], false);
     this.rescan = setInterval(() => { void this.safeScan().then(() => this.idleCheck()); }, 30_000); this.rescan.unref();
   }
   get isLoaded(): boolean { return this.loaded; }
-  connected(): boolean { return this.loaded && !this.closed && !this.closing && this.opts.policy.opencode && existsSync(this.dbPath); }
+  connected(): boolean { return this.loaded && !this.closed && !this.closing && this.opts.policy.opencode && (existsSync(this.dbPath) || this.roots.size > 0); }
 
   private schedule = () => {
     if (this.closed || this.closing || this.debounce) return;
-    this.debounce = setTimeout(() => { this.debounce = null; void this.safeScan(); }, 250); this.debounce.unref();
+    this.debounce = setTimeout(() => { this.debounce = null; void this.safeScan(this.v2); }, 250); this.debounce.unref();
   };
   private async fresh() { if (Date.now() - this.scannedAt >= (this.opts.readCacheMs ?? 1000)) await this.scan(); }
-  private async safeScan() { if (!this.closed) { try { await this.scan(); } catch { this.opts.log("opencode: local scan failed; will retry"); } } }
+  private async safeScan(live = false) { if (!this.closed) { try { await this.scan(live); } catch { this.opts.log("opencode: local scan failed; will retry"); } } }
   /**
    * One scan at a time; a scan asked for meanwhile runs once more after it. The processes are asked again at most once
    * a second (a streaming reply writes the database many times a second), or always when `live` (before acting).
@@ -199,6 +212,18 @@ export class OpenCodeAdapter implements Adapter {
 
   /** What the reachable processes are doing right now. */
   private async probe(): Promise<Live> {
+    if (this.v2) {
+      const ep = this.serve.endpoint();
+      const busy = new Map<string, Endpoint>();
+      if (ep) {
+        const ids = await activeSessions(ep).catch(() => null);
+        if (!ids) return this.live;
+        for (const id of ids) busy.set(id, ep);
+        if (busy.size) this.serve.lastActive = Date.now();
+      }
+      // The database watch covers v2. The plugin and /global/event belong to v1.
+      return { busy, pending: [], endpoints: [], unreachable: [] };
+    }
     // Driver's own server loads the plugin too. Its pid can be a launcher's (a Scoop shim's on Windows) rather than the
     // OpenCode announcing itself, so it's also known by the mark it was started with.
     const ours = this.serve.pid, mark = this.serve.mark;
@@ -259,17 +284,23 @@ export class OpenCodeAdapter implements Adapter {
     try {
       rows = withDb(this.dbPath, (db) => {
         const liveIds = [...new Set([...live.busy.keys(), ...live.pending.map((p) => p.sessionId)])];
-        ancestors = childAncestors(db, liveIds);
+        const v2 = v2Only(db);
+        if (!v2) ancestors = childAncestors(db, liveIds);
         const rootIds = [...new Set([...liveIds, ...[...ancestors.values()].map((a) => a.rootId)])];
-        const found = sessions(db, cutoff, rootIds);
+        const found = v2 ? driverSessions(db, cutoff, liveIds, (id) => this.store.startedByDriver(id)) : sessions(db, cutoff, rootIds);
         for (const s of found) {
           const cached = this.cache.get(s.id);
           if (cached?.signature === s.signature) { views.set(s.id, cached.v); continue; }
-          const { messages: msgs, parts } = messages(db, s.id);
-          const v = view(msgs, parts, s.agent);
+          let v: View;
+          if (v2) v = readTurnHistory(db, s.id);
+          else {
+            const { messages: msgs, parts } = messages(db, s.id);
+            v = view(msgs, parts, s.agent);
+          }
           this.cache.set(s.id, { signature: s.signature, v }); views.set(s.id, v);
         }
         this.projectDirs = projectRoots(db);
+        if (v2 !== this.v2) { this.v2 = v2; this.again = this.forceLive = true; }
         return found;
       });
     } catch (e) {
@@ -277,7 +308,7 @@ export class OpenCodeAdapter implements Adapter {
       const why = (e as Error).message;
       // Said once while it lasts: a database this version can't read stays so on every rescan.
       if (existsSync(this.dbPath)) { if (why !== this.dbError) this.opts.log(`opencode: couldn't read OpenCode's database (${why}); will retry`); }
-      else this.rows = new Map();
+      else { this.rows = new Map(); this.refreshPlaces(); }
       this.dbError = why;
       this.live = live; this.scannedAt = Date.now(); this.watchPaths(); this.follow(live);
       return;
@@ -358,12 +389,23 @@ export class OpenCodeAdapter implements Adapter {
       [dirname(this.dbPath), (name) => !name || (name.startsWith(basename(this.dbPath)) && !name.endsWith("-shm"))],
       [this.liveDir, (name) => !name || name.endsWith(".json")],
     ]);
+    // macOS can hold the folder's change event until the writer closes its log. Watch
+    // the open log directly too. The folder still tells us when SQLite creates a new one.
+    const wal = this.dbPath + "-wal";
+    if (process.platform === "darwin") wanted.set(wal, () => true);
     for (const [path, w] of this.watchers) if (!wanted.has(path)) { w.close(); this.watchers.delete(path); }
     for (const [path, relevant] of wanted) {
       if (this.watchers.has(path)) continue;
       try {
-        const w = watch(path, { persistent: false }, (_event, name) => { if (relevant(name ? String(name) : null)) this.schedule(); });
-        w.on("error", () => { w.close(); this.watchers.delete(path); this.schedule(); });
+        const detach = () => {
+          if (this.watchers.get(path) !== w) return;
+          w.close(); this.watchers.delete(path); this.schedule();
+        };
+        const w = watch(path, { persistent: false }, (event, name) => {
+          if (path === wal && event === "rename") detach(); // The watch follows the old inode.
+          else if (relevant(name ? String(name) : null)) this.schedule();
+        });
+        w.on("error", detach);
         this.watchers.set(path, w);
       } catch { /* Not there yet: the periodic rescan finds it. */ }
     }
@@ -391,6 +433,11 @@ export class OpenCodeAdapter implements Adapter {
       const root = gitRoot(dir);
       if (root && visible(this.opts.policy, root) && !t3Cwd(root)) this.roots.set(hash(root).slice(0, 12), root);
     }
+    for (const root of registeredPlaces(this.opts.policy)) {
+      if (t3Cwd(root)) continue;
+      const id = hash(root).slice(0, 12);
+      if (!this.roots.has(id)) this.roots.set(id, root);
+    }
   }
   /** Where a process 10 & 2 starts for this would work: new work's project, or a session only 10 & 2's own OpenCode server has open, or none (local.ts). */
   workFolder(kind: ActionKind, id: string): string | null {
@@ -404,7 +451,7 @@ export class OpenCodeAdapter implements Adapter {
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => gitRoot(r.s.directory) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: [] }));
+      activeAt: [...this.rows.values()].filter((r) => (gitRoot(r.s.directory) ?? r.s.directory) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: [] }));
   }
 
   async list(): Promise<WorkItem[]> { await this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
@@ -426,7 +473,21 @@ export class OpenCodeAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.s.directory)) return null;
     return { agent: "opencode", cwd: row.s.directory, projectRoot: gitRoot(row.s.directory) ?? row.s.directory };
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
+    if (purpose === "setup") {
+      // Ask the read-only database for this id alone. No cached replies, process
+      // discovery or test receipts, even if the session's signature hasn't changed.
+      const folder = this.row(id).s.directory;
+      return withDb(this.dbPath, (db) => {
+        const v2 = v2Only(db), since = Number.MAX_SAFE_INTEGER;
+        const rows = v2 ? driverSessions(db, since, [id], (key) => this.store.startedByDriver(key)) : sessions(db, since, [id]);
+        const s = rows.find((row) => row.id === id);
+        if (!s || s.directory !== folder || (isRunSession(s) && !this.store.startedByDriver(id))) throw new Error("That session isn't visible to 10 & 2.");
+        if (v2) return { text: readTurnHistory(db, id).reply?.text ?? "", question: null };
+        const { messages: msgs, parts } = messages(db, id);
+        return { text: view(msgs, parts, s.agent).reply?.text ?? "", question: null };
+      });
+    }
     await this.fresh();
     const r = this.row(id), p = r.pending;
     const question = p?.kind === "question" ? ask(p.questions) : p?.kind === "permission" ? `OpenCode wants to ${wants(p)}.`
@@ -437,7 +498,8 @@ export class OpenCodeAdapter implements Adapter {
     // time, which the report says, `checksUnread`, never "no check ran").
     let checks, running, unread = false;
     try {
-      [checks, running] = withDb(this.dbPath, (db) => [r.v.reply?.runId ? this.tested.receipts(id, r.v.reply.runId, runSteps(db, id, r.v.reply.runId, this.opts.policy.checks)) : undefined,
+      if (this.v2) unread = !!r.v.reply?.runId;
+      else [checks, running] = withDb(this.dbPath, (db) => [r.v.reply?.runId ? this.tested.receipts(id, r.v.reply.runId, runSteps(db, id, r.v.reply.runId, this.opts.policy.checks)) : undefined,
         r.item.status === "running" && r.v.going ? this.tested.receipts(id, r.v.going, runSteps(db, id, r.v.going, this.opts.policy.checks)) : undefined]);
     } catch { checks = running = undefined; unread = !!r.v.reply?.runId; }
     const progress = r.item.status === "running"
@@ -465,7 +527,8 @@ export class OpenCodeAdapter implements Adapter {
     if (!allows(this.opts.policy, action.kind, "opencode")) return "This machine's local policy doesn't allow that action.";
     if (action.kind === "start_work") {
       if (!this.roots.has(action.placeId)) return "That project isn't visible to 10 & 2.";
-      if (!withinCeiling(this.opts.policy, action.profile, "opencode")) return "That launch profile exceeds this machine's permission ceiling.";
+      if (!withinCeiling(this.opts.policy, action.profile, "opencode")) return ceilingRefusal(this.opts.policy, action.profile, "opencode", "OpenCode");
+      if (this.v2 && action.profile.runtimeMode !== "full-access") return "10 & 2 can't enforce that profile in OpenCode 2. Nothing was started.";
       // It lists no models to 10 & 2 yet (docs/launch/thread-model.md), so none can be chosen.
       if (action.model !== undefined) return "OpenCode can't start on a chosen model through 10 & 2 yet.";
       // OpenCode's own worktrees are experimental in 1.19.5 (and outside its session API), so Driver makes a plain one.
@@ -476,7 +539,7 @@ export class OpenCodeAdapter implements Adapter {
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
-    if (action.kind === "follow_up") return this.followUpRefusal(row);
+    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(row);
     if (action.kind === "stop") return this.stopRefusal(row);
     return null;
   }
@@ -487,6 +550,7 @@ export class OpenCodeAdapter implements Adapter {
     return null;
   }
   private followUpRefusal(row: Row): string | null {
+    if (this.v2 && ceilingFor(this.opts.policy, "opencode") !== "full-access") return CAPPED;
     const p = row.pending;
     // Driver never gives a tool permission: that's for the user, in OpenCode.
     if (p?.kind === "permission") return `It's waiting for your OK in OpenCode to ${wants(p)}. 10 & 2 doesn't give that; answer it in OpenCode.`;
@@ -550,10 +614,17 @@ export class OpenCodeAdapter implements Adapter {
     return this.finish(key, e instanceof CallError && !e.sent ? { ok: false, error: unreached } : UNKNOWN);
   }
 
-  /** Stops a running OpenCode session (`POST /session/{id}/abort`). */
+  /** v1 aborts the session. v2 also says whether the interrupt reached a running turn. */
   private async abortSession(key: string, row: Row, ep: Endpoint): Promise<Receipt> {
     let r;
-    try { r = await call(ep, "POST", `/session/${encodeURIComponent(row.s.id)}/abort`, { directory: row.s.directory }); }
+    try {
+      if (this.v2) {
+        r = await call(ep, "POST", `/api/session/${encodeURIComponent(row.s.id)}/interrupt`);
+        if (r.status === 200 && r.body?.interrupted === false) return this.finish(key, { ok: false, error: "That session isn't running right now." });
+        return this.finish(key, r.status === 200 && r.body?.interrupted === true ? { ok: true } : UNKNOWN);
+      }
+      r = await call(ep, "POST", `/session/${encodeURIComponent(row.s.id)}/abort`, { directory: row.s.directory });
+    }
     catch (e) { return this.failed(key, e); }
     if (r.status >= 200 && r.status < 300) return this.finish(key, { ok: true });
     if (r.status >= 400 && r.status < 500) return this.finish(key, { ok: false, error: "OpenCode couldn't stop that session." });
@@ -567,6 +638,7 @@ export class OpenCodeAdapter implements Adapter {
    */
   private async message(action: Extract<Action, { kind: "follow_up" }>, key: string, row: Row, ep: Endpoint): Promise<Receipt> {
     const id = row.s.id, dir = row.s.directory;
+    if (this.v2) return this.promptV2(ep, id, action.message, key, false);
     let known: Set<string>;
     try { known = withDb(this.dbPath, (db) => userMessageIds(db, id)); } catch { return this.finish(key, { ok: false, error: "10 & 2 couldn't read OpenCode's sessions just now. Nothing was sent." }); }
     let r;
@@ -607,13 +679,16 @@ export class OpenCodeAdapter implements Adapter {
     return this.finish(key, { ok: false, unknown: true, error: "OpenCode may have had its answer already. 10 & 2 won't send it again." });
   }
 
-  /** The rules an agent runs with in this process, or null when it can't be told. */
-  private async agentRules(ep: Endpoint, dir: string, agent: string): Promise<Rule[] | null> {
+  /**
+   * The rules an agent runs with in this process, or null when it can't be told: STARTING when it's 10 & 2's own server,
+   * not answering yet as it starts (its first look at a project can install what plugins need, as Serve says).
+   */
+  private async agentRules(ep: Endpoint, dir: string, agent: string): Promise<Rule[] | null | typeof STARTING> {
     try {
-      const r = await call(ep, "GET", "/agent", { directory: dir, timeoutMs: 5000 });
+      const r = await call(ep, "GET", "/agent", { directory: dir, timeoutMs: this.opts.agentTimeoutMs ?? 10_000 });
       const found = Array.isArray(r.body) ? r.body.find((a: any) => a?.name === agent) : null;
       return found && isRules(found.permission) ? found.permission : null;
-    } catch { return null; }
+    } catch { return ep.via === "serve" && this.serve.warming ? STARTING : null; }
   }
   private async serveEndpoint(): Promise<Endpoint> {
     // One started under another ceiling (an earlier policy) is replaced while it has nothing running.
@@ -631,8 +706,10 @@ export class OpenCodeAdapter implements Adapter {
     try { ep = await this.serveEndpoint(); }
     catch (e) { this.opts.log(`opencode: ${(e as Error).message}`); return this.finish(key, { ok: false, error: "10 & 2 couldn't start OpenCode on this computer." }); }
     this.serve.use(row.s.directory);
+    if (this.v2) return this.message(action, key, row, ep);
     const agent = row.v.agent ?? row.s.agent ?? "build";
     const rules = await this.agentRules(ep, row.s.directory, agent);
+    if (rules === STARTING) return this.finish(key, { ok: false, error: "OpenCode is still starting up on this computer, so nothing was sent. Try again in a minute." });
     if (!rules) return this.finish(key, { ok: false, error: "10 & 2 can't tell what that session may do, so it won't send to it." });
     if (!atMost(reach([...rules, ...(row.s.permission ?? [])]), ceilingFor(this.opts.policy, "opencode"))) return this.finish(key, { ok: false, error: CAPPED });
     return this.message(action, key, row, ep);
@@ -656,7 +733,21 @@ export class OpenCodeAdapter implements Adapter {
     catch (e) { this.opts.log(`opencode: ${(e as Error).message}`); return this.finish(key, { ok: false, error: "10 & 2 couldn't start OpenCode on this computer." }); }
     if (ep.via === "serve") this.serve.use(root);
     const plan = action.profile.interactionMode === "plan", agent = plan ? "plan" : "build";
+    if (this.v2) {
+      // Keep OpenCode's own agent permissions. The v1 OPENCODE_PERMISSION ceiling isn't a v2 contract.
+      if (action.profile.runtimeMode !== "full-access" || ep.via !== "serve" || !withinCeiling(this.opts.policy, action.profile, "opencode")) return this.finish(key, { ok: false, error: CAPPED });
+      let result;
+      try {
+        result = await call(ep, "POST", "/api/session", { body: { location: { directory: root }, agent, title: action.title } });
+      } catch (e) { return this.failed(key, e); }
+      const session = result.body?.data;
+      if (result.status !== 200 || typeof session?.id !== "string" || !session.id.startsWith("ses") ||
+          session.agent !== agent || !sameFolder(session.location?.directory, root)) return this.finish(key, UNKNOWN);
+      this.store.markStarted(session.id);
+      return this.promptV2(ep, session.id, action.message, key, true);
+    }
     const agentRules = await this.agentRules(ep, root, agent);
+    if (agentRules === STARTING) return this.finish(key, { ok: false, error: "OpenCode is still starting up on this computer, so nothing was started. Try again in a minute." });
     if (!agentRules) return this.finish(key, { ok: false, error: plan ? "OpenCode here has no plan agent, so 10 & 2 can't start a plan." : "10 & 2 can't tell what OpenCode here would allow, so it won't start work." });
     const rules = sessionRules(action.profile.runtimeMode, agentRules, plan);
     if (!atMost(reach([...agentRules, ...rules]), action.profile.runtimeMode)) return this.finish(key, { ok: false, error: "OpenCode's settings here allow more than that profile, so 10 & 2 won't start it." });
@@ -679,6 +770,17 @@ export class OpenCodeAdapter implements Adapter {
     }
     if (r.status >= 300) return this.finish(key, UNKNOWN);
     return this.finish(key, await this.arrived(ep, id, root, action.message, new Set()) ? { ok: true, itemId: id } : UNKNOWN);
+  }
+
+  /** A v2 prompt returns the inbox item it queued. Check both the destination and the exact message. */
+  private async promptV2(ep: Endpoint, id: string, text: string, key: string, start: boolean): Promise<Receipt> {
+    if (ep.via !== "serve" || ceilingFor(this.opts.policy, "opencode") !== "full-access") return this.finish(key, { ok: false, error: CAPPED });
+    let r;
+    try { r = await call(ep, "POST", `/api/session/${encodeURIComponent(id)}/prompt`, { body: { text } }); }
+    catch (e) { return this.failed(key, e); }
+    const item = r.body?.data;
+    if (r.status !== 200 || item?.sessionID !== id || item.type !== "user" || item.payload?.text !== text) return this.finish(key, UNKNOWN);
+    return this.finish(key, start ? { ok: true, itemId: id } : { ok: true });
   }
 
   /** Stops Driver's own server once it has run nothing, and been asked nothing, for a while. */

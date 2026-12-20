@@ -3,18 +3,21 @@
 // the one it starts on unless told); writes are exactly four thread commands, answering a thread's question (a
 // follow-up to a thread that asked one), launching a thread, and marking a thread read, and nothing else (the
 // connector's allowlist: `orchestration:operate` would also allow provider logins, installs, project changes and more).
-import type { Action, Adapter, Checks, FirstAsk, ItemStatus, LaunchProfile, CodingModel, PastReply, Place, Receipt, ReplyRef, Report, WorkItem } from "../contract.ts";
+import type { Action, Adapter, Checks, FirstAsk, GroupCapability, ItemStatus, LaunchProfile, CodingModel, PastReply, Place, Receipt, ReplyRef, Report, ThreadGroup, UsageDedupeSource, UsageLimitAccount, UsageQuery, UsageSnapshot, UsageTokenBucket, UsageWindow, WorkItem } from "../contract.ts";
+import { readThreadGroup } from "../contract.ts";
 import { checksIn, gateFailed, noneRan, partOnly, stepsOf, Tested, verdictOf, type OwnChecks, type Ran, type Step } from "../checks.ts";
 import { issueSession, revokeSession, CONNECTOR_SCOPES, type Cli, type T3Session } from "./auth.ts";
 import { ConnectionError, ORCHESTRATION_PROTOCOL, RpcClient, RpcError } from "./rpc.ts";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { ANSWERED, choicesOf, describe, modelKey } from "../util.ts";
+import { ANSWERED, choicesOf, describe, modelKey, promptRefusal } from "../util.ts";
 import type { ThreadDocContext } from "../documents.ts";
+import type { IndexedList } from "../local.ts";
 import { firstAsk, worktreeStart } from "../work.ts";
 import { digestOf, newest, type Write } from "../typed.ts";
-import { allows, answers, steers, withinCeiling, type Policy } from "../policy.ts";
+import { allows, answers, ceilingRefusal, steers, withinCeiling, type Policy, type ProjectCheck } from "../policy.ts";
 import type { Socket } from "node:net";
 import { GATE_NOT_ALLOWED, GATE_NOT_SHOWN, GATE_ONE_AT_A_TIME, gateOf, gateRefusal, gateReport, Gates, type HeldSummary, NOT_ANSWERING, stopGate } from "../gate.ts";
 
@@ -26,6 +29,12 @@ const M = {
   launchThread: "orchestration.launchThread",
   /** T3's config, with its settings and providers; `orchestration:read` is enough, from T3 0.1.0 on. */
   getConfig: "server.getConfig",
+  /** Settings and optional usage limit sources, available under `orchestration:read`. */
+  subscribeConfig: "subscribeServerConfig",
+  /** Refreshes provider quota limits and usage limit sources under `orchestration:read`. */
+  refreshProviders: "server.refreshProviders",
+  /** Daily/hourly token and USD spend summary from local coding-agent transcripts (`diagnostics:read`). */
+  getUsageSummary: "server.getUsageSummary",
 } as const;
 
 /** How long a launch waits for its thread to reach the shell stream, so it can be named straight away. */
@@ -52,6 +61,7 @@ export type PendingBackgroundTask = {
 export type ShellThread = {
   id: string;
   projectId: string;
+  group?: (ThreadGroup & { icon?: unknown }) | null;
   title: string;
   status: string;
   updatedAt: string;
@@ -127,11 +137,56 @@ export type T3Provider = {
   updateRequiredModels?: { slug: string }[];
   /** The runtime modes it runs with; T3 runs a thread on it as asking first when its mode isn't one of them. */
   supportedRuntimeModes?: string[];
+  /** Live quota / rate-limit windows as T3 probed them (`ServerProviderUsageLimits`). */
+  usageLimits?: T3UsageLimits;
+};
+
+/** One usage window as T3's `ServerProviderUsageWindow` sends it. */
+export type T3UsageWindow = {
+  id?: string;
+  kind?: string;
+  label?: string;
+  usedPercent?: number;
+  resetsAt?: string;
+  windowDurationMins?: number;
+};
+
+/** Provider quota / rate-limit snapshot (`ServerProviderUsageLimits`). */
+export type T3UsageLimits = {
+  checkedAt?: string;
+  windows?: T3UsageWindow[];
+  zeroSpendCap?: boolean;
+  credentialFingerprint?: string;
+  resetCredits?: { availableCount?: number; nextExpiresAt?: string };
+  needsUsageAccess?: boolean;
+  unavailable?: { reason?: string; message?: string };
+};
+
+/** External / proxied quota source snapshot (`UsageLimitSourceSnapshot`). */
+export type T3UsageLimitSource = {
+  id?: string;
+  kind?: string;
+  label?: string;
+  checkedAt?: string;
+  accounts?: { id?: string; driver?: string; plan?: string; usageLimits?: T3UsageLimits }[];
+  quotaAccounts?: { id?: string; label?: string; windows?: T3UsageWindow[] }[];
 };
 /** The last good read of T3's config. */
 export type T3Config = { settings: T3Settings; providers: T3Provider[] };
 /** A model a new thread in a project can start on: as the brain gets it, and as T3 takes it. */
 export type Offer = { model: CodingModel; instanceId: string; slug: string };
+
+/** Place snapshots may share a catalog, even across a config refresh. */
+function freezeModels(models: CodingModel[]): CodingModel[] {
+  for (const model of models) Object.freeze(model);
+  Object.freeze(models);
+  return models;
+}
+const NO_MODELS = freezeModels([]);
+
+/** Within one config, only the preferred instance and project provider switches affect offeredModels. */
+const catalogChoice = (settings: T3Settings, id: string, first: string | null) =>
+  JSON.stringify([first, settings.projectSettingsOverrides?.[id]?.providerInstances]);
 
 /** Drivers whose instances T3 leaves off until they're switched on (contracts' `DEFAULT_DISABLED_PROVIDER_DRIVERS`). */
 const OFF_UNTIL_SWITCHED_ON = new Set(["cursor", "grok", "fx", "kiro", "muse", "pi", "opencode", "antigravity"]);
@@ -216,7 +271,7 @@ function pickerReady(p: T3Provider, on: boolean): boolean {
 }
 
 /** Each driver's name in T3 (contracts' `PROVIDER_DISPLAY_NAMES`). */
-const DRIVER_NAMES = new Map([["antigravity", "Antigravity"], ["codex", "Codex"], ["claudeAgent", "Claude"], ["cursor", "Cursor"], ["grok", "Grok"],
+const DRIVER_NAMES = new Map([["antigravity", "Antigravity"], ["codex", "Codex"], ["claudeAgent", "Claude"], ["claude", "Claude"], ["cursor", "Cursor"], ["grok", "Grok"],
   ["fx", "fx"], ["kiro", "Kiro"], ["muse", "Muse Code"], ["acpRegistry", "ACP Registry"], ["pi", "Pi"], ["opencode", "OpenCode"]]);
 
 /** An id made readable as T3 does it (client-runtime's `humanizeSlug`): "claude-proxy" → "Claude Proxy". */
@@ -234,6 +289,168 @@ export function providerLabel(p: Pick<T3Provider, "instanceId" | "driver" | "dis
   if (own && own !== kind) return own;
   if (p.instanceId !== driver && humanize(p.instanceId)) return humanize(p.instanceId);
   return own || kind;
+}
+
+const USAGE_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const WINDOW_KINDS = new Set<UsageWindow["kind"]>(["session", "weekly", "monthly", "other"]);
+const SOURCE_STATUSES = new Set<UsageDedupeSource["status"]>(["ok", "missing", "partial", "failed"]);
+
+const isUsageDay = (v: unknown): v is string => typeof v === "string" && USAGE_DAY_RE.test(v);
+const nonNegInt = (v: unknown): number => typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+const finiteNum = (v: unknown): number => typeof v === "number" && Number.isFinite(v) ? v : 0;
+
+function validZoneOrHost(tz: unknown): string {
+  const tryZone = (candidate: unknown): string | null => {
+    if (typeof candidate !== "string" || !candidate.trim()) return null;
+    try { new Intl.DateTimeFormat("en-US", { timeZone: candidate.trim() }); return candidate.trim(); } catch { return null; }
+  };
+  return tryZone(tz) ?? tryZone(Intl.DateTimeFormat().resolvedOptions().timeZone) ?? "UTC";
+}
+
+/** Formats `now` as `YYYY-MM-DD` in `timeZone`. */
+export function dayInZone(now: Date, timeZone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch { /* fallback below */ }
+  return now.toISOString().slice(0, 10);
+}
+
+/** Short opaque SHA-256 digest used to deduplicate local transcript directories and credentials without sending raw values. */
+function hashKey(parts: readonly string[]): string {
+  return createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 16);
+}
+
+function parseUsageWindows(raw: unknown): UsageWindow[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UsageWindow[] = [];
+  for (const w of raw as T3UsageWindow[]) {
+    if (!w || typeof w !== "object") continue;
+    const id = typeof w.id === "string" && w.id.trim() ? w.id.trim() : "";
+    const label = typeof w.label === "string" && w.label.trim() ? w.label.trim() : id;
+    if (!id || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
+    const kind = typeof w.kind === "string" && WINDOW_KINDS.has(w.kind as UsageWindow["kind"]) ? (w.kind as UsageWindow["kind"]) : "other";
+    const usedPercent = Math.min(100, Math.max(0, Math.round(w.usedPercent * 10) / 10));
+    const resetsAt = typeof w.resetsAt === "string" && Number.isFinite(Date.parse(w.resetsAt)) ? w.resetsAt : undefined;
+    const windowDurationMins = typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0 ? Math.round(w.windowDurationMins) : undefined;
+    out.push({ id, kind, label, usedPercent, ...(resetsAt ? { resetsAt } : {}), ...(windowDurationMins ? { windowDurationMins } : {}) });
+  }
+  return out;
+}
+
+function limitAccountFrom(base: { provider: string; driver?: string; source?: string; plan?: string }, u: T3UsageLimits): UsageLimitAccount {
+  const windows = parseUsageWindows(u.windows);
+  const checkedAt = typeof u.checkedAt === "string" && Number.isFinite(Date.parse(u.checkedAt)) ? u.checkedAt : undefined;
+  const accountKey = typeof u.credentialFingerprint === "string" && u.credentialFingerprint.trim()
+    ? hashKey([base.driver ?? base.provider, u.credentialFingerprint.trim()])
+    : undefined;
+  const resetCredits = u.resetCredits && typeof u.resetCredits.availableCount === "number" && u.resetCredits.availableCount > 0
+    ? {
+        availableCount: Math.round(u.resetCredits.availableCount),
+        ...(typeof u.resetCredits.nextExpiresAt === "string" && Number.isFinite(Date.parse(u.resetCredits.nextExpiresAt)) ? { nextExpiresAt: u.resetCredits.nextExpiresAt } : {}),
+      }
+    : undefined;
+  const unavailable = u.unavailable && typeof u.unavailable.reason === "string"
+    ? { reason: u.unavailable.reason, ...(typeof u.unavailable.message === "string" && u.unavailable.message.trim() ? { message: u.unavailable.message.trim() } : {}) }
+    : undefined;
+  return {
+    provider: base.provider,
+    ...(base.driver ? { driver: base.driver } : {}),
+    ...(base.source ? { source: base.source } : {}),
+    ...(base.plan ? { plan: base.plan } : {}),
+    ...(accountKey ? { accountKey } : {}),
+    ...(checkedAt ? { checkedAt } : {}),
+    windows,
+    ...(u.zeroSpendCap === true ? { zeroSpendCap: true } : {}),
+    ...(resetCredits ? { resetCredits } : {}),
+    ...(u.needsUsageAccess === true ? { needsUsageAccess: true } : {}),
+    ...(unavailable ? { unavailable } : {}),
+  };
+}
+
+/** Extracts privacy-safe quota / rate-limit accounts from T3's `providers` and `usageLimitSources` (no emails or raw credentials). */
+export function limitsFromConfig(providers: readonly T3Provider[], sources: readonly T3UsageLimitSource[]): UsageLimitAccount[] {
+  const out: UsageLimitAccount[] = [];
+  for (const p of providers) {
+    if (!p?.usageLimits || typeof p.usageLimits !== "object") continue;
+    out.push(limitAccountFrom({ provider: providerLabel(p), driver: typeof p.driver === "string" ? p.driver : undefined }, p.usageLimits));
+  }
+  for (const s of sources) {
+    if (!s || typeof s !== "object") continue;
+    const sourceLabel = typeof s.label === "string" && s.label.trim() ? s.label.trim() : typeof s.id === "string" ? s.id.trim() : "Quota hub";
+    for (const acc of Array.isArray(s.accounts) ? s.accounts : []) {
+      if (!acc?.usageLimits) continue;
+      const driver = typeof acc.driver === "string" ? acc.driver : undefined;
+      const provider = (driver ? DRIVER_NAMES.get(driver) ?? humanize(driver) : "") || sourceLabel;
+      const plan = typeof acc.plan === "string" && acc.plan.trim() ? acc.plan.trim() : undefined;
+      out.push(limitAccountFrom({ provider, driver, source: sourceLabel, plan }, acc.usageLimits));
+    }
+    for (const qa of Array.isArray(s.quotaAccounts) ? s.quotaAccounts : []) {
+      if (!qa || !Array.isArray(qa.windows)) continue;
+      const provider = typeof qa.label === "string" && qa.label.trim() ? qa.label.trim() : sourceLabel;
+      const checkedAt = typeof s.checkedAt === "string" && Number.isFinite(Date.parse(s.checkedAt)) ? s.checkedAt : undefined;
+      out.push({ provider, source: sourceLabel, ...(checkedAt ? { checkedAt } : {}), windows: parseUsageWindows(qa.windows) });
+    }
+  }
+  return out;
+}
+
+/** Sanitizes a T3 `server.getUsageSummary` response, hashing local paths into opaque dedupe keys. */
+export function parseUsageSummary(raw: unknown): { buckets: UsageTokenBucket[]; sources: UsageDedupeSource[]; accessRequests: string[] } {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const buckets: UsageTokenBucket[] = [];
+  for (const b of Array.isArray(obj.buckets) ? (obj.buckets as Record<string, unknown>[]) : []) {
+    if (!b || typeof b !== "object") continue;
+    const day = isUsageDay(b.day) ? b.day : "";
+    const providerRaw = typeof b.provider === "string" ? b.provider.trim() : "";
+    const model = typeof b.model === "string" ? b.model.trim() : "";
+    if (!day || !providerRaw || !model) continue;
+    const totals = b.totals && typeof b.totals === "object" ? (b.totals as Record<string, unknown>) : {};
+    buckets.push({
+      day,
+      provider: DRIVER_NAMES.get(providerRaw) ?? humanize(providerRaw),
+      model,
+      uncachedInputTokens: nonNegInt(totals.uncachedInputTokens),
+      cachedInputTokens: nonNegInt(totals.cachedInputTokens),
+      cacheCreationTokens: nonNegInt(totals.cacheCreationTokens),
+      outputTokens: nonNegInt(totals.outputTokens),
+      reasoningTokens: nonNegInt(totals.reasoningTokens),
+      costUsd: finiteNum(b.costUsd),
+      cacheSavingsUsd: finiteNum(b.cacheSavingsUsd),
+      sessions: nonNegInt(b.sessions),
+    });
+  }
+  const sources: UsageDedupeSource[] = [];
+  for (const s of Array.isArray(obj.sources) ? (obj.sources as Record<string, unknown>[]) : []) {
+    if (!s || typeof s !== "object") continue;
+    const fp = s.fingerprint && typeof s.fingerprint === "object" ? (s.fingerprint as Record<string, unknown>) : {};
+    const providerRaw = typeof fp.provider === "string" ? fp.provider.trim() : "";
+    if (!providerRaw) continue;
+    const physical = typeof fp.physicalSourceId === "string" && fp.physicalSourceId.trim() ? fp.physicalSourceId.trim() : "";
+    const key = physical
+      ? hashKey(["phys", providerRaw, physical])
+      : hashKey([providerRaw, String(fp.hostId ?? ""), String(fp.volumeId ?? ""), String(fp.resolvedHomePath ?? "")]);
+    const status = typeof s.status === "string" && SOURCE_STATUSES.has(s.status as UsageDedupeSource["status"]) ? (s.status as UsageDedupeSource["status"]) : "ok";
+    sources.push({
+      key,
+      provider: DRIVER_NAMES.get(providerRaw) ?? humanize(providerRaw),
+      status,
+      distinctSessions: nonNegInt(s.distinctSessions),
+      ...(s.refreshing === true ? { refreshing: true } : {}),
+    });
+  }
+  const accessRequests = [...new Set(
+    (Array.isArray(obj.accessRequests) ? (obj.accessRequests as Record<string, unknown>[]) : [])
+      .map((r) => {
+        const key = typeof r?.driver === "string" ? r.driver : typeof r?.provider === "string" ? r.provider : "";
+        return key ? (DRIVER_NAMES.get(key) ?? humanize(key)) : "";
+      })
+      .filter(Boolean),
+  )];
+  return { buckets, sources, accessRequests };
 }
 
 /**
@@ -307,9 +524,13 @@ export function newThreadModel(projectId: string, project: Project | undefined, 
   }
   const chosen = candidates.find((model) => model && allowed(model));
   if (chosen) return chosen;
-  return [...threads]
-    .filter((t) => t.projectId === projectId && t.modelSelection && allowed(t.modelSelection))
-    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))[0]?.modelSelection ?? null;
+  let newestThread: ShellThread | null = null;
+  for (const t of threads) {
+    if (t.projectId !== projectId || !t.modelSelection || !allowed(t.modelSelection)) continue;
+    // The old descending sort put the last of two equally recent threads first.
+    if (!newestThread || t.updatedAt >= newestThread.updatedAt) newestThread = t;
+  }
+  return newestThread?.modelSelection ?? null;
 }
 
 /**
@@ -325,6 +546,9 @@ const FINISHED = new Set(["completed", "interrupted", "failed", "cancelled", "ro
 export function awaitedBackgroundTasks(t: ShellThread): PendingBackgroundTask[] {
   return Array.isArray(t.pendingBackgroundTasks) ? t.pendingBackgroundTasks.filter((b) => b && b.awaited !== false) : [];
 }
+
+const hasAwaitedBackgroundTasks = (t: ShellThread): boolean =>
+  Array.isArray(t.pendingBackgroundTasks) && t.pendingBackgroundTasks.some((b) => b && b.awaited !== false);
 
 /** A short progress line when a thread's own run ended while background work (subagents, awaited commands, thread waits) still runs. */
 export function backgroundProgress(t: ShellThread, threads: Map<string, ShellThread>, runningChildren: ShellThread[] = []): string | null {
@@ -354,7 +578,7 @@ export function mapStatus(t: ShellThread): ItemStatus {
   if (t.pendingRuntimeRequest) return "waiting";
   // `status` is the latest run's: one queued and cancelled while another still works would read as cancelled.
   // T3 also keeps a thread in Working while awaited background tasks (subagents, awaited commands) or a thread wait run.
-  if (t.activityRunStatus || ACTIVE.has(t.status) || t.blockedOnThreadWait || awaitedBackgroundTasks(t).length > 0) return "running";
+  if (t.activityRunStatus || ACTIVE.has(t.status) || t.blockedOnThreadWait || hasAwaitedBackgroundTasks(t)) return "running";
   if (t.status === "interrupted" || t.status === "cancelled") return "cancelled";
   if (t.status === "completed" || t.status === "failed" || t.status === "idle") return t.status;
   return "idle";
@@ -472,8 +696,11 @@ function pastReplies(p: any): PastReply[] {
 
 /** What a change has to touch before the briefing cares (updatedAt and item counts churn constantly). */
 function digestKey(t: ShellThread, now: number, hasRunningSubagent = false): string {
-  const w = toWorkItem(t, new Map(), now, hasRunningSubagent);
-  return JSON.stringify([w.status, w.settled, w.snoozedUntil, w.pendingQuestion, t.title, t.latestRunCompletedAt ?? null]);
+  const base = mapStatus(t);
+  const status: ItemStatus = t.pendingBackgroundTasks === undefined && hasRunningSubagent && base !== "waiting" ? "running" : base;
+  const settled = t.settledAt != null && t.settledOverride !== "active";
+  return JSON.stringify([status, settled, snoozedUntil(t, now), t.pendingRuntimeRequest?.id, t.pendingRuntimeRequest?.kind,
+    t.title, t.latestRunCompletedAt, t.lastVisitedAt, t.projectId, t.lineage?.relationshipToParent === "subagent" ? t.lineage.parentThreadId : null]);
 }
 
 type Question = { id: string; options?: { label: string; value?: string }[]; allowCustomAnswer?: boolean };
@@ -604,8 +831,10 @@ type Options = {
   cli: Cli;
   label: string;
   log: (msg: string) => void;
-  /** Defaults to T3's CLI; tests swap in fakes. */
-  visible?: (root: string) => boolean;
+  /** A project is visible only while its root passes this check. */
+  visible?: (root: string, check?: ProjectCheck) => boolean;
+  /** Clock for effective snoozes and the recent-write window. */
+  now?: () => number;
   /** Where new worktrees start (the policy's `worktreeBase`); "HEAD" when unset. */
   worktreeBase?: string;
   /**
@@ -630,12 +859,12 @@ type Options = {
  * (`byStatus`) counts once its output has been read and it wasn't left in the background (`verdict` true; false, a
  * failure, when its output says a test failed). Only the kind, the result and the label are kept.
  */
-function runSteps(items: any[], runId: string, own: OwnChecks, verdict: (item: any) => boolean | null): Step[] {
+function runSteps(items: any[], runId: string, parse: (input: string) => Ran | null, verdict: (item: any) => boolean | null): Step[] {
   const steps: Step[] = [];
   for (const i of items.filter((i) => i?.runId === runId).sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0))) {
     if (i.type === "file_change" && i.status === "completed") steps.push("edit");
     if (i.type !== "command_execution" || typeof i.input !== "string") continue;
-    const ran = checksIn(i.input, own);
+    const ran = parse(i.input);
     if (!ran) continue;
     const failed = typeof i.exitCode === "number" ? i.exitCode !== 0 : i.outputIndicatesFailure === true;
     let ok = i.status === "completed" && !failed ? true : i.status === "failed" && failed ? false : null;
@@ -675,10 +904,10 @@ export function outputVerdict(i: any, own: OwnChecks, output: string): boolean |
  * says it passed, `npm test && git commit` with an exit code 0, `cleanPasses`), and one that failed after a command that
  * could have stopped it (`gated`: `cd no-such && npm test`), whose failure is its own only as its output tells.
  */
-const outputChecks = (items: any[], runId: string, own: OwnChecks) =>
+const outputChecks = (items: any[], runId: string, parse: (input: string) => Ran | null) =>
   items.filter((i) => {
     if (i?.runId !== runId || i.type !== "command_execution" || typeof i.input !== "string" || !["completed", "failed"].includes(i.status)) return false;
-    const ran = checksIn(i.input, own);
+    const ran = parse(i.input);
     return !!ran && (byStatus(i, ran) || (!ran.exit && !(ran.cleanPasses && i.status === "completed" && !i.outputIndicatesFailure && (i.exitCode ?? 0) === 0))
       || (!!ran.gated && i.status === "failed"));
   });
@@ -723,6 +952,31 @@ export async function runItems(window: any[], runId: string, page: (cursor: stri
 /** What `runSteps`, `outputChecks` and `runItems` read of a turn item: kept of a run read whole, nothing else. */
 const keptOf = (i: any) => ({ id: i.id, runId: i.runId, ordinal: i.ordinal, type: i.type, status: i.status, input: i.input, exitCode: i.exitCode, outputIndicatesFailure: i.outputIndicatesFailure });
 
+type SavedRun = { items: ReturnType<typeof keptOf>[]; rules?: string; parsed: Map<string, Ran | null> };
+type CheckReader = (own: OwnChecks) => (line: string) => Ran | null;
+
+/** Both output selection and receipts parse the same commands. Reuse just that work, including
+ * negative matches. Each snapshot keeps only its own lines. Status, edits, order and verdicts
+ * still come from the items. A rule change between passes invalidates the first pass too. */
+function readChecks(current: SavedRun, previous?: SavedRun): CheckReader {
+  return (own) => {
+    const rules = JSON.stringify(own);
+    if (current.rules !== rules) {
+      current.rules = rules;
+      current.parsed.clear();
+    }
+    const prior = previous?.rules === rules ? previous.parsed : undefined;
+    return (line) => {
+      const known = current.parsed.get(line);
+      if (known !== undefined) return known;
+      const old = prior?.get(line);
+      const ran = old === undefined ? checksIn(line, own) : old;
+      current.parsed.set(line, ran);
+      return ran;
+    };
+  };
+}
+
 export class T3Adapter implements Adapter {
   readonly name = "t3";
   /** It reads its threads' test runs (`Report.checks`, stage 3.10). */
@@ -733,7 +987,23 @@ export class T3Adapter implements Adapter {
   private session: T3Session | null = null;
   private client: RpcClient | null = null;
   private stopStream: (() => void) | null = null;
+  private stopSettings?: () => void;
+  private retrySettings?: NodeJS.Timeout;
+  private groupsEnabled = false;
   private readonly threads = new Map<string, ShellThread>();
+  /** A project's newest visible activity and model candidates. Only losing its latest time needs a rescan. */
+  private readonly byProject = new Map<string, { threads: Map<string, ShellThread>; live: number; activeAt?: string | null }>();
+  /** Only threads with a question or work in progress can have a follow-up refused by T3's policy. */
+  private readonly busy = new Set<string>();
+  /** Unsettled running subagents, for servers that omit pendingBackgroundTasks. */
+  private readonly activeSubagents = new Set<string>();
+  /** A child may gain or lose its parentId without an event of its own. */
+  private readonly children = new Map<string, Set<string>>();
+  /** Only the adapter edits the index. Published arrays and their rows are immutable snapshots. */
+  private listed?: {
+    items: WorkItem[]; byId: Map<string, WorkItem>; visible: Set<string>; dirty: Set<string>;
+    snoozes: Map<string, number>; membership: Map<string, boolean>; iconRoots: Set<string>; at: number;
+  };
   private readonly projects = new Map<string, string>();
   private readonly projectInfo = new Map<string, Project>();
   /** Launches waiting for their thread to reach the shell stream. */
@@ -750,7 +1020,7 @@ export class T3Adapter implements Adapter {
    * A run's items from its start, as last read whole (`keptOf`), by thread and run: a run still going is read on from
    * them (`runItems`), so what left the projection's window still counts (the review of 45ec9eccdf6f, F2).
    */
-  private readonly runsRead = new Map<string, any[]>();
+  private readonly runsRead = new Map<string, SavedRun>();
   /** Each thread's test runs across its runs (`Tested`): T3 Code's connector has no store, so in memory. */
   private readonly tested = new Tested();
   private readonly exposed = new Set<string>();
@@ -768,7 +1038,9 @@ export class T3Adapter implements Adapter {
   private configCheck: NodeJS.Timeout | null = null;
   /** T3's config as last read, and from it the models each project offers (`offeredModels`). */
   private config: T3Config | null = null;
-  private catalogs = new Map<string, Offer[]>();
+  private catalogs = new Map<string, CodingModel[]>();
+  private readonly choices = new Map<string, CodingModel[]>();
+  private readonly placesByProject = new WeakMap<Project, Place>();
   /** Each project's first-listed instance at the last `recatalog`: a thread used on another moves it (`followNewest`). */
   private firsts = new Map<string, string | null>();
   /** A read of T3's config away from a launch failed, and said so in the log; said again once one works. */
@@ -800,7 +1072,11 @@ export class T3Adapter implements Adapter {
 
   constructor(opts: Options) {
     this.opts = opts;
-    this.gates = new Gates({ log: (m) => opts.log(`t3: ${m}`), changed: (id) => { opts.onHolds?.(this.gates.summary()); this.emit([id], this.gates.has(id)); } });
+    this.gates = new Gates({ log: (m) => opts.log(`t3: ${m}`), changed: (id) => {
+      this.listed?.dirty.add(id);
+      opts.onHolds?.(this.gates.summary());
+      this.emit([id], this.gates.has(id));
+    } });
     this.base = opts.baseUrl ?? T3_DEFAULT_ORIGIN;
     this.auth = opts.auth ?? {
       issue: () => issueSession({ cli: opts.cli, label: opts.label, ttl: "24h", scopes: CONNECTOR_SCOPES }),
@@ -838,6 +1114,7 @@ export class T3Adapter implements Adapter {
     this.failReady(new Error("T3 refused the connector's session (revoked or unauthorized)"));
     this.opts.log("t3: the connector's session was revoked; stopping until the connector is restarted");
     this.stopStream?.();
+    this.clearSettings();
     const c = this.client;
     this.client = null;
     c?.close();
@@ -856,13 +1133,120 @@ export class T3Adapter implements Adapter {
     return this.live && this.loaded && this.client !== null && !this.closed && !this.revoked;
   }
 
+  get threadGroups(): GroupCapability {
+    return { enabled: this.groupsEnabled, canEdit: false };
+  }
+
+  private setGroups(enabled: boolean) {
+    if (this.groupsEnabled === enabled) return;
+    this.groupsEnabled = enabled;
+    this.listed = undefined;
+    // Let the link diff the new rows. Touching the ids would also ask for every thread's report.
+    if (this.live) this.emit([], false);
+  }
+
+  private clearSettings() {
+    this.stopSettings?.();
+    this.stopSettings = undefined;
+    clearTimeout(this.retrySettings);
+    this.setGroups(false);
+  }
+
+  /** Only this socket's ordered config stream can enable groups. A slow getConfig for models can't undo a toggle. */
+  private watchSettings(client: RpcClient) {
+    if (this.client !== client || !this.live || this.closed || this.revoked) return;
+    this.stopSettings = client.stream(M.subscribeConfig, { omitKeybindings: true }, (event: any) => {
+      if (this.client !== client || !this.live) return;
+      if (event?.type === "snapshot") this.setGroups(event.config?.settings?.threadGroupsEnabled === true);
+      if (event?.type === "settingsUpdated") this.setGroups(event.payload?.settings?.threadGroupsEnabled === true);
+    }, () => {
+      if (this.client !== client || !this.live || this.closed || this.revoked) return;
+      // Older servers can refuse this stream. Keep the shell usable and hide stored memberships.
+      const delay = this.groupsEnabled ? 5000 : CONFIG_MS;
+      this.setGroups(false);
+      this.retrySettings = setTimeout(() => this.watchSettings(client), delay);
+      this.retrySettings.unref();
+    });
+  }
+
+  /** Visible project ids computed once per bulk operation (e.g. `list()`, `refusals()`, `snapshot`), avoiding O(threads) `realpathSync` calls. */
+  private visibleProjects(check?: ProjectCheck): Set<string> {
+    if (check?.batch) return check.batch((lookup) => this.visibleProjects(lookup));
+    const out = new Set<string>();
+    for (const id of this.projectInfo.keys()) if (this.projectVisible(id, check)) out.add(id);
+    return out;
+  }
+
+  /** Index shell state before notifying any listener. Archived threads still participate in T3's choice of model. */
+  private index(t: ShellThread) {
+    let group = this.byProject.get(t.projectId);
+    if (!group) this.byProject.set(t.projectId, group = { threads: new Map(), live: 0, activeAt: null });
+    const previous = group.threads.get(t.id);
+    group.threads.set(t.id, t);
+    const parent = t.lineage?.parentThreadId;
+    if (previous?.lineage?.parentThreadId !== parent) {
+      if (previous) this.unlinkParent(previous);
+      if (parent) {
+        let children = this.children.get(parent);
+        if (!children) this.children.set(parent, children = new Set());
+        children.add(t.id);
+      }
+    }
+    const live = !t.archivedAt && !t.deletedAt;
+    if (previous && !previous.archivedAt && !previous.deletedAt) group.live--;
+    if (live) group.live++;
+    if (group.activeAt !== undefined) {
+      if (live && t.updatedAt > (group.activeAt ?? "")) group.activeAt = t.updatedAt;
+      else if (previous?.updatedAt === group.activeAt && (!live || t.updatedAt !== group.activeAt)) group.activeAt = undefined;
+    }
+    const running = live && mapStatus(t) === "running";
+    if (running || (live && t.pendingRuntimeRequest)) this.busy.add(t.id);
+    else this.busy.delete(t.id);
+    if (running && (t.settledAt == null || t.settledOverride === "active") && t.lineage?.relationshipToParent === "subagent" && t.lineage.parentThreadId)
+      this.activeSubagents.add(t.id);
+    else this.activeSubagents.delete(t.id);
+  }
+
+  private unlinkParent(t: ShellThread) {
+    const parent = t.lineage?.parentThreadId;
+    if (!parent) return;
+    const children = this.children.get(parent);
+    if (children?.delete(t.id) && !children.size) this.children.delete(parent);
+  }
+
+  private unindex(t: ShellThread) {
+    this.unlinkParent(t);
+    const group = this.byProject.get(t.projectId);
+    if (group) {
+      group.threads.delete(t.id);
+      if (!t.archivedAt && !t.deletedAt) group.live--;
+      if (!group.threads.size) this.byProject.delete(t.projectId);
+      else if (group.activeAt === t.updatedAt) group.activeAt = undefined;
+    }
+    this.busy.delete(t.id);
+    this.activeSubagents.delete(t.id);
+  }
+
+  private activeAt(projectId: string): string | null {
+    const group = this.byProject.get(projectId);
+    if (!group) return null;
+    if (group.activeAt === undefined) {
+      group.activeAt = null;
+      for (const t of group.threads.values()) {
+        if (!t.archivedAt && !t.deletedAt && t.updatedAt > (group.activeAt ?? "")) group.activeAt = t.updatedAt;
+      }
+    }
+    return group.activeAt;
+  }
+
   /** Active unsettled subagent threads grouped by each ancestor thread id, for older T3 servers without `pendingBackgroundTasks`. */
-  private runningSubagents(): Map<string, ShellThread[]> {
+  private runningSubagents(vis?: Set<string>): Map<string, ShellThread[]> {
     const byParent = new Map<string, ShellThread[]>();
-    for (const c of this.threads.values()) {
-      if (c.archivedAt || c.deletedAt || (c.settledAt != null && c.settledOverride !== "active")) continue;
-      if (c.lineage?.relationshipToParent !== "subagent" || !c.lineage.parentThreadId || !this.projectVisible(c.projectId)) continue;
-      if (mapStatus(c) !== "running") continue;
+    if (this.activeSubagents.size === 0) return byParent;
+    for (const id of this.activeSubagents) {
+      const c = this.threads.get(id);
+      if (!c || !c.lineage?.parentThreadId) continue;
+      if (!(vis?.has(c.projectId) ?? this.projectVisible(c.projectId))) continue;
       let cur: ShellThread | undefined = c;
       const seen = new Set<string>([c.id]);
       for (let depth = 0; depth < 20 && cur?.lineage?.relationshipToParent === "subagent" && cur.lineage.parentThreadId; depth++) {
@@ -880,19 +1264,153 @@ export class T3Adapter implements Adapter {
 
   async list(): Promise<WorkItem[]> {
     await this.ready;
-    const now = Date.now();
-    const running = this.runningSubagents();
-    const items = [...this.threads.values()]
-      .filter((t) => !t.archivedAt && !t.deletedAt && this.projectVisible(t.projectId))
-      .map((t) => toWorkItem(t, this.projects, now, running.has(t.id)));
-    for (const i of items) {
-      // A held command: the thread holds it, whatever T3 says of its run.
-      const gate = this.gates.get(i.id);
-      if (gate) Object.assign(i, { status: "waiting", pendingQuestion: true, questionId: gate.id, gate: gateOf(gate), snoozedUntil: null });
-      this.exposed.add(i.id);
-      if (i.parentId && !this.itemVisible(i.parentId)) i.parentId = null;
+    return this.indexedList().items.slice();
+  }
+
+  /** The roots used by the visible rows. Most projects have one root however many worktrees. */
+  private listedRoots(vis: Set<string>) {
+    const roots = new Set<string>();
+    for (const id of vis) {
+      const group = this.byProject.get(id);
+      if (!group?.live) continue;
+      const root = this.projectInfo.get(id)?.workspaceRoot;
+      if (root != null) { if (root) roots.add(root); continue; }
+      for (const t of group.threads.values()) {
+        if (!t.archivedAt && !t.deletedAt && t.worktreePath) roots.add(t.worktreePath);
+      }
     }
-    return items;
+    return roots;
+  }
+
+  /** Insert a thread that's visible again just before the next visible shell row. */
+  private restoreAt(id: string, items: WorkItem[], byId: Map<string, WorkItem>): number {
+    let found = false;
+    for (const key of this.threads.keys()) {
+      if (!found) { found = key === id; continue; }
+      const next = byId.get(key);
+      if (next) return items.indexOf(next);
+    }
+    return items.length;
+  }
+
+  /** A question about to be answered must still be the one on the latest visible row. */
+  currentItem(id: string): WorkItem | undefined {
+    this.indexedList();
+    return this.listed!.byId.get(id);
+  }
+
+  /** Called after the shell has loaded. Check folders again even with no events: a symlink can have moved. */
+  indexedList(check?: ProjectCheck, before?: readonly WorkItem[]): IndexedList {
+    const now = this.opts.now?.() ?? Date.now();
+    const vis = this.visibleProjects(check);
+    const previous = this.listed;
+    const same = previous && now >= previous.at && vis.size === previous.visible.size && [...vis].every((id) => previous.visible.has(id));
+    const state = same ? previous : {
+      items: [] as WorkItem[], byId: new Map<string, WorkItem>(), visible: vis,
+      snoozes: new Map<string, number>(), dirty: new Set<string>(), membership: new Map<string, boolean>(), iconRoots: new Set<string>(), at: now,
+    };
+    // Only the snoozed subset can change on the clock. Report the next expiry without walking every thread.
+    let replacements: number[] | undefined;
+    const snapshot = (): IndexedList => {
+      let nextSnooze = Infinity;
+      for (const at of state.snoozes.values()) if (at < nextSnooze) nextSnooze = at;
+      return { items: state.items, iconRoots: state.iconRoots, nextSnooze, replacements };
+    };
+    for (const [id, at] of state.snoozes) if (at <= now) state.dirty.add(id);
+    if (same && !state.dirty.size) {
+      state.at = now;
+      return snapshot();
+    }
+    const running = this.runningSubagents(vis);
+    const item = (t: ShellThread) => {
+      const i = toWorkItem(t, this.projects, now, running.has(t.id));
+      if (this.groupsEnabled) {
+        const group = readThreadGroup(t.group ?? null);
+        if (group !== undefined) i.threadGroup = group && Object.freeze(group);
+      }
+      const gate = this.gates.get(i.id);
+      if (gate) Object.assign(i, { status: "waiting", pendingQuestion: true, questionId: gate.id, gate: Object.freeze(gateOf(gate)), snoozedUntil: null });
+      if (i.snoozedUntil) state.snoozes.set(i.id, Date.parse(i.snoozedUntil));
+      else state.snoozes.delete(i.id);
+      if (i.parentId) {
+        const parent = this.threads.get(i.parentId);
+        if (!parent || !vis.has(parent.projectId)) i.parentId = null;
+      }
+      return Object.freeze(i);
+    };
+    const stable = same && !state.membership.size;
+    if (stable && before === state.items) replacements = [];
+    if (stable && state.dirty.size > 128) {
+      // One pass costs less than looking up each position with indexOf. Visibility and
+      // membership are unchanged, so the existing order and folder index still hold.
+      let items: WorkItem[] | undefined;
+      for (let k = 0; k < state.items.length; k++) {
+        const id = state.items[k]!.id;
+        if (!state.dirty.has(id)) continue;
+        items ??= state.items.slice();
+        const row = item(this.threads.get(id)!);
+        items[k] = row;
+        state.byId.set(id, row);
+        replacements?.push(k);
+      }
+      if (items) state.items = items;
+    } else if (!same || state.membership.size > 1 || (!stable && state.dirty.size > 32)) {
+      // Rebuild in shell order if the set changed along with a large batch of edits.
+      const items: WorkItem[] = [], byId = new Map<string, WorkItem>();
+      for (const t of this.threads.values()) {
+        if (t.archivedAt || t.deletedAt || !vis.has(t.projectId)) continue;
+        const old = state.byId.get(t.id);
+        const row = old && !state.dirty.has(t.id) ? old : item(t);
+        if (!old) this.exposed.add(t.id);
+        byId.set(t.id, row);
+        items.push(row);
+      }
+      for (const id of state.membership.keys()) if (!byId.has(id)) state.snoozes.delete(id);
+      state.items = items;
+      state.byId = byId;
+      state.iconRoots = this.listedRoots(vis);
+      this.listed = state;
+    } else {
+      // The usual change is one row. Find its old reference in the array rather than maintaining
+      // positions for every row after it when it moves. New threads go last; unarchiving restores order.
+      let items: WorkItem[] | undefined;
+      for (const id of state.dirty) {
+        const old = state.byId.get(id);
+        const t = this.threads.get(id);
+        if (!t || t.archivedAt || t.deletedAt || !vis.has(t.projectId)) {
+          if (!old) continue;
+          items ??= state.items.slice();
+          replacements = undefined;
+          items.splice(items.indexOf(old), 1);
+          state.byId.delete(id);
+          state.snoozes.delete(id);
+          continue;
+        }
+        items ??= state.items.slice();
+        const row = item(t);
+        if (state.membership.get(id)) {
+          if (old) items.splice(items.indexOf(old), 1);
+          items.push(row);
+        } else if (old) {
+          const index = items.indexOf(old);
+          items[index] = row;
+          replacements?.push(index);
+        } else {
+          replacements = undefined;
+          items.splice(this.restoreAt(id, items, state.byId), 0, row);
+        }
+        state.byId.set(id, row);
+        if (!old) this.exposed.add(id);
+      }
+      if (items) state.items = items;
+      // Shell arrival order can differ from the order in which rows claim sends.
+      if (replacements && replacements.length > 1) replacements.sort((a, b) => a - b);
+      if (state.membership.size) state.iconRoots = this.listedRoots(vis);
+    }
+    state.dirty.clear();
+    state.membership.clear();
+    state.at = now;
+    return snapshot();
   }
 
   /**
@@ -906,6 +1424,13 @@ export class T3Adapter implements Adapter {
     return this.wrote.get(id)?.writes ?? [];
   }
 
+  /** Repository root for project-icon lookup during `Local.list()`, without re-checking policy visibility per thread. */
+  iconRoot(id: string): string | null {
+    const t = this.threads.get(id);
+    if (!t) return null;
+    return this.projectInfo.get(t.projectId)?.workspaceRoot ?? t.worktreePath ?? null;
+  }
+
   docContext(id: string): ThreadDocContext | null {
     const t = this.threads.get(id);
     if (!t || !this.projectVisible(t.projectId)) return null;
@@ -915,10 +1440,10 @@ export class T3Adapter implements Adapter {
       agent: "t3",
       cwd,
       projectRoot: root,
-      worktreeTrusted: Boolean(t.worktreePath && this.projectVisible(t.projectId)),
+      worktreeTrusted: Boolean(t.worktreePath),
     };
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
     this.requireVisible(id);
     const p = await this.rpc().request<any>(M.getThreadProjection, { threadId: id });
     this.requireVisible(id);
@@ -949,7 +1474,7 @@ export class T3Adapter implements Adapter {
     // finished reply yet" from a thread with 14 runs behind the long one going): then it's read from the whole thread.
     // The window starts after the thread's first run (ordinals start at 1), so there are runs before it to look in.
     if (!last && !this.whole(id, p) && !(p.runs ?? []).some((r: any) => r.ordinal === 1)) {
-      const all = await this.history(id).catch(() => []);
+      const all = purpose === "setup" ? pastReplies(await this.wholeThread(id)) : await this.history(id).catch(() => []);
       this.requireVisible(id);
       const latest = all[0];
       if (latest) {
@@ -958,6 +1483,8 @@ export class T3Adapter implements Adapter {
         before = all;
       }
     }
+    // No test receipts or command output are needed just to establish that one reply exists.
+    if (purpose === "setup") return { text, question: null };
     // When the replies before it finished: so the brain counts those the user hasn't heard.
     const at = reply ? Date.parse(reply.at) : 0;
     const earlier = reply ? before.filter((r) => Date.parse(r.at) < at).slice(0, EARLIER_MAX).map((r) => r.at) : [];
@@ -970,9 +1497,9 @@ export class T3Adapter implements Adapter {
     const going = (p.turnItems ?? []).filter((i: any) => i?.runId && unfinished.has(i.runId)).sort((a: any, b: any) => (a.ordinal ?? 0) - (b.ordinal ?? 0)).at(-1)?.runId;
     let running: Checks | undefined;
     if (going) {
-      const { items, whole } = await this.run(id, p.turnItems ?? [], going);
-      await this.verdictsFor(id, items, going);
-      const soFar = this.tested.receipts(id, going, runSteps(items, going, own, (i) => this.verdicts.get(i.id) ?? null));
+      const { items, whole, parse } = await this.run(id, p.turnItems ?? [], going);
+      await this.verdictsFor(id, items, going, parse);
+      const soFar = this.tested.receipts(id, going, runSteps(items, going, parse(own), (i) => this.verdicts.get(i.id) ?? null));
       running = whole ? soFar : partOnly(soFar);
     }
     const since = going ? (p.runs ?? []).find((r: any) => r.id === going)?.startedAt ?? null : null;
@@ -990,9 +1517,9 @@ export class T3Adapter implements Adapter {
     const key = `${threadId}\n${runId}`;
     const kept = this.receipted.get(key);
     if (kept) return kept;
-    const { items, whole, failed } = await this.run(threadId, window, runId);
-    const read = await this.verdictsFor(threadId, items, runId);
-    const all = this.tested.receipts(threadId, runId, runSteps(items, runId, this.opts.policy?.checks ?? {}, (i) => this.verdicts.get(i.id) ?? null));
+    const { items, whole, failed, parse } = await this.run(threadId, window, runId);
+    const read = await this.verdictsFor(threadId, items, runId, parse);
+    const all = this.tested.receipts(threadId, runId, runSteps(items, runId, parse(this.opts.policy?.checks ?? {}), (i) => this.verdicts.get(i.id) ?? null));
     const got = { checks: whole ? all : partOnly(all), unread: !whole || !read };
     if (!failed && read) {
       this.receipted.set(key, got);
@@ -1006,15 +1533,18 @@ export class T3Adapter implements Adapter {
    * Run `runId`'s items from its start (`runItems`): the window, read on from what was read of it before, and back over
    * T3's history where they don't meet. Kept once read whole, for the next read.
    */
-  private async run(threadId: string, window: any[], runId: string): Promise<{ items: any[]; whole: boolean; failed?: true }> {
+  private async run(threadId: string, window: any[], runId: string): Promise<{ items: any[]; whole: boolean; failed?: true; parse: CheckReader }> {
     const key = `${threadId}\n${runId}`;
-    const got = await runItems(window, runId, (cursor) => this.page(threadId, cursor), this.runsRead.get(key));
+    const previous = this.runsRead.get(key);
+    const got = await runItems(window, runId, (cursor) => this.page(threadId, cursor), previous?.items);
+    const current: SavedRun = { items: [], parsed: new Map() };
     if (got.whole) {
+      current.items = got.items.filter((i) => i?.runId === runId).map(keptOf);
       this.runsRead.delete(key);
-      this.runsRead.set(key, got.items.filter((i) => i?.runId === runId).map(keptOf));
+      this.runsRead.set(key, current);
       if (this.runsRead.size > 50) this.runsRead.delete(this.runsRead.keys().next().value!);
     }
-    return got;
+    return { ...got, parse: readChecks(current, previous) };
   }
 
   /**
@@ -1022,10 +1552,10 @@ export class T3Adapter implements Adapter {
    * (`outputVerdict`), by item: a finished item's output doesn't change. False when one couldn't be read (it's tried
    * again next time).
    */
-  private async verdictsFor(threadId: string, items: any[], runId: string): Promise<boolean> {
+  private async verdictsFor(threadId: string, items: any[], runId: string, parse: CheckReader): Promise<boolean> {
     const own = this.opts.policy?.checks ?? {};
     let all = true;
-    for (const i of outputChecks(items, runId, own)) {
+    for (const i of outputChecks(items, runId, parse(own))) {
       if (this.verdicts.has(i.id)) continue;
       const got = await this.rpc().request<any>(M.getTurnItem, { threadId, itemId: i.id }).catch(() => null);
       if (!got) { all = false; continue; }
@@ -1147,24 +1677,30 @@ export class T3Adapter implements Adapter {
     return this.dispatch({ type: "thread.visit", commandId: idempotencyKey, threadId: itemId, visitedAt: watermark });
   }
 
-  places(): Place[] {
+  places(check?: ProjectCheck): Place[] {
     if (!this.loaded || (this.opts.policy && !allows(this.opts.policy, "start_work", "t3"))) return [];
-    const active = new Map<string, string>();
-    for (const t of this.threads.values()) {
-      if (t.archivedAt || t.deletedAt) continue;
-      if ((active.get(t.projectId) ?? "") < t.updatedAt) active.set(t.projectId, t.updatedAt);
+    const out: Place[] = [];
+    for (const p of this.projectInfo.values()) {
+      if (!this.projectVisible(p.id, check)) continue;
+      const activeAt = this.activeAt(p.id);
+      const models = this.catalogs.get(p.id) ?? NO_MODELS;
+      let place = this.placesByProject.get(p);
+      if (!place || place.activeAt !== activeAt || place.models !== models) {
+        place = Object.freeze({
+          id: p.id, name: p.title, activeAt, models,
+          // Other names the user may say for it, and what tells two of one name apart (brain/src/places.ts).
+          ...(p.workspaceRoot ? { folder: folderOf(p.workspaceRoot) } : {}), ...(p.repositoryIdentity?.name ? { repo: p.repositoryIdentity.name } : {}),
+        });
+        this.placesByProject.set(p, place);
+      }
+      out.push(place);
     }
-    return [...this.projectInfo.values()].filter((p) => this.projectVisible(p.id)).map((p) => ({
-      id: p.id, name: p.title, activeAt: active.get(p.id) ?? null,
-      // Other names the user may say for it, and what tells two of one name apart (brain/src/places.ts).
-      ...(p.workspaceRoot ? { folder: folderOf(p.workspaceRoot) } : {}), ...(p.repositoryIdentity?.name ? { repo: p.repositoryIdentity.name } : {}),
-      models: (this.catalogs.get(p.id) ?? []).map((o) => o.model),
-    }));
+    return out;
   }
 
   /** The model new work in a project runs on (`newThreadModel`), by T3's settings when they're given. */
   modelFor(projectId: string, settings: T3Settings | null = null): unknown {
-    return newThreadModel(projectId, this.projectInfo.get(projectId), this.threads.values(), settings);
+    return newThreadModel(projectId, this.projectInfo.get(projectId), this.byProject.get(projectId)?.threads.values() ?? [], settings);
   }
 
   /**
@@ -1192,28 +1728,150 @@ export class T3Adapter implements Adapter {
     }
   }
 
+  /**
+   * Coding-agent token spend (`server.getUsageSummary`, `diagnostics:read`) and/or live provider quota limits
+   * (`server.getConfig`'s `providers[].usageLimits` + `subscribeServerConfig`'s `usageLimitSources`, `orchestration:read`).
+   * Local paths and credentials are hashed on this machine so none ever leave it.
+   */
+  async usage(query: UsageQuery): Promise<UsageSnapshot> {
+    if (!this.client || this.closed || this.revoked) throw new Error("T3 Code is not connected right now.");
+    const timeZone = validZoneOrHost(query.timeZone);
+    const today = dayInZone(new Date(), timeZone);
+    const sinceDay = isUsageDay(query.sinceDay) ? query.sinceDay : today;
+    const untilDay = isUsageDay(query.untilDay) ? query.untilDay : sinceDay;
+    const wantTokens = query.kind === "tokens" || query.kind === "all";
+    const wantLimits = query.kind === "limits" || query.kind === "all";
+
+    const [tokensRes, limitsRes] = await Promise.all([
+      wantTokens
+        ? this.rpc()
+            .request<unknown>(
+              M.getUsageSummary,
+              {
+                sinceDay,
+                untilDay,
+                timeZone,
+                resolution: "day",
+                ...(query.refresh ? { awaitRefresh: true } : { maxStaleMs: 60_000 }),
+              },
+              20_000,
+            )
+            .then((raw) => ({ ok: true as const, parsed: parseUsageSummary(raw) }))
+            .catch((e) => ({ ok: false as const, error: describe(e) }))
+        : Promise.resolve(null),
+      wantLimits
+        ? (async () => {
+            if (query.refresh) {
+              await this.rpc().request(M.refreshProviders, { limitsOnly: true, fresh: true }, 15_000).catch(() => {});
+            }
+            if (query.refresh || !this.config) {
+              try {
+                await this.readConfig();
+              } catch (e) {
+                if (!this.config) return { ok: false as const, error: describe(e) };
+              }
+            }
+            const sources = await this.readLimitSources(1500);
+            return { ok: true as const, limits: limitsFromConfig(this.config?.providers ?? [], sources) };
+          })()
+        : Promise.resolve(null),
+    ]);
+
+    return {
+      readAt: new Date().toISOString(),
+      timeZone,
+      sinceDay,
+      untilDay,
+      ...(tokensRes?.ok
+        ? {
+            buckets: tokensRes.parsed.buckets,
+            sources: tokensRes.parsed.sources,
+            ...(tokensRes.parsed.accessRequests.length ? { accessRequests: tokensRes.parsed.accessRequests } : {}),
+          }
+        : tokensRes && !tokensRes.ok
+          ? { summaryError: tokensRes.error }
+          : {}),
+      ...(limitsRes?.ok
+        ? { limits: limitsRes.limits }
+        : limitsRes && !limitsRes.ok
+          ? { limitsError: limitsRes.error }
+          : {}),
+    };
+  }
+
+  /**
+   * Reads `usageLimitSources` (CLIProxyAPI / custom HTTP quota hubs) by opening a short-lived `subscribeServerConfig`
+   * stream with `usageLimitSources: true`, stopping as soon as the initial `usageLimitSourcesUpdated` frame arrives.
+   * Returns `[]` cleanly on older servers or timeouts so direct provider limits still work.
+   */
+  private readLimitSources(timeoutMs: number): Promise<T3UsageLimitSource[]> {
+    const client = this.client;
+    if (!client) return Promise.resolve([]);
+    return new Promise<T3UsageLimitSource[]>((resolve) => {
+      let settled = false;
+      let stop = () => {};
+      const finish = (sources: T3UsageLimitSource[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        stop();
+        resolve(sources);
+      };
+      const timer = setTimeout(() => finish([]), timeoutMs);
+      timer.unref?.();
+      stop = client.stream(
+        M.subscribeConfig,
+        { usageLimitSources: true, omitKeybindings: true },
+        (ev: any) => {
+          if (ev?.type === "usageLimitSourcesUpdated" && Array.isArray(ev.payload?.sources)) {
+            finish(ev.payload.sources as T3UsageLimitSource[]);
+          }
+        },
+        () => finish([]),
+      );
+    });
+  }
+
+  private sameProjects(visible: Set<string>): boolean {
+    return visible.size === this.firsts.size && [...visible].every((id) => this.firsts.has(id));
+  }
+
   /** Each visible project's models from the last config read; the brain is told to read again when any changed. */
-  private recatalog() {
+  private recatalog(checkVisibilityOnly = false) {
     const config = this.config;
     if (!config) return;
-    const next = new Map<string, Offer[]>();
+    const visible = this.visibleProjects();
+    if (checkVisibilityOnly && this.sameProjects(visible)) return;
+    // Build each choice once for this config and keep the old array on an exact match.
+    const previous = new Map([...new Set(this.catalogs.values())].map((models) => [JSON.stringify(models), models]));
+    const next = new Map<string, CodingModel[]>();
+    this.choices.clear();
     this.firsts.clear();
     // First the instance a start with no model would use, its newest thread's when T3 has no default: of a name on
     // several, that's the one the brain takes when no provider is said.
-    for (const id of this.projectInfo.keys()) {
-      if (!this.projectVisible(id)) continue;
+    for (const id of visible) {
       const plain = this.modelFor(id, config.settings);
-      this.firsts.set(id, instanceOf(plain));
-      next.set(id, offeredModels(id, config, plain));
+      const first = instanceOf(plain);
+      this.firsts.set(id, first);
+      const choice = catalogChoice(config.settings, id, first);
+      let models = this.choices.get(choice);
+      if (!models) {
+        const fresh = offeredModels(id, config, plain).map((o) => o.model);
+        const key = JSON.stringify(fresh);
+        models = previous.get(key) ?? freezeModels(fresh);
+        previous.set(key, models);
+        this.choices.set(choice, models);
+      }
+      next.set(id, models);
     }
-    const changed = JSON.stringify([...next]) !== JSON.stringify([...this.catalogs]);
+    const changed = next.size !== this.catalogs.size || [...next].some(([id, models]) => this.catalogs.get(id) !== models);
     this.catalogs = next;
     if (changed && this.loaded) for (const l of this.listeners) l([], false);
   }
 
-  private projectVisible(id: string): boolean {
+  private projectVisible(id: string, check?: ProjectCheck): boolean {
     const p = this.projectInfo.get(id);
-    return !!p && (!this.opts.visible || (!!p.workspaceRoot && this.opts.visible(p.workspaceRoot)));
+    return !!p && (!this.opts.visible || (!!p.workspaceRoot && this.opts.visible(p.workspaceRoot, check)));
   }
 
   private itemVisible(id: string): boolean {
@@ -1235,7 +1893,7 @@ export class T3Adapter implements Adapter {
     const policy = this.opts.policy;
     if (policy) {
       if (!allows(policy, action.kind, "t3")) return "This machine's local policy doesn't allow that action.";
-      if (action.kind === "start_work") return withinCeiling(policy, action.profile, "t3") ? null : "That launch profile exceeds this machine's permission ceiling.";
+      if (action.kind === "start_work") return withinCeiling(policy, action.profile, "t3") ? null : ceilingRefusal(policy, action.profile, "t3", "T3 Code");
       if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, policy);
     }
     if (action.kind === "stop") return this.stoppable(action.itemId) ? null : "That thread isn't running right now.";
@@ -1259,12 +1917,16 @@ export class T3Adapter implements Adapter {
     return null;
   }
   /** Follow-ups T3's own narrowing would refuse right now, per visible thread; checked again on execute. */
-  refusals(): Record<string, { follow_up?: string }> {
+  refusals(check?: ProjectCheck): Record<string, { follow_up?: string }> {
     const policy = this.opts.policy;
     if (!this.loaded || !policy || !allows(policy, "follow_up", "t3")) return {};
+    if (answers(policy, "t3") && steers(policy, "t3")) return {};
+    const vis = this.visibleProjects(check);
     const out: Record<string, { follow_up?: string }> = {};
-    for (const t of this.threads.values()) {
-      if (t.archivedAt || t.deletedAt || !this.projectVisible(t.projectId)) continue;
+    // A snapshot can reorder the set without changing a refusal. Sent compares the serialized map.
+    for (const id of [...this.busy].sort()) {
+      const t = this.threads.get(id);
+      if (!t || !vis.has(t.projectId)) continue;
       const why = this.followUpRefusal(t.id, policy);
       if (why) out[t.id] = { follow_up: why };
     }
@@ -1277,6 +1939,10 @@ export class T3Adapter implements Adapter {
     if (reason) return { ok: false, error: reason };
     if (action.kind === "start_work") return this.launch(action, idempotencyKey);
     if (action.kind === "stop") return this.stopThread(action.itemId, idempotencyKey);
+    if (action.kind === "follow_up" && action.replyPrompt !== undefined) {
+      const moved = promptRefusal(action, this.currentItem(action.itemId));
+      if (moved) return { ok: false, error: moved };
+    }
     // A held command's thread: the words stop it, and the agent is told them. Never a T3 command (the hook is Claude Code's).
     if (action.kind === "follow_up" && this.gates.has(action.itemId)) return this.stopHeld(action.itemId, action.message, idempotencyKey);
     // A follow-up queued behind a question would wait for an answer that never comes: it answers the question instead.
@@ -1302,7 +1968,7 @@ export class T3Adapter implements Adapter {
     }
     const t = this.threads.get(threadId);
     let runId = t?.activeRunId ?? null;
-    if (!runId && t && (ACTIVE.has(t.status) || t.activityRunStatus || t.blockedOnThreadWait || awaitedBackgroundTasks(t).length > 0 || this.runningSubagents().has(threadId))) {
+    if (!runId && t && (ACTIVE.has(t.status) || t.activityRunStatus || t.blockedOnThreadWait || hasAwaitedBackgroundTasks(t) || this.runningSubagents().has(threadId))) {
       const p = await this.rpc().request<any>(M.getThreadProjection, { threadId }).catch(() => null);
       const runs: any[] = Array.isArray(p?.runs) ? p.runs : [];
       const active = [...runs].reverse().find((r) => typeof r?.id === "string" && !FINISHED.has(String(r.status ?? "")));
@@ -1463,6 +2129,7 @@ export class T3Adapter implements Adapter {
     if (this.authCheck) clearInterval(this.authCheck);
     if (this.configCheck) clearInterval(this.configCheck);
     this.stopStream?.();
+    this.clearSettings();
     this.client?.close();
     if (this.session) await this.auth.revoke(this.session.sessionId).catch(() => {});
     this.session = null;
@@ -1514,6 +2181,8 @@ export class T3Adapter implements Adapter {
           this.opts.log(`t3: connection lost (${err.message}); reconnecting`);
           this.live = false;
           this.client = null;
+          this.clearSettings();
+          if (this.loaded) this.emit([], false);
           setTimeout(() => void this.connect(), this.retryMs);
           this.retryMs = Math.min(this.retryMs * 2, 30_000);
         });
@@ -1533,33 +2202,53 @@ export class T3Adapter implements Adapter {
     }
   }
 
+  private membershipChanged(id: string, appended: boolean) {
+    const state = this.listed;
+    if (!state) return;
+    state.membership.set(id, appended || !!state.membership.get(id));
+    for (const child of this.children.get(id) ?? []) state.dirty.add(child);
+  }
+
   private onShell(v: any) {
-    const now = Date.now();
+    const now = this.opts.now?.() ?? Date.now();
     if (v?.kind === "snapshot") {
       const snap = v.snapshot;
-      for (const p of (snap.projects ?? []) as Project[]) this.setProject(p);
+      let sameDefaults = true;
+      for (const p of (snap.projects ?? []) as Project[]) if (this.setProject(p)) sameDefaults = false;
       // Later snapshot frames refresh projects only and carry no threads; only a frame with
       // threads replaces the thread list. The first frame always counts, even empty: a machine
       // with no threads yet is still loaded.
-      if ((snap.threads ?? []).length === 0 && this.live) return this.recatalog();
+      if ((snap.threads ?? []).length === 0 && this.live) return this.recatalog(sameDefaults);
+      this.listed = undefined;
       const connecting = !this.live;
+      let regrouped = false;
       const changed: string[] = [];
       const seen = new Set<string>();
-      for (const t of snap.threads as ShellThread[]) {
+      const vis = this.visibleProjects();
+      this.activeSubagents.clear();
+      this.byProject.clear();
+      this.children.clear();
+      this.busy.clear();
+      for (const t of (snap.threads ?? []) as ShellThread[]) {
         if ("lastVisitedAt" in t) this.visits = true;
+        const before = this.threads.get(t.id);
+        if (this.groupsEnabled && (before?.group?.id !== t.group?.id || before?.group?.name !== t.group?.name)) regrouped = true;
         seen.add(t.id);
         this.threads.set(t.id, t);
-        this.arrived(t.id);
+        this.arrived(t.id, vis);
       }
       for (const id of [...this.threads.keys()]) {
         if (!seen.has(id)) {
           this.threads.delete(id);
           this.keys.delete(id);
+          this.wrote.delete(id);
           changed.push(id);
         }
       }
-      const running = this.runningSubagents();
-      for (const t of snap.threads as ShellThread[]) {
+      // Map order survives reconnects and breaks ties between equally recent models.
+      for (const t of this.threads.values()) this.index(t);
+      const running = this.runningSubagents(vis);
+      for (const t of (snap.threads ?? []) as ShellThread[]) {
         const key = digestKey(t, now, running.has(t.id));
         if (this.keys.get(t.id) !== key) changed.push(t.id);
         this.keys.set(t.id, key);
@@ -1567,24 +2256,36 @@ export class T3Adapter implements Adapter {
       this.loaded = true;
       this.live = true;
       this.markReady();
-      if (changed.length) this.emit(changed, false);
+      if (changed.length) this.emit(changed, changed.some((id) => !!this.threads.get(id)?.pendingRuntimeRequest), vis);
+      if (regrouped) this.emit([], false);
       // Once the shell has loaded on a connection, what each project offers (and, until then, what it last did).
       this.recatalog();
-      if (connecting) void this.refreshConfig();
+      if (connecting) {
+        this.emit([], false); // A reconnect can bring the same threads back, or none.
+        if (this.client) this.watchSettings(this.client);
+        void this.refreshConfig();
+      }
       return;
     }
-    if (v?.kind === "project.updated" && v.project) { this.setProject(v.project); return this.recatalog(); }
+    if (v?.kind === "project.updated" && v.project) {
+      const changed = this.setProject(v.project);
+      return this.recatalog(!changed);
+    }
     if (v?.kind === "project.removed" && v.projectId) {
+      this.listed = undefined;
       this.projectInfo.delete(v.projectId);
-      this.emit([...this.threads.values()].filter((t) => t.projectId === v.projectId).map((t) => t.id), false);
+      this.emit([...(this.byProject.get(v.projectId)?.threads.keys() ?? [])], false);
       return;
     }
     if (v?.kind === "thread.removed" && v.threadId) {
       const removed = this.threads.get(v.threadId);
-      const project = removed?.projectId;
-      if (this.threads.delete(v.threadId)) {
-        if (project) this.followNewest(project);
+      if (removed && this.threads.delete(v.threadId)) {
+        this.membershipChanged(removed.id, false);
+        this.listed?.dirty.add(removed.id);
+        this.unindex(removed);
+        this.followNewest(removed.projectId);
         this.keys.delete(v.threadId);
+        this.wrote.delete(v.threadId);
         this.tested.forget(v.threadId);
         const affected = [v.threadId, ...this.refreshLegacyAncestors(removed, now)];
         this.emit(affected, false);
@@ -1592,24 +2293,46 @@ export class T3Adapter implements Adapter {
       return;
     }
     if (v?.kind === "thread.updated" && v.thread) {
-      const t = v.thread as ShellThread;
+      const raw = v.thread as ShellThread;
+      const t = v.location && v.location !== "active" && raw.archivedAt == null ? { ...raw, archivedAt: new Date(now).toISOString() } : raw;
       if ("lastVisitedAt" in t) this.visits = true;
       const before = this.threads.get(t.id);
-      if (v.location && v.location !== "active") t.archivedAt ??= new Date(now).toISOString();
+      // The next delta includes even updatedAt-only frames. Revisit membership on a change
+      // to visibility, order or icon root. Ancestors are refreshed below.
+      if (!before || before.projectId !== t.projectId || !!(before.archivedAt || before.deletedAt) !== !!(t.archivedAt || t.deletedAt)
+        || (before.worktreePath !== t.worktreePath && !this.projectInfo.get(t.projectId)?.workspaceRoot))
+        this.membershipChanged(t.id, !before);
+      this.listed?.dirty.add(t.id);
       this.threads.set(t.id, t);
-      this.followNewest(t.projectId);
+      if (before && before.projectId !== t.projectId) this.unindex(before);
+      this.index(t);
+      if (before && before.projectId !== t.projectId) {
+        // A move inserts the row at the end of the destination index. Restore shell order for
+        // newThreadModel's tie-break between equally recent threads. Moves are rare.
+        const group = this.byProject.get(t.projectId)!;
+        group.threads.clear();
+        for (const row of this.threads.values()) if (row.projectId === t.projectId) group.threads.set(row.id, row);
+        this.followNewest(before.projectId);
+      }
+      this.followNewest(t.projectId, t, before);
       this.arrived(t.id);
-      const running = this.runningSubagents();
-      const key = t.archivedAt || t.deletedAt ? "gone" : digestKey(t, now, running.has(t.id));
+      const needsSubagents = t.pendingBackgroundTasks === undefined || t.lineage?.relationshipToParent === "subagent";
+      const running = needsSubagents ? this.runningSubagents() : undefined;
+      const key = t.archivedAt || t.deletedAt ? "gone" : digestKey(t, now, running ? running.has(t.id) : false);
       if (key === "gone") this.tested.forget(t.id);
       const changed: string[] = [];
       if (this.keys.get(t.id) !== key) {
         this.keys.set(t.id, key);
         changed.push(t.id);
       }
+      if (before?.lineage?.parentThreadId !== t.lineage?.parentThreadId || before?.lineage?.relationshipToParent !== t.lineage?.relationshipToParent)
+        changed.push(...this.refreshLegacyAncestors(before, now, running));
       changed.push(...this.refreshLegacyAncestors(t, now, running));
-      if (!changed.length) return;
-      this.emit(changed, Boolean(t.pendingRuntimeRequest) && !before?.pendingRuntimeRequest);
+      if (!changed.length) {
+        if (this.groupsEnabled && (before?.group?.id !== t.group?.id || before?.group?.name !== t.group?.name)) this.emit([], false);
+        return;
+      }
+      this.emit(changed, !!t.pendingRuntimeRequest && t.pendingRuntimeRequest.id !== before?.pendingRuntimeRequest?.id);
     }
   }
 
@@ -1625,6 +2348,7 @@ export class T3Adapter implements Adapter {
       const parent = this.threads.get(pid);
       if (!parent) break;
       if (parent.pendingBackgroundTasks === undefined && !parent.archivedAt && !parent.deletedAt) {
+        this.listed?.dirty.add(pid);
         const key = digestKey(parent, now, active.has(parent.id));
         if (this.keys.get(parent.id) !== key) {
           this.keys.set(parent.id, key);
@@ -1641,32 +2365,53 @@ export class T3Adapter implements Adapter {
    * another instance makes that change, the project's models are listed again, that instance first, so the brain's
    * "Opus" (no provider said) is the one a plain start would use, not one up to 10 minutes old.
    */
-  private followNewest(projectId: string) {
+  private followNewest(projectId: string, updated?: ShellThread, before?: ShellThread) {
     if (!this.config || !this.firsts.has(projectId)) return;
-    if (instanceOf(this.modelFor(projectId, this.config.settings)) !== this.firsts.get(projectId)) this.recatalog();
+    const settings = this.config.settings;
+    const currentFirst = this.firsts.get(projectId);
+    if (updated && before && before.projectId === projectId && updated.updatedAt >= before.updatedAt
+      && Boolean(updated.modelSelection) === Boolean(before.modelSelection)
+      && instanceOf(updated.modelSelection) === currentFirst && instanceOf(before.modelSelection) === currentFirst
+      && (currentFirst === null || instanceOn(settings, projectId, currentFirst))) {
+      return;
+    }
+    const first = instanceOf(this.modelFor(projectId, settings));
+    if (first === currentFirst) return;
+    // Switching to a catalog this config already produced changes just this project. A change in
+    // visibility still needs a complete pass, including any project that has become visible again.
+    const models = this.choices.get(catalogChoice(settings, projectId, first));
+    if (!models || !this.sameProjects(this.visibleProjects())) return this.recatalog();
+    this.firsts.set(projectId, first);
+    if (this.catalogs.get(projectId) === models) return;
+    this.catalogs.set(projectId, models);
+    for (const l of this.listeners) l([], false);
   }
 
-  private arrived(id: string) {
+  private arrived(id: string, vis?: Set<string>) {
     this.arrivals.get(id)?.();
     this.arrivals.delete(id);
-    this.wroteMoved(id);
+    this.wroteMoved(id, vis);
   }
 
   /**
    * T3's last user write moved, or a thread is first seen with one in the last `WROTE_CHECK_MS`: the thread is read, one
    * at a time, for what a person typed (`personWrites`), and reported again once known.
    */
-  private wroteMoved(id: string) {
-    const raw = this.threads.get(id)?.latestUserAuthoredMessageAt ?? null;
+  private wroteMoved(id: string, vis?: Set<string>) {
+    const t = this.threads.get(id);
+    const raw = t?.latestUserAuthoredMessageAt ?? null;
     const had = this.wrote.get(id);
-    if ((had && had.raw === raw) || this.reading.has(id) || !this.itemVisible(id)) return;
+    if ((had && had.raw === raw) || this.reading.has(id) || !t || !(vis?.has(t.projectId) ?? this.projectVisible(t.projectId))) return;
     if (!raw) return void this.wrote.set(id, { raw, writes: had?.writes ?? [] });
-    if (!had && Date.now() - Date.parse(raw) > WROTE_CHECK_MS) return void this.wrote.set(id, { raw, writes: [] });
+    if (!had && (this.opts.now?.() ?? Date.now()) - Date.parse(raw) > WROTE_CHECK_MS) return void this.wrote.set(id, { raw, writes: [] });
     this.reading.add(id);
     this.reads = this.reads.then(async () => {
       try {
         const p = await this.rpc().request<any>(M.getThreadProjection, { threadId: id });
-        this.wrote.set(id, { raw, writes: personWrites(p.messages ?? []) });
+        if (this.threads.has(id)) {
+          this.wrote.set(id, { raw, writes: personWrites(p.messages ?? []) });
+          this.listed?.dirty.add(id);
+        }
       } catch (e) {
         this.opts.log(`t3: couldn't read who last wrote in a thread (${describe(e)}); trying again at its next change`);
       } finally {
@@ -1678,20 +2423,46 @@ export class T3Adapter implements Adapter {
     });
   }
 
-  private setProject(p: Project) {
+  /** Whether T3 gave a new project or changed the default model used to order its catalog. */
+  private setProject(p: Project): boolean {
+    const before = this.projectInfo.get(p.id);
+    const modelChanged = !before || JSON.stringify(before.defaultModelSelection) !== JSON.stringify(p.defaultModelSelection ?? null);
+    const changed = !before || before.title !== p.title || before.workspaceRoot !== p.workspaceRoot;
+    const wasVisible = this.listed?.visible.has(p.id);
+    if (changed) this.listed = undefined;
     this.projects.set(p.id, p.title);
     this.projectInfo.set(p.id, { id: p.id, title: p.title, defaultModelSelection: p.defaultModelSelection ?? null, workspaceRoot: p.workspaceRoot, repositoryIdentity: p.repositoryIdentity ?? null });
-    if (this.loaded && this.opts.visible) this.emit([...this.threads.values()].filter((t) => t.projectId === p.id).map((t) => t.id), false);
+    if (!this.loaded || !this.opts.visible) return modelChanged;
+    // A project-only refresh often repeats every project. Touching every thread would make the
+    // next delta a full download. A moved symlink can still hide a whole project, including a hold.
+    const shown = this.projectVisible(p.id);
+    if (changed || (wasVisible !== undefined && shown !== wasVisible) || (!shown && this.gates.ids().some((id) => this.threads.get(id)?.projectId === p.id))) {
+      this.emit([...(this.byProject.get(p.id)?.threads.keys() ?? [])], false, shown ? new Set([p.id]) : new Set());
+    } else if (shown && before.repositoryIdentity?.name !== p.repositoryIdentity?.name) {
+      for (const l of this.listeners) l([], false);
+    }
+    return modelChanged;
   }
 
-  private emit(ids: string[], urgent: boolean) {
-    // A held command of a thread no longer shown (archived, removed, its project hidden) is stopped: nobody can answer it.
-    for (const id of ids) if (this.gates.has(id) && !this.itemVisible(id)) this.gates.drop(id, GATE_NOT_SHOWN);
-    const visible = ids.filter((id) => this.exposed.has(id) || this.itemVisible(id));
-    for (const id of visible) {
-      if (this.itemVisible(id)) this.exposed.add(id);
-      else this.exposed.delete(id);
+  private emit(ids: string[], urgent: boolean, vis?: Set<string>) {
+    const projectVis = vis ?? (ids.length > 1 ? this.visibleProjects() : undefined);
+    const isVis = (id: string) => {
+      const t = this.threads.get(id);
+      return !!t && (projectVis?.has(t.projectId) ?? this.projectVisible(t.projectId));
+    };
+    const visible: string[] = [];
+    for (const id of ids) {
+      const ok = isVis(id);
+      // A held command of a thread no longer shown (archived, removed, its project hidden) is stopped: nobody can answer it.
+      if (this.gates.has(id) && !ok) this.gates.drop(id, GATE_NOT_SHOWN);
+      if (ok) {
+        this.exposed.add(id);
+        visible.push(id);
+      } else if (this.exposed.delete(id)) {
+        visible.push(id);
+      }
     }
-    if (visible.length) for (const l of this.listeners) l(visible, urgent);
+    // An empty input announces a change to the work system itself, including loss of its session.
+    if (!ids.length || visible.length) for (const l of this.listeners) l(visible, urgent);
   }
 }

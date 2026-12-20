@@ -8,7 +8,7 @@ export const SUBPROTOCOL = "10and2.mcp.1";
 /** The MCP revision whose message shapes both ends speak. */
 export const MCP_VERSION = "2025-06-18";
 /** This connector's version, as `serverInfo.version` (kept equal to package.json's). */
-export const VERSION = "0.15.0";
+export const VERSION = "0.16.0";
 export const MAX_FRAME = 8 << 20;
 /** The keep-alive frames, outside JSON-RPC, so the brain's auto-response answers them without waking. */
 export const PING = '{"type":"ping"}';
@@ -84,10 +84,10 @@ export function reportOut(r: Report): Report {
 const str = { type: "string", minLength: 1 } as const;
 const obj = (properties: Record<string, object>, required = Object.keys(properties)) => ({ type: "object", properties, required, additionalProperties: false });
 const profile = obj({ name: str, workspace: { enum: ["worktree", "root"] }, runtimeMode: { enum: ["approval-required", "auto-accept-edits", "auto", "full-access"] }, interactionMode: { enum: ["default", "plan"] } });
-type Tool = { name: string; description: string; inputSchema: object };
+type Tool = { name: string; description: string; inputSchema: object; _meta?: Record<string, boolean> };
 
 const READING: Tool[] = [
-  { name: "read_report", description: "The latest reply of a thread or session, its progress while running, and any open question.", inputSchema: obj({ id: str }) },
+  { name: "read_report", _meta: { "tenandtwo/checkReply": true }, description: "The latest reply of a thread or session, its progress while running, and any open question.", inputSchema: obj({ id: str }) },
   { name: "past_replies", description: "Every finished run's reply in a thread or session, newest first.", inputSchema: obj({ id: str }) },
   { name: "first_ask", description: "The user's first message to a thread or session and when they wrote it; null when it has none yet.", inputSchema: obj({ id: str }) },
   { name: "mark_read", description: "Marks a thread as seen up to a watermark, where the work system tracks that. Key in _meta.", inputSchema: obj({ id: str, watermark: str }) },
@@ -96,6 +96,17 @@ const READ_DOCUMENT: Tool = {
   name: "read_document",
   description: "The redacted text of a prose document linked by a thread's reply, by opaque doc id.",
   inputSchema: obj({ id: str, docId: str }),
+};
+const READ_USAGE: Tool = {
+  name: "read_usage",
+  description: "Coding-agent token spend and/or live provider quota limits from this computer's work systems.",
+  inputSchema: obj({
+    kind: { enum: ["tokens", "limits", "all"] },
+    sinceDay: str,
+    untilDay: str,
+    timeZone: str,
+    refresh: { type: "boolean" },
+  }, ["kind"]),
 };
 const ACTING: Record<ActionKind, Tool> = {
   // `questionId` isn't required: a brain that sees it listed sends a tapped answer with it (brain/src/connector-client.ts).
@@ -132,10 +143,38 @@ const ANSWER_HOLD: Tool = {
   inputSchema: obj({ itemId: str, questionId: str, run: { type: "boolean" } }),
 };
 
+const ACK_SIGNAL: Tool = {
+  name: "ack_signal",
+  description: "Acknowledges routing of one CLI signal (`10and2 ask|tell|done`) with coarse, privacy-safe channel/reason feedback.",
+  inputSchema: obj({
+    id: str,
+    status: { enum: ["delivered", "pending", "cancelled"] },
+    channel: { enum: ["call", "ring", "notification", "kept"] },
+    quiet: { type: "boolean" },
+    rang: { type: "boolean" },
+    downgraded: { type: "boolean" },
+    reason: { enum: ["outside_hours", "not_allowed", "in_call", "no_push"] },
+    note: str,
+  }, ["id", "status", "channel", "rang"]),
+};
+
+const ANSWER_SIGNAL: Tool = {
+  name: "answer_signal",
+  description: "Delivers the user's answer (or cancellation) to an open CLI `10and2 ask` signal by opaque signal id and questionId.",
+  inputSchema: obj({
+    id: str,
+    questionId: str,
+    answer: str,
+    choiceIndex: { type: "integer", minimum: 0, maximum: 2 },
+    by: { enum: ["tap", "reply", "voice", "cancel"] },
+  }, ["id", "questionId", "answer", "by"]),
+};
+
 /**
- * The tools this machine offers: reading always, linked documents when opted in, acting only as its local policy allows;
- * `set_schedules` when it holds them; `answer_hold` when it has commands that wait.
+ * The tools this machine offers: reading always, linked documents when opted in, usage when a work system here reports
+ * it, acting only as its local policy allows; `set_schedules` when it holds them; `answer_hold` when it has commands
+ * that wait; `ack_signal`/`answer_signal` when CLI signals are enabled locally.
  */
-export function tools(allowed: readonly ActionKind[], schedules = false, holds = false, documents = false): Tool[] {
-  return [...READING, ...(documents ? [READ_DOCUMENT] : []), ...TOOL_ACTIONS.filter((a) => allowed.includes(a)).map((a) => ACTING[a]), ...(schedules ? [SET_SCHEDULES] : []), ...(holds ? [ANSWER_HOLD] : [])];
+export function tools(allowed: readonly ActionKind[], schedules = false, holds = false, documents = false, signals = false, usage = false): Tool[] {
+  return [...READING, ...(documents ? [READ_DOCUMENT] : []), ...(usage ? [READ_USAGE] : []), ...TOOL_ACTIONS.filter((a) => allowed.includes(a)).map((a) => ACTING[a]), ...(schedules ? [SET_SCHEDULES] : []), ...(holds ? [ANSWER_HOLD] : []), ...(signals ? [ACK_SIGNAL, ANSWER_SIGNAL] : [])];
 }

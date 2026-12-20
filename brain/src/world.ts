@@ -18,17 +18,17 @@ import { Later } from "./later.ts";
  * `onDemand`: changed threads are summarized only while someone looks (briefing.ts); the demo summarizes at once.
  * `title`: titles new threads as they start; without it (demo worlds, tests) the work system names them. `purpose`:
  * writes threads' purposes while someone looks (purposes.ts); without it (demo worlds, which keep their own, and
- * tests) none are written. `purposeCanRun`: whether it can run now (the cloud's: the account can pay, within today's
+ * tests) none are written. `backgroundCanRun`: whether summaries and purposes can run now (the cloud's: the account can pay, within today's
  * background safety limit); without it, always. `limits`: the account's level's (the cloud's, as its engine reads them),
  * which a send reads just before it goes; without them (Lattice, demo worlds), Long Haul's.
  */
-export function wire(o: { adapter: Adapter; store: Store; classify: Classifier; writeOpener: OpenerWriter; title?: Titler; purpose?: Purposer; purposeCanRun?: () => boolean; profiles: LaunchProfile[]; log: (m: string) => void; track?: Track; onDemand?: boolean; limits?: () => Limits }) {
+export function wire(o: { adapter: Adapter; store: Store; classify: Classifier; writeOpener: OpenerWriter; title?: Titler; purpose?: Purposer; backgroundCanRun?: () => boolean; profiles: LaunchProfile[]; log: (m: string) => void; track?: Track; onDemand?: boolean; limits?: () => Limits }) {
   const { adapter, store, log } = o;
   // A purpose written later has its thread's card judged again against it (briefing.ts `purposed`).
   const purposes = o.purpose
-    ? new Purposes({ adapter, store, make: o.purpose, canRun: o.purposeCanRun, log, report: (id) => briefing.report(id), written: (ids) => void briefing.purposed(ids) })
+    ? new Purposes({ adapter, store, make: o.purpose, canRun: o.backgroundCanRun, log, report: (id) => briefing.report(id), written: (ids) => void briefing.purposed(ids) })
     : undefined;
-  const briefing = new Briefing({ adapter, store, classify: o.classify, writeOpener: o.writeOpener, log, onDemand: o.onDemand, purposes });
+  const briefing = new Briefing({ adapter, store, classify: o.classify, writeOpener: o.writeOpener, log, onDemand: o.onDemand, canRun: o.backgroundCanRun, purposes });
   const conversations = new Conversations(store);
   // Sends and starts set up for later (stage 4b), where the adapter spans computers that can hold them (the cloud's
   // links, Lattice's machines); a demo world has none.
@@ -40,6 +40,7 @@ export function wire(o: { adapter: Adapter; store: Store; classify: Classifier; 
     store,
     adapter,
     named: () => namedItems(briefing),
+    stillAsking: (item, key) => briefing.stillAsking(item, key),
     settled: () => namedItems(briefing, true),
     clutter: () => briefing.view().clutter,
     places: () => adapter.places?.() ?? [],

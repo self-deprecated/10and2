@@ -1,5 +1,5 @@
 // Everything that must outlive a voice session lives here: conversation transcripts, proposals,
-// the operation ledger, drive memory, classification cache and session billing.
+// the operation ledger, classification cache and session billing.
 // `node:sqlite` is only opened for a path (Lattice); in Workers it is an inert stub, and the brain's Durable Object passes
 // its own SQLite instead.
 import { DatabaseSync } from "node:sqlite";
@@ -7,7 +7,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { nodeSql, type SqlDb } from "./sql.ts";
 import type { LaterCard } from "./later-lines.ts";
-import type { FirstAsk, LaunchProfile, ReplyRef } from "./adapter.ts";
+import { readReplyPrompt, type FirstAsk, type LaunchProfile, type ReplyPrompt, type ReplyRef } from "./adapter.ts";
 import { askText, cleanPurpose } from "./purposes.ts";
 import type { Segment } from "./reading.ts";
 import type { Wait } from "./waits.ts";
@@ -19,6 +19,8 @@ import { parseBatch, type DictateBatch } from "./dictate-items.ts";
 import { markCardTold, parseDecisionWalk, type DecisionWalk, type MemberSnap } from "./decisions.ts";
 import { fromLegacyRundown, markChunkTold, markTold, parseReplyWalk, parseWalk, WALK_KEPT_MS, type ReplyWalk, type Walk } from "./walk.ts";
 export type { Walk, WalkScope } from "./walk.ts";
+import { cleanTodoNote, cleanTodoProject, cleanTodoQuote, cleanTodoTitle, newTodoChangeId, newTodoId, parseTodoKind, TODO_DELETED_KEPT_MS, type TodoChange, type TodoChangeAction, type TodoDoneVia, type TodoItem, type TodoKind } from "./todos.ts";
+export type { TodoChange, TodoChangeAction, TodoDoneVia, TodoItem, TodoKind } from "./todos.ts";
 
 /** Deep audit threads 10 & 2 started, and the threads each was given (`Store.noteAudit`). */
 const AUDITS_KEY = "audit_threads_v1";
@@ -65,8 +67,13 @@ export const TAP = "tap";
 
 /** `scheduled` (stage 4b): a send or a start set up for later, agreed to; its rule (later.ts) holds it from then. */
 export type ProposalState = "proposed" | "executing" | "executed" | "partial" | "failed" | "unknown" | "cancelled" | "expired" | "scheduled";
-/** `group`: the project the readback said it was in (proposals since targets kept it). */
-export type ProposalTarget = { itemId: string; handle: string; group?: string; parentId?: string };
+/** Voice targets keep the underlying title as well as the handle and project the user heard. A handle can
+ * include a generated suffix, so a live rename can't be checked against the handle alone. */
+export type ProposalTarget = {
+  itemId: string; handle: string; group?: string; parentId?: string; title?: string; machine?: string;
+  /** A schedule can have several recipients. Each keeps its own question from before the readback. */
+  replyPrompt?: ReplyPrompt;
+};
 /** The kv key's start of the claim one write from a reply's notification takes (proposals.ts `wroteClaim`). */
 export const WROTE_CLAIM = "wrote:";
 
@@ -87,18 +94,30 @@ export type Proposal = {
    * heard, then a yes.
    */
   fields: { message?: string; until?: string; /** The zone `until` was read in (stage 3.8): its lines say it there. */ tz?: string; draftId?: string; /** A Point by Point walkthrough whose bundled answers this sends (deleted once sent). */ walkId?: string; placeId?: string; place?: string; title?: string; profile?: LaunchProfile; model?: { id: string; name: string; said: boolean; provider?: string; /** The user named its provider. */ named?: boolean }; itemId?: string; target?: string; keptId?: string; /** Drafts' Send of several kept replies as one message (`/api/reply` with `parts`): each, claimed in its dictated batch before it goes (`claimBatchItem`). */ keptIds?: string[]; /** A tap on a question's own option (a notification's button): sent only while the thread asks it. */ questionId?: string; confirm?: "none" | "yes" | "readback" | "tap"; /** Carried out by the brain on the user's spoken yes (`VoiceSession.yesHeard`). */ heardYes?: boolean; /** When `yesHeard` began carrying out the proposal (ms). */ heardYesAt?: number; /** The user's first answer to its readback was a yes or a keep (`VoiceSession.answered`). */ answered?: boolean; /** Stage 4b: set up for later, due then (ms), its readback's time read in `tz`. */ at?: number; /** Its card in Call mode (later-lines.ts `LaterCard`). */ card?: LaterCard; /** Commands that wait: a message for a thread holding a command, which stops it (its readback said so). */ held?: { matched: string; questionId: string }; /** Fable's 4-K: a write from a reply's notification (a quick reply, Reply…), the reach-out of the reply it answers: sent only while that reply is still the thread's latest. */ afterReply?: string; /** How the user agreed to a send (the Timeline's "how each send was approved"): a spoken yes, Send tapped, Face ID, or from a notification on the lock screen. */ approved?: Approved; /** Sent from a notification (`via: lock_screen`): an answer's button, a quick reply, Reply…, Send now. */ noted?: true; /** Not sent because its computer was offline (carryOut's refusal). */ offline?: true;
+    /** The caller's turn used by the last attempt. A second handoff cannot reuse that same yes. */
+    attemptTurn?: number;
+    /** End of the speech the caller answered, so a retry checks the next question. */
+    attemptFrom?: number;
+    /** Cancelling a retry cannot tell us whether the original send arrived. */
+    retryStopped?: true;
+    /** A free-form reply's original work-system prompt, separate from a notification button or CLI answer. */
+    replyPrompt?: ReplyPrompt;
+    /** A suggested answer tapped on the phone, even to a question inferred from a reply. */
+    questionKey?: string;
     /** From a Decision Deck (decisions.ts): each thread as it was when decided; one that moved since is left alone at the yes or tap too. */
     guard?: Record<string, MemberSnap>;
     /** The Decision Deck whose commit this step is (voice/deck.ts): its pending step settles when this is carried out. */
     deckWalkId?: string;
     /** A deep audit thread's start (triage.ts `deepAuditPrompt`): the threads it's given, kept once it starts (`Store.noteAudit`). */
     audit?: { threadIds: string[]; scope: string };
+    /** A To do item being handed to a thread (`propose.todo` / `POST /api/reply { todoId }`): auto-ticked once sent. */
+    todoId?: string;
     /**
      * 4-J, a chain: the thread its first step waits for (its run at the readback, past which a clean finish is the
      * trigger), the time it mustn't go before, the steps after the first, its tail ("and call me when that's done") and
      * how long it watches.
      */
-    chain?: { after: { itemId: string; handle: string; lastRunAt: string | null }; notBefore?: number; next: { itemId: string; handle: string; group?: string; message: string }[]; tail: "call" | "notify" | "kept" | null; watchMs: number } };
+    chain?: { after: ProposalTarget & { lastRunAt: string | null }; notBefore?: number; next: (ProposalTarget & { message: string })[]; tail: "call" | "notify" | "kept" | null; watchMs: number } };
   readback: string;
   /**
    * What the user must have heard: for each group, at least `need` of its words, spoken after `from`; or, with `head`,
@@ -137,6 +156,7 @@ export type LoopHandoff = {
   longParagraphs?: number;
   timeoutMinutes?: number;
   skillId?: string;
+  afterInput?: "confirm" | "auto_send" | "draft";
 };
 
 /**
@@ -146,7 +166,7 @@ export type LoopHandoff = {
 export type Handoff =
   | { handle: string; reply: { itemId: string; messageId: string }; loop?: LoopHandoff }
   /** `gishgallop`: several threads dictated at once, split by the brain once they're back (dictate-split.ts). */
-  | { handle: string; dictate: { itemId: string; gishgallop?: true }; loop?: LoopHandoff }
+  | { handle: string; dictate: { itemId: string; gishgallop?: true; /** The phone works out where it goes (Dictate, docs/launch/dictate-split.md); an older one does as `itemId` says. */ route?: true }; loop?: LoopHandoff }
   /** The session reached its cap: the phone carries the call on in a new one, at once. */
   | { handle: string; rollover: true }
   /** Hold: the phone listens for the wake word to come back, calling back if a wait started after it is ready. */
@@ -165,6 +185,10 @@ export type KeptReply = {
   audit?: { threadIds: string[]; scope: string };
   /** A Decision Deck's answer to one open question, kept for Face ID: sent only while the thread still asks it. */
   questionId?: string;
+  /** A free-form reply can be edited. It still goes only to the same prompt, or none if there was none. */
+  replyPrompt?: ReplyPrompt;
+  /** The question displayed when the user chose a suggested answer. */
+  questionKey?: string;
   /** A Decision Deck's thread as it was decided on: one that moved since is left alone when it's sent. */
   guard?: MemberSnap;
 };
@@ -185,8 +209,6 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS operations (
   id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL, item_id TEXT NOT NULL, action TEXT NOT NULL,
   idempotency_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL, error TEXT, at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS memory (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT, note TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS stars (item_id TEXT PRIMARY KEY, at INTEGER NOT NULL, seen_run_at INTEGER NOT NULL, seen_question TEXT);
 CREATE TABLE IF NOT EXISTS heard (
   conversation_id TEXT NOT NULL, item_id TEXT NOT NULL, run_at INTEGER NOT NULL, question TEXT, at INTEGER NOT NULL, PRIMARY KEY (conversation_id, item_id));
@@ -229,6 +251,17 @@ CREATE TABLE IF NOT EXISTS purposes (
   purpose TEXT, about TEXT, made_by TEXT, made_at INTEGER, tried_at INTEGER, tried_run TEXT, missing_at INTEGER);
 CREATE TABLE IF NOT EXISTS dictate_batches (
   id TEXT PRIMARY KEY, conversation_id TEXT, batch TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS todos (
+  id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'task',
+  title TEXT NOT NULL, note TEXT, done INTEGER NOT NULL DEFAULT 0, done_at INTEGER, done_via TEXT, sent_to TEXT,
+  deleted_at INTEGER, thread_id TEXT, thread_name TEXT, project TEXT, call_id TEXT, call_at INTEGER, quote TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS todos_by_updated ON todos (updated_at DESC);
+CREATE TABLE IF NOT EXISTS todo_changes (
+  id TEXT PRIMARY KEY, todo_id TEXT NOT NULL, conversation_id TEXT, action TEXT NOT NULL,
+  title TEXT NOT NULL, kind TEXT NOT NULL, thread_id TEXT, thread_name TEXT,
+  before_json TEXT, after_json TEXT, request_key TEXT UNIQUE, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS todo_changes_by_conv ON todo_changes (conversation_id, at ASC);
 `;
 
 /** How long what's kept for a thread's purpose outlasts the thread on the list (`Store.forgetPurposes`). */
@@ -274,6 +307,8 @@ export class Store {
     // Hand-offs used to hold the prepared readings; now they say which reply, and the phone asks for its reading. They
     // last an hour at most: drop the old ones.
     if ((this.db.prepare("PRAGMA table_info(handoffs)").all() as any[]).some((c) => c.name === "readings")) this.db.exec("DROP TABLE handoffs");
+    // Memory's notes, which the `remember` tool saved, were taken out on 9 December: nothing reads them, so they go.
+    this.db.exec("DROP TABLE IF EXISTS memory");
     this.db.exec(SCHEMA);
     if (!(this.db.prepare("PRAGMA table_info(cards)").all() as any[]).some((c) => c.name === "reply")) this.db.exec("ALTER TABLE cards ADD COLUMN reply TEXT");
     // The answers a card offers to tap (the look, 12 November): a card read before has none until its thread reports again.
@@ -500,6 +535,17 @@ export class Store {
   proposalsFor(conversationId: string): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? ORDER BY created_at").all(conversationId) as any[]).map(rowToProposal);
   }
+  /**
+   * What was done while this conversation went on, oldest first: its proposals, and the user's taps on the phone since it
+   * began (`TAP`). On 8 December a reply dictated from a call and sent with CarPlay's Send went as a tap, and the call it
+   * came back to said nothing had been sent.
+   */
+  changesIn(conversationId: string): Proposal[] {
+    const since = this.conversation(conversationId)?.startedAt;
+    if (since === undefined) return this.proposalsFor(conversationId);
+    return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? OR (conversation_id = ? AND created_at >= ?) ORDER BY created_at")
+      .all(conversationId, TAP, since) as any[]).map(rowToProposal);
+  }
   /** Every proposal to send a dictated reply, oldest first. */
   draftProposals(draftId: string): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals WHERE json_extract(fields, '$.draftId') = ? ORDER BY created_at").all(draftId) as any[]).map(rowToProposal);
@@ -523,6 +569,35 @@ export class Store {
     ).all() as { k: unknown }[];
     const want = new Set(ids);
     return new Set(rows.flatMap((r) => (typeof r.k === "string" && want.has(r.k) ? [r.k] : [])));
+  }
+  /** A new request id could deliver the same draft twice, including one part of a combined send.
+   *  Callers first handle an exact retry by its original request id. */
+  unconfirmedKept(ids: readonly string[]): boolean {
+    if (!ids.length) return false;
+    return !!this.db.prepare(
+      `WITH wanted AS (SELECT value FROM json_each(?))
+       SELECT 1 FROM proposals WHERE state IN ('unknown', 'executing') AND (
+         json_extract(fields, '$.keptId') IN wanted OR
+         EXISTS (SELECT 1 FROM json_each(fields, '$.keptIds') WHERE value IN wanted)
+       ) LIMIT 1`,
+    ).get(JSON.stringify(ids));
+  }
+  /** Recently executed kept reply IDs and phone tap request IDs (`T-<requestId>`) for safe carried-draft reconciliation. */
+  recentSentKept(limit = 200): { sentIds: string[]; sentRequestIds: string[] } {
+    const rows = this.db.prepare(
+      `SELECT k, CASE WHEN pid LIKE 'T-%' THEN substr(pid, 3) ELSE NULL END AS req FROM (
+         SELECT id AS pid, json_extract(fields, '$.keptId') AS k, created_at FROM proposals WHERE state IN ('executed', 'partial') AND json_extract(fields, '$.keptId') IS NOT NULL
+         UNION ALL
+         SELECT proposals.id AS pid, j.value AS k, proposals.created_at FROM proposals, json_each(proposals.fields, '$.keptIds') AS j WHERE proposals.state IN ('executed', 'partial')
+       ) ORDER BY created_at DESC LIMIT ?`,
+    ).all(limit) as { k: unknown; req: unknown }[];
+    const sentIds = [...new Set(rows.map((r) => r.k).filter((k): k is string => typeof k === "string" && k.length > 0))];
+    const sentRequestIds = [...new Set(rows.map((r) => r.req).filter((r): r is string => typeof r === "string" && r.length > 0))];
+    return { sentIds, sentRequestIds };
+  }
+  /** Messages sent and threads started (carried out, wholly or partly) proposed since `since`, newest first. */
+  sendsSince(since: number): Proposal[] {
+    return (this.db.prepare("SELECT * FROM proposals WHERE action IN ('follow_up', 'start_work') AND state IN ('executed', 'partial') AND created_at >= ? ORDER BY created_at DESC").all(since) as any[]).map(rowToProposal);
   }
   recentProposals(limit: number): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals ORDER BY created_at DESC LIMIT ?").all(limit) as any[]).map(rowToProposal);
@@ -555,33 +630,13 @@ export class Store {
   dropOperation(key: string) {
     this.db.prepare("DELETE FROM operations WHERE idempotency_key = ? AND state = 'running'").run(key);
   }
-  // --- memory: what the user has been working on lately, never the state of anything ---
-  /** Saves a note; one already saved word for word is only dated anew, so asking "is that noted?" never doubles it. False then. */
-  remember(conversationId: string | null, note: string, now = Date.now()): boolean {
-    const again = this.db.prepare("UPDATE memory SET at = ?, conversation_id = ? WHERE lower(note) = lower(?)").run(now, conversationId, note);
-    if (Number(again.changes) > 0) return false;
-    this.db.prepare("INSERT INTO memory (conversation_id, note, at) VALUES (?, ?, ?)").run(conversationId, note, now);
-    return true;
-  }
-  /** The newest notes saved at or after `since`, oldest first. */
-  memories(limit: number, since = 0): { note: string; at: number }[] {
-    return (this.db.prepare("SELECT note, at FROM memory WHERE at >= ? ORDER BY id DESC LIMIT ?").all(since, limit) as any[]).reverse().map((r) => ({ note: r.note, at: r.at }));
-  }
-  /** Where memory starts: `days` back, but never before the user last wiped it. */
-  memoryStart(days: number, now = Date.now()): number {
+  // --- recall: what a call is told of earlier conversations, never the state of anything ---
+  /** Where recall starts: `days` back, but never before the user last pressed Memory's Forget now (an older phone). */
+  recallStart(days: number, now = Date.now()): number {
     return Math.max(now - days * 86_400_000, Number(this.get("memoryClearedAt") ?? 0));
   }
-  /** The notes saved between `from` and `to`, oldest first. */
-  notesBetween(from: number, to: number): string[] {
-    return (this.db.prepare("SELECT note FROM memory WHERE at >= ? AND at <= ? ORDER BY id").all(from, to) as any[]).map((r) => r.note);
-  }
-  /** Deletes notes older than `before`. */
-  forgetBefore(before: number) {
-    this.db.prepare("DELETE FROM memory WHERE at < ?").run(before);
-  }
-  /** Deletes every note, and keeps earlier changes out of memory too (they stay in History). */
-  forgetAll(now = Date.now()) {
-    this.db.exec("DELETE FROM memory");
+  /** Memory's Forget now, from an older phone: earlier changes stay out of what later calls recall (they stay in History). */
+  forgetHistory(now = Date.now()) {
     this.set("memoryClearedAt", String(now));
   }
   /**
@@ -912,6 +967,10 @@ export class Store {
   forgetReadings(before: number) {
     this.db.prepare("DELETE FROM readings WHERE created_at < ?").run(before);
   }
+  /** When the oldest reading was made, or null. */
+  oldestReading(): number | null {
+    return ((this.db.prepare("SELECT MIN(created_at) AS at FROM readings").get() as any)?.at as number | null) ?? null;
+  }
 
   // --- kept replies: replies kept for later in a call, unsent ---
   /** Keeps `k`; the same dictated draft kept again replaces the one kept before, under its id. Returns what's kept. */
@@ -929,7 +988,9 @@ export class Store {
       if (row.waiting) this.db.prepare("INSERT INTO kept_waiting (id, waiting) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET waiting = excluded.waiting").run(row.id, row.waiting);
       else this.db.prepare("DELETE FROM kept_waiting WHERE id = ?").run(row.id);
       // What it's bound to (an audit's read-only start, a question, a deck's snapshot), a table of its own for the same reason.
-      const bound = { ...(row.audit ? { audit: row.audit } : {}), ...(row.questionId ? { questionId: row.questionId } : {}), ...(row.guard ? { guard: row.guard } : {}) };
+      const bound = { ...(row.audit ? { audit: row.audit } : {}), ...(row.questionId ? { questionId: row.questionId } : {}),
+        ...(row.questionKey ? { questionKey: row.questionKey } : {}),
+        ...(row.replyPrompt !== undefined ? { replyPrompt: row.replyPrompt } : {}), ...(row.guard ? { guard: row.guard } : {}) };
       if (Object.keys(bound).length) this.db.prepare("INSERT INTO kept_bound (id, bound) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET bound = excluded.bound").run(row.id, JSON.stringify(bound));
       else this.db.prepare("DELETE FROM kept_bound WHERE id = ?").run(row.id);
     });
@@ -947,8 +1008,10 @@ export class Store {
   keptReplies(): KeptReply[] {
     return (this.db.prepare(`${KEPT} ORDER BY k.kept_at DESC, k.rowid DESC`).all() as any[]).map(rowToKept);
   }
-  /** False when there's no such kept reply. */
+  /** False for a missing reply or an attempt to rewrite a fixed Decision Deck option. */
   editKept(id: string, text: string): boolean {
+    const kept = this.keptReply(id);
+    if (!kept || kept.questionId) return kept?.text === text;
     return Number(this.db.prepare("UPDATE kept SET text = ? WHERE id = ?").run(text, id).changes) === 1;
   }
   dropKept(id: string) {
@@ -1178,6 +1241,10 @@ export class Store {
   }
 
   // --- dictation outside a call, split into threads (dictate-split.ts), kept 14 days untouched ---
+  /** When the dictated batch untouched longest was last changed, or null. */
+  oldestDictateBatch(): number | null {
+    return ((this.db.prepare("SELECT MIN(updated_at) AS at FROM dictate_batches").get() as any)?.at as number | null) ?? null;
+  }
   /** Keeps `b` (as new, or over the batch of its id), forgetting batches untouched for `DICTATE_BATCH_KEPT_MS`. */
   saveDictateBatch(b: DictateBatch, now = Date.now()) {
     this.pruneDictateBatches(now - DICTATE_BATCH_KEPT_MS);
@@ -1332,7 +1399,359 @@ export class Store {
     ).run(itemId, purpose, now);
     return this.purposeOf(itemId);
   }
+
+  // ---- User tasks & notes ("To do") ----
+
+  /** Purges soft-deleted todos older than `TODO_DELETED_KEPT_MS` (7 days). */
+  pruneDeletedTodos(now = Date.now()) {
+    this.db.prepare("DELETE FROM todos WHERE deleted_at IS NOT NULL AND deleted_at < ?").run(now - TODO_DELETED_KEPT_MS);
+  }
+
+  /** All non-deleted todos (or including recently deleted within 7 days), newest first. */
+  listTodos(opts?: { includeDeleted?: boolean; now?: number }): TodoItem[] {
+    const now = opts?.now ?? Date.now();
+    this.pruneDeletedTodos(now);
+    const sql = opts?.includeDeleted
+      ? "SELECT * FROM todos ORDER BY created_at DESC, id DESC"
+      : "SELECT * FROM todos WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC";
+    return (this.db.prepare(sql).all() as any[]).map(rowToTodo);
+  }
+
+  /** Recently soft-deleted todos (within 7 days), newest deleted first. */
+  deletedTodos(now = Date.now()): TodoItem[] {
+    this.pruneDeletedTodos(now);
+    return (this.db.prepare("SELECT * FROM todos WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC").all() as any[]).map(rowToTodo);
+  }
+
+  todo(id: string): TodoItem | null {
+    const r = this.db.prepare("SELECT * FROM todos WHERE id = ?").get(id) as any;
+    return r ? rowToTodo(r) : null;
+  }
+
+  todoChange(changeId: string): TodoChange | null {
+    const r = this.db.prepare("SELECT * FROM todo_changes WHERE id = ?").get(changeId) as any;
+    return r ? rowToTodoChange(r) : null;
+  }
+
+  todoChangeByRequestKey(key: string): TodoChange | null {
+    const r = this.db.prepare("SELECT * FROM todo_changes WHERE request_key = ?").get(key) as any;
+    return r ? rowToTodoChange(r) : null;
+  }
+
+  todoChangesForConversation(conversationId: string): TodoChange[] {
+    return (this.db.prepare("SELECT * FROM todo_changes WHERE conversation_id = ? ORDER BY at ASC, id ASC").all(conversationId) as any[]).map(rowToTodoChange);
+  }
+
+  private recordTodoChange(args: {
+    todoId: string; conversationId?: string | null; action: TodoChangeAction; title: string; kind: TodoKind;
+    threadId?: string | null; threadName?: string | null; before: TodoItem | null; after: TodoItem | null;
+    requestKey?: string | null; at: number;
+  }): TodoChange {
+    const id = newTodoChangeId();
+    this.db.prepare(
+      `INSERT INTO todo_changes (id, todo_id, conversation_id, action, title, kind, thread_id, thread_name, before_json, after_json, request_key, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id, args.todoId, args.conversationId ?? null, args.action, args.title, args.kind,
+      args.threadId ?? null, args.threadName ?? null,
+      args.before ? JSON.stringify(args.before) : null,
+      args.after ? JSON.stringify(args.after) : null,
+      args.requestKey ?? null, args.at,
+    );
+    return {
+      id, todoId: args.todoId, conversationId: args.conversationId ?? null, action: args.action, title: args.title,
+      kind: args.kind, threadId: args.threadId ?? null, threadName: args.threadName ?? null,
+      before: args.before, after: args.after, at: args.at,
+    };
+  }
+
+  /**
+   * Add a task or note. Idempotent on `requestKey` (returning the previously created item & change) and, within one
+   * conversation, deduplicates identical wording added within 60 seconds so a reconnect retry never creates a duplicate.
+   */
+  addTodo(
+    input: {
+      title: string; note?: string | null; kind?: TodoKind;
+      threadId?: string | null; threadName?: string | null; project?: string | null;
+      callId?: string | null; callAt?: number | null; quote?: string | null;
+    },
+    opts?: { requestKey?: string | null; now?: number },
+  ): { item: TodoItem; change: TodoChange; duplicate: boolean } | null {
+    const now = opts?.now ?? Date.now();
+    if (opts?.requestKey) {
+      const prior = this.todoChangeByRequestKey(opts.requestKey);
+      if (prior) {
+        const cur = this.todo(prior.todoId) ?? prior.after;
+        if (cur) return { item: cur, change: prior, duplicate: true };
+      }
+    }
+    const title = cleanTodoTitle(input.title);
+    if (!title) return null;
+    const note = cleanTodoNote(input.note ?? null);
+    const kind = parseTodoKind(input.kind);
+    const quote = cleanTodoQuote(input.quote ?? null);
+    const project = cleanTodoProject(input.project ?? null);
+    // Deduplicate identical wording + project in the same call within 60 s (reconnect safety, Unicode case-folded)
+    if (input.callId) {
+      const fold = (s: string) => s.normalize("NFC").toLowerCase().replace(/ß/g, "ss").replace(/ς/g, "σ");
+      const recent = (this.db.prepare(
+        "SELECT * FROM todos WHERE call_id = ? AND deleted_at IS NULL AND created_at >= ? ORDER BY created_at DESC",
+      ).all(input.callId, now - 60_000) as any[]).map(rowToTodo);
+      const wantTitle = fold(title);
+      const wantProject = fold(project ?? "");
+      const item = recent.find((it) => fold(it.title) === wantTitle && fold(it.project ?? "") === wantProject);
+      if (item) {
+        const lastCh = this.db.prepare("SELECT * FROM todo_changes WHERE todo_id = ? ORDER BY at DESC LIMIT 1").get(item.id) as any;
+        const change = lastCh ? rowToTodoChange(lastCh) : this.recordTodoChange({ todoId: item.id, conversationId: input.callId, action: "add", title: item.title, kind: item.kind, threadId: item.threadId, threadName: item.threadName, before: null, after: item, at: now });
+        return { item, change, duplicate: true };
+      }
+    }
+    const id = newTodoId();
+    this.db.prepare(
+      `INSERT INTO todos (id, revision, kind, title, note, done, done_at, done_via, sent_to, deleted_at, thread_id, thread_name, project, call_id, call_at, quote, created_at, updated_at)
+       VALUES (?, 1, ?, ?, ?, 0, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id, kind, title, note,
+      input.threadId ?? null, input.threadName ?? null, project,
+      input.callId ?? null, input.callAt ?? (input.callId ? now : null), quote, now, now,
+    );
+    const item = this.todo(id)!;
+    const change = this.recordTodoChange({
+      todoId: id, conversationId: input.callId ?? null, action: "add", title: item.title, kind: item.kind,
+      threadId: item.threadId, threadName: item.threadName, before: null, after: item, requestKey: opts?.requestKey ?? null, at: now,
+    });
+    return { item, change, duplicate: false };
+  }
+
+  /**
+   * Edit an existing item's title, note, kind, done state, or thread link. Preserves immutable `quote`.
+   * If `revision` is supplied and does not match the current revision, returns `{ conflict }`.
+   */
+  updateTodo(
+    id: string,
+    patch: {
+      title?: string; note?: string | null; kind?: TodoKind; done?: boolean;
+      threadId?: string | null; threadName?: string | null; project?: string | null;
+    },
+    opts?: { revision?: number | null; conversationId?: string | null; via?: TodoDoneVia; sentTo?: string | null; requestKey?: string | null; now?: number },
+  ): { item: TodoItem; change: TodoChange } | { conflict: TodoItem } | null {
+    const now = opts?.now ?? Date.now();
+    if (opts?.requestKey) {
+      const prior = this.todoChangeByRequestKey(opts.requestKey);
+      if (prior) {
+        const cur = this.todo(prior.todoId) ?? prior.after;
+        if (cur) return { item: cur, change: prior };
+      }
+    }
+    const before = this.todo(id);
+    if (!before || before.deletedAt != null) return null;
+    if (typeof opts?.revision === "number" && opts.revision !== before.revision) return { conflict: before };
+
+    const title = patch.title !== undefined ? cleanTodoTitle(patch.title) : before.title;
+    if (!title) return null;
+    const note = patch.note !== undefined ? cleanTodoNote(patch.note) : before.note;
+    const kind = patch.kind !== undefined ? parseTodoKind(patch.kind) : before.kind;
+    const done = patch.done !== undefined ? (kind === "note" ? false : Boolean(patch.done)) : (kind === "note" ? false : before.done);
+    const doneChanged = done !== before.done;
+    const doneAt = done ? (doneChanged ? now : before.doneAt ?? now) : null;
+    const doneVia: TodoDoneVia | null = done ? (doneChanged ? (opts?.via ?? "tap") : before.doneVia) : null;
+    const sentTo = done ? (doneChanged ? (opts?.sentTo ?? null) : before.sentTo) : null;
+    const threadId = patch.threadId !== undefined ? (patch.threadId || null) : before.threadId;
+    const threadName = patch.threadId !== undefined ? (patch.threadId ? (patch.threadName ?? before.threadName) : null) : (patch.threadName !== undefined ? (patch.threadName || null) : before.threadName);
+    const project = patch.project !== undefined ? cleanTodoProject(patch.project) : before.project;
+
+    const same =
+      title === before.title && note === before.note && kind === before.kind && done === before.done &&
+      threadId === before.threadId && threadName === before.threadName && project === before.project;
+    if (same) {
+      const lastCh = this.db.prepare("SELECT * FROM todo_changes WHERE todo_id = ? ORDER BY at DESC LIMIT 1").get(id) as any;
+      const change = lastCh ? rowToTodoChange(lastCh) : this.recordTodoChange({ todoId: id, conversationId: opts?.conversationId ?? null, action: "change", title, kind, threadId, threadName, before, after: before, requestKey: opts?.requestKey ?? null, at: now });
+      return { item: before, change };
+    }
+
+    const rev = before.revision + 1;
+    this.db.prepare(
+      `UPDATE todos SET revision = ?, kind = ?, title = ?, note = ?, done = ?, done_at = ?, done_via = ?, sent_to = ?,
+       thread_id = ?, thread_name = ?, project = ?, updated_at = ? WHERE id = ?`,
+    ).run(rev, kind, title, note, done ? 1 : 0, doneAt, doneVia, sentTo, threadId, threadName, project, now, id);
+    const after = this.todo(id)!;
+    const action: TodoChangeAction = doneChanged ? (done ? (opts?.via === "sent" ? "sent" : "done") : "reopen") : "change";
+    const change = this.recordTodoChange({
+      todoId: id, conversationId: opts?.conversationId ?? null, action, title: after.title, kind: after.kind,
+      threadId: after.threadId, threadName: after.threadName, before, after, requestKey: opts?.requestKey ?? null, at: now,
+    });
+    return { item: after, change };
+  }
+
+  /** Mark a task done or reopen it (reopening a soft-deleted item also restores it). */
+  setTodoDone(
+    id: string,
+    done: boolean,
+    opts?: { via?: TodoDoneVia; sentTo?: string | null; conversationId?: string | null; requestKey?: string | null; now?: number },
+  ): { item: TodoItem; change: TodoChange; unchanged: boolean } | null {
+    const now = opts?.now ?? Date.now();
+    if (opts?.requestKey) {
+      const prior = this.todoChangeByRequestKey(opts.requestKey);
+      if (prior) {
+        const cur = this.todo(prior.todoId) ?? prior.after;
+        if (cur) return { item: cur, change: prior, unchanged: false };
+      }
+    }
+    const before = this.todo(id);
+    if (!before) return null;
+    if (!done && before.deletedAt != null) {
+      const restored = this.restoreTodo(id, { conversationId: opts?.conversationId, requestKey: opts?.requestKey, now });
+      return restored ? { ...restored, unchanged: false } : null;
+    }
+    if (before.deletedAt != null) return null;
+    if (before.done === done && (opts?.via !== "sent" || before.sentTo === (opts?.sentTo ?? null))) {
+      const lastCh = this.db.prepare("SELECT * FROM todo_changes WHERE todo_id = ? ORDER BY at DESC LIMIT 1").get(id) as any;
+      const change = lastCh ? rowToTodoChange(lastCh) : this.recordTodoChange({ todoId: id, conversationId: opts?.conversationId ?? null, action: done ? "done" : "reopen", title: before.title, kind: before.kind, threadId: before.threadId, threadName: before.threadName, before, after: before, at: now });
+      return { item: before, change, unchanged: true };
+    }
+    const rev = before.revision + 1;
+    const via: TodoDoneVia | null = done ? (opts?.via ?? "tap") : null;
+    const sentTo = done ? (opts?.sentTo ?? null) : null;
+    this.db.prepare(
+      "UPDATE todos SET revision = ?, done = ?, done_at = ?, done_via = ?, sent_to = ?, updated_at = ? WHERE id = ?",
+    ).run(rev, done ? 1 : 0, done ? now : null, via, sentTo, now, id);
+    const after = this.todo(id)!;
+    const action: TodoChangeAction = done ? (opts?.via === "sent" ? "sent" : "done") : "reopen";
+    const change = this.recordTodoChange({
+      todoId: id, conversationId: opts?.conversationId ?? null, action, title: after.title, kind: after.kind,
+      threadId: after.threadId, threadName: after.threadName, before, after, requestKey: opts?.requestKey ?? null, at: now,
+    });
+    return { item: after, change, unchanged: false };
+  }
+
+  /** Soft-delete an item (kept 7 days in the Deleted fold; idempotent if already deleted). */
+  deleteTodo(id: string, opts?: { conversationId?: string | null; requestKey?: string | null; now?: number }): { item: TodoItem; change: TodoChange; alreadyDeleted: boolean } | null {
+    const now = opts?.now ?? Date.now();
+    if (opts?.requestKey) {
+      const prior = this.todoChangeByRequestKey(opts.requestKey);
+      if (prior) {
+        const cur = this.todo(prior.todoId) ?? prior.after;
+        if (cur) return { item: cur, change: prior, alreadyDeleted: true };
+      }
+    }
+    const before = this.todo(id);
+    if (!before) return null;
+    if (before.deletedAt != null) {
+      const lastCh = this.db.prepare("SELECT * FROM todo_changes WHERE todo_id = ? ORDER BY at DESC LIMIT 1").get(id) as any;
+      const change = lastCh ? rowToTodoChange(lastCh) : this.recordTodoChange({ todoId: id, conversationId: opts?.conversationId ?? null, action: "remove", title: before.title, kind: before.kind, threadId: before.threadId, threadName: before.threadName, before, after: before, at: now });
+      return { item: before, change, alreadyDeleted: true };
+    }
+    const rev = before.revision + 1;
+    this.db.prepare("UPDATE todos SET revision = ?, deleted_at = ?, updated_at = ? WHERE id = ?").run(rev, now, now, id);
+    const after = this.todo(id)!;
+    const change = this.recordTodoChange({
+      todoId: id, conversationId: opts?.conversationId ?? null, action: "remove", title: after.title, kind: after.kind,
+      threadId: after.threadId, threadName: after.threadName, before, after, requestKey: opts?.requestKey ?? null, at: now,
+    });
+    return { item: after, change, alreadyDeleted: false };
+  }
+
+  /** Restore a soft-deleted item from the 7-day Deleted fold (idempotent if already active). */
+  restoreTodo(id: string, opts?: { conversationId?: string | null; requestKey?: string | null; now?: number }): { item: TodoItem; change: TodoChange } | null {
+    const now = opts?.now ?? Date.now();
+    if (opts?.requestKey) {
+      const prior = this.todoChangeByRequestKey(opts.requestKey);
+      if (prior) {
+        const cur = this.todo(prior.todoId) ?? prior.after;
+        if (cur) return { item: cur, change: prior };
+      }
+    }
+    const before = this.todo(id);
+    if (!before) return null;
+    if (before.deletedAt == null) {
+      const lastCh = this.db.prepare("SELECT * FROM todo_changes WHERE todo_id = ? ORDER BY at DESC LIMIT 1").get(id) as any;
+      const change = lastCh ? rowToTodoChange(lastCh) : this.recordTodoChange({ todoId: id, conversationId: opts?.conversationId ?? null, action: "restore", title: before.title, kind: before.kind, threadId: before.threadId, threadName: before.threadName, before, after: before, at: now });
+      return { item: before, change };
+    }
+    const rev = before.revision + 1;
+    this.db.prepare("UPDATE todos SET revision = ?, deleted_at = NULL, updated_at = ? WHERE id = ?").run(rev, now, id);
+    const after = this.todo(id)!;
+    const change = this.recordTodoChange({
+      todoId: id, conversationId: opts?.conversationId ?? null, action: "restore", title: after.title, kind: after.kind,
+      threadId: after.threadId, threadName: after.threadName, before, after, requestKey: opts?.requestKey ?? null, at: now,
+    });
+    return { item: after, change };
+  }
+
+  /** Undo a recorded change (`TC-...`) by restoring its `before` snapshot (or soft-deleting a freshly added item). */
+  undoTodoChange(changeId: string, opts?: { requestKey?: string | null; now?: number }): { item: TodoItem; change: TodoChange } | null {
+    const now = opts?.now ?? Date.now();
+    if (opts?.requestKey) {
+      const prior = this.todoChangeByRequestKey(opts.requestKey);
+      if (prior) {
+        const cur = this.todo(prior.todoId) ?? prior.after;
+        if (cur) return { item: cur, change: prior };
+      }
+    }
+    const target = this.todoChange(changeId);
+    if (!target) return null;
+    const current = this.todo(target.todoId);
+    if (!current) return null;
+    if (target.action === "add" || !target.before) {
+      const del = this.deleteTodo(target.todoId, { conversationId: target.conversationId, requestKey: opts?.requestKey, now });
+      return del ? { item: del.item, change: del.change } : null;
+    }
+    const b = target.before;
+    const rev = current.revision + 1;
+    this.db.prepare(
+      `UPDATE todos SET revision = ?, kind = ?, title = ?, note = ?, done = ?, done_at = ?, done_via = ?, sent_to = ?,
+       deleted_at = ?, thread_id = ?, thread_name = ?, project = ?, updated_at = ? WHERE id = ?`,
+    ).run(
+      rev, b.kind, b.title, b.note, b.done ? 1 : 0, b.doneAt, b.doneVia, b.sentTo,
+      b.deletedAt, b.threadId, b.threadName, b.project, now, current.id,
+    );
+    const after = this.todo(current.id)!;
+    const reverseAction: TodoChangeAction =
+      target.action === "remove" ? "restore" :
+      target.action === "done" || target.action === "sent" ? "reopen" :
+      target.action === "reopen" ? "done" : "change";
+    const change = this.recordTodoChange({
+      todoId: after.id, conversationId: target.conversationId, action: reverseAction, title: after.title, kind: after.kind,
+      threadId: after.threadId, threadName: after.threadName, before: current, after, requestKey: opts?.requestKey ?? null, at: now,
+    });
+    return { item: after, change };
+  }
 }
+
+const rowToTodo = (r: any): TodoItem => ({
+  id: r.id,
+  revision: Number(r.revision ?? 1),
+  kind: r.kind === "note" ? "note" : "task",
+  title: r.title,
+  note: r.note ?? null,
+  done: Number(r.done) === 1,
+  doneAt: r.done_at ?? null,
+  doneVia: r.done_via === "tap" || r.done_via === "voice" || r.done_via === "sent" ? r.done_via : null,
+  sentTo: r.sent_to ?? null,
+  deletedAt: r.deleted_at ?? null,
+  threadId: r.thread_id ?? null,
+  threadName: r.thread_name ?? null,
+  project: cleanTodoProject(r.project),
+  callId: r.call_id ?? null,
+  callAt: r.call_at ?? null,
+  quote: r.quote ?? null,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+const rowToTodoChange = (r: any): TodoChange => ({
+  id: r.id,
+  todoId: r.todo_id,
+  conversationId: r.conversation_id ?? null,
+  action: r.action as TodoChangeAction,
+  title: r.title,
+  kind: r.kind === "note" ? "note" : "task",
+  threadId: r.thread_id ?? null,
+  threadName: r.thread_name ?? null,
+  before: typeof r.before_json === "string" ? JSON.parse(r.before_json) : null,
+  after: typeof r.after_json === "string" ? JSON.parse(r.after_json) : null,
+  at: r.at,
+});
 
 const rowToPurpose = (r: any): ThreadPurpose => ({
   itemId: r.item_id, firstAsk: r.first_ask ?? null, firstAskAt: r.first_ask_at ?? null, complete: Number(r.complete) === 1, startedAt: r.started_at ?? null,
@@ -1354,12 +1773,14 @@ const rowToKept = (r: any): KeptReply => ({
   conversationId: r.conversation_id, keptAt: r.kept_at, ...(r.waiting === "faceid" ? { waiting: "faceid" as const } : {}), ...boundOf(r.bound),
 });
 
-function boundOf(raw: unknown): Pick<KeptReply, "audit" | "questionId" | "guard"> {
+function boundOf(raw: unknown): Pick<KeptReply, "audit" | "questionId" | "replyPrompt" | "questionKey" | "guard"> {
   if (typeof raw !== "string") return {};
   try {
     const b = JSON.parse(raw);
     const audit = b?.audit && Array.isArray(b.audit.threadIds) && typeof b.audit.scope === "string" ? { threadIds: b.audit.threadIds.filter((x: unknown): x is string => typeof x === "string"), scope: b.audit.scope } : null;
-    return { ...(audit ? { audit } : {}), ...(typeof b?.questionId === "string" ? { questionId: b.questionId } : {}), ...(b?.guard && typeof b.guard === "object" ? { guard: b.guard as MemberSnap } : {}) };
+    const replyPrompt = readReplyPrompt(b?.replyPrompt);
+    const bound = { ...(replyPrompt !== undefined ? { replyPrompt } : {}), ...(typeof b?.questionKey === "string" ? { questionKey: b.questionKey } : {}) };
+    return { ...(audit ? { audit } : {}), ...(typeof b?.questionId === "string" ? { questionId: b.questionId } : {}), ...bound, ...(b?.guard && typeof b.guard === "object" ? { guard: b.guard as MemberSnap } : {}) };
   } catch {
     return {};
   }

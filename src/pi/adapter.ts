@@ -7,14 +7,14 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Action, ActionKind, Adapter, FirstAsk, PastReply, Place, Receipt, Report, WorkItem } from "../contract.ts";
-import { allows, answers, steers, visible, withinCeiling } from "../policy.ts";
+import { allows, answers, registeredPlaces, steers, visible, withinCeiling } from "../policy.ts";
 import type { Policy } from "../policy.ts";
 import type { ThreadDocContext } from "../documents.ts";
 import { addWorktree, firstAsk, folderOf, gitRoot, group } from "../work.ts";
 import { Store } from "../claude/store.ts";
 import { pidState, procStart } from "../claude/registry.ts";
 import { answersFor } from "../claude/adapter.ts";
-import { ANSWERED, choicesOf } from "../util.ts";
+import { ANSWERED, choicesOf, promptRefusal } from "../util.ts";
 import { PiSession, textOf } from "./session.ts";
 import { piSessionId, readRegistry, talk } from "./bridge.ts";
 import type { Live } from "./bridge.ts";
@@ -68,8 +68,8 @@ const UNKNOWN: Receipt = { ok: false, unknown: true, error: "I can't tell whethe
 const NO_STEERING = "It's open in Pi, and this computer doesn't let 10 & 2 send to open sessions.";
 const NO_ANSWERING = "It's waiting for an answer in Pi, and this computer doesn't let 10 & 2 answer.";
 const OTHER_DIALOG = "It's waiting for an answer in Pi that 10 & 2 can't give. Answer it in Pi.";
-const NO_FULL_ACCESS_START = "Pi runs its tools without asking, so this computer's settings don't allow starting it.";
-const NO_FULL_ACCESS_CONTINUE = "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed.";
+const NO_FULL_ACCESS_START = "Pi runs its tools without asking, so this computer's settings don't allow starting it. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).";
+const NO_FULL_ACCESS_CONTINUE = "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).";
 const NO_EXTENSION = "10 & 2 can't tell whether that session is open in Pi. Running 10and2 pi install on this computer fixes that.";
 const UNREACHABLE = "10 & 2 couldn't reach that session. Is it still open?";
 
@@ -150,7 +150,7 @@ export class PiAdapter implements Adapter {
   }
   get isLoaded(): boolean { return this.loaded; }
   connected(): boolean {
-    return this.loaded && !this.closed && !this.closing && this.opts.policy.pi && (existsSync(this.sessionsDir) || existsSync(join(this.agentDir, "10and2")));
+    return this.loaded && !this.closed && !this.closing && this.opts.policy.pi && (existsSync(this.sessionsDir) || existsSync(join(this.agentDir, "10and2")) || this.roots.size > 0);
   }
   private schedule = () => {
     if (this.closed || this.closing || this.debounce) return;
@@ -256,6 +256,10 @@ export class PiAdapter implements Adapter {
       // A visible subfolder must not grant a launch into its hidden repository parent.
       if (root && visible(policy, root)) this.roots.set(hash(root).slice(0, 12), root);
     }
+    for (const root of registeredPlaces(policy)) {
+      const id = hash(root).slice(0, 12);
+      if (!this.roots.has(id)) this.roots.set(id, root);
+    }
     const changed: string[] = []; let urgent = false;
     for (const [id, row] of next) {
       const w = row.item, reply = row.session?.projection.replies[0];
@@ -295,7 +299,7 @@ export class PiAdapter implements Adapter {
     const counts = new Map<string, number>();
     for (const [, root] of roots) counts.set(basename(root), (counts.get(basename(root)) ?? 0) + 1);
     return roots.map(([id, root]) => ({ id, name: basename(root) + ((counts.get(basename(root)) ?? 0) > 1 ? ` (${id})` : ""), folder: folderOf(root),
-      activeAt: [...this.rows.values()].filter((r) => gitRoot(r.cwd) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: [] }));
+      activeAt: [...this.rows.values()].filter((r) => (gitRoot(r.cwd) ?? r.cwd) === root).map((r) => r.item.updatedAt).sort().at(-1) ?? null, models: [] }));
   }
   async list(): Promise<WorkItem[]> { this.fresh(); return [...this.rows.values()].map((r) => ({ ...r.item })); }
   /** What a person typed in a session (session.ts's `writes`): `WorkItem.typed`. */
@@ -316,7 +320,17 @@ export class PiAdapter implements Adapter {
     if (!row || !visible(this.opts.policy, row.cwd)) return null;
     return { agent: "pi", cwd: row.cwd, projectRoot: gitRoot(row.cwd) ?? row.cwd };
   }
-  async report(id: string): Promise<Report> {
+  async report(id: string, purpose?: "setup"): Promise<Report> {
+    if (purpose === "setup") {
+      const { session, cwd } = this.row(id);
+      if (!session) return { text: "", question: null };
+      const fresh = new PiSession(session.path);
+      fresh.read(HEAD_BYTES);
+      if (fresh.id !== id || fresh.cwd !== cwd) throw new Error("That session isn't visible to 10 & 2.");
+      fresh.read();
+      if (fresh.id !== id || fresh.cwd !== cwd) throw new Error("That session isn't visible to 10 & 2.");
+      return { text: fresh.projection.replies[0]?.text ?? "", question: null };
+    }
     this.fresh();
     const r = this.row(id), p = r.session?.projection, last = p?.replies[0] ?? null, q = r.live?.questions[0];
     const question = !r.item.pendingQuestion ? null
@@ -354,7 +368,7 @@ export class PiAdapter implements Adapter {
     const row = this.rows.get(action.itemId);
     if (!row) return "That session isn't visible to 10 & 2.";
     if (action.kind === "snooze" && !Number.isFinite(Date.parse(action.until))) return "That snooze time isn't valid.";
-    if (action.kind === "follow_up") return this.followUpRefusal(action.itemId, row);
+    if (action.kind === "follow_up") return promptRefusal(action, row.item) ?? this.followUpRefusal(action.itemId, row);
     if (action.kind === "stop") return this.stopRefusal(action.itemId, row);
     return null;
   }

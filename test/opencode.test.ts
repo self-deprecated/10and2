@@ -40,7 +40,7 @@ const freePort = () => new Promise<number>((done) => {
   const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); });
 });
 
-function harness(t: TestContext, o: { policy?: Partial<Policy>; acceptanceTimeoutMs?: number } = {}) {
+function harness(t: TestContext, o: { v2?: boolean; policy?: Partial<Policy>; acceptanceTimeoutMs?: number; agentTimeoutMs?: number } = {}) {
   const root = mkdtempSync(join(tmpdir(), "driver-opencode-test-"));
   const data = join(root, "data"), live = join(root, "live"), state = join(root, "state"), cwd = join(root, "lap-timer");
   for (const d of [data, live, state, join(cwd, ".git")]) mkdirSync(d, { recursive: true });
@@ -53,8 +53,8 @@ function harness(t: TestContext, o: { policy?: Partial<Policy>; acceptanceTimeou
   const serveConfig = join(root, "fake-serve.json"), serveLog = join(root, "fake-serve.log");
   writeFileSync(serveConfig, JSON.stringify({ db: db.path, log: serveLog })); writeFileSync(serveLog, "");
   const old = process.env.FAKE_OPENCODE; process.env.FAKE_OPENCODE = serveConfig;
-  const options = { policy, dataDir: data, configDir: join(root, "config"), liveDir: live, opencodeCommand: nodeCommand(FAKE_OPENCODE), db: join(root, "driver.db"), stateDir: state,
-    log: (m: string) => logs.push(m), readCacheMs: 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500 };
+  const options = { policy, dataDir: data, configDir: join(root, "config"), liveDir: live, opencodeCommand: nodeCommand(o.v2 ? resolve(import.meta.dirname, "fixtures/opencode/fake-v2.ts") : FAKE_OPENCODE), db: join(root, "driver.db"), stateDir: state,
+    log: (m: string) => logs.push(m), readCacheMs: 0, scanProcesses: false, acceptanceTimeoutMs: o.acceptanceTimeoutMs ?? 1500, agentTimeoutMs: o.agentTimeoutMs };
   const adapter = new OpenCodeAdapter(options);
   const fakes: { close: () => Promise<void> }[] = [];
   /**
@@ -91,6 +91,29 @@ function harness(t: TestContext, o: { policy?: Partial<Policy>; acceptanceTimeou
   return { root, cwd, data, live, state, db, adapter, policy, logs, tui, serve, options };
 }
 const follow = (itemId: string, message: string): Action => ({ kind: "follow_up", itemId, message });
+
+test("a late first scan wakes the link when OpenCode can be listed, even with no sessions", async (t) => {
+  const { adapter } = harness(t);
+  let loaded = false;
+  adapter.watch(() => { loaded ||= adapter.isLoaded; });
+  await adapter.start();
+  assert.equal(loaded, true);
+});
+
+test("writes to an open OpenCode log wake the adapter even after SQLite replaces the log", async (t) => {
+  const { adapter, db, cwd } = harness(t);
+  await adapter.start();
+  const seen = new Set<string>();
+  adapter.watch((ids) => { for (const id of ids) seen.add(id); });
+  const write = async () => {
+    const id = db.finished(cwd);
+    await until(() => seen.has(id)); // No list or explicit read to discover the new session.
+  };
+  await write(); // Immediately after start(), before another I/O turn can activate a late watch on macOS.
+  db.db.exec("PRAGMA journal_mode=DELETE; PRAGMA journal_mode=WAL");
+  await write(); // Creates the new log.
+  await write(); // Appends without closing it.
+});
 
 test("lists the user's own top-level sessions from the last two weeks, in visible folders, with their titles", async (t) => {
   const h = harness(t);
@@ -286,9 +309,33 @@ test("new work starts in 10 & 2's own server, or in a terminal open in that proj
   assert.equal(there.body.agent, "plan"); assert.equal(there.body.title, undefined, "no title: OpenCode names it");
   assert.equal(fake.writes().find((w) => w.path.endsWith("/prompt_async"))!.body.agent, "plan");
   // Refused in words: more than the ceiling, and a model (it lists none to 10 & 2 yet).
-  assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: { ...profile, runtimeMode: "full-access" } }), "That launch profile exceeds this machine's permission ceiling.");
+  assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: { ...profile, runtimeMode: "full-access" } }), "The Normal profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json.");
   assert.deepEqual(h.adapter.places()[0]!.models, []);
   assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile, model: "anthropic/claude-opus-5-5" }), "OpenCode can't start on a chosen model through 10 & 2 yet.");
+});
+
+test("10 & 2's own server, answering nothing as it starts (its first look installs what plugins need), is waited for and never replaced; still starting, new work is refused in words", { timeout: 60_000 }, async (t) => {
+  const profile: LaunchProfile = { name: "Normal", workspace: "root", runtimeMode: "auto-accept-edits", interactionMode: "default" };
+  for (const agentTimeoutMs of [undefined, 500]) {
+    const h = harness(t, { agentTimeoutMs });
+    h.db.finished(h.cwd);
+    h.serve.script({ busyMs: 2500 });
+    await h.adapter.start();
+    const place = h.adapter.places()[0]!.id;
+    const start = (key: string) => h.adapter.execute({ kind: "start_work", placeId: place, message: "Add a dark mode", profile }, key);
+    if (agentTimeoutMs === undefined) {
+      // Two at once: the second, once it's listening, finds it not answering, and waits for it too.
+      const first = start("s1");
+      await until(() => h.logs.some((l) => /started a background OpenCode server/.test(l)));
+      const [a, b] = await Promise.all([first, start("s2")]);
+      assert.equal(a.ok, true, JSON.stringify(a)); assert.equal(b.ok, true, JSON.stringify(b));
+    } else {
+      assert.deepEqual(await start("s1"), { ok: false, error: "OpenCode is still starting up on this computer, so nothing was started. Try again in a minute." });
+      await until(async () => (await start(`s-${Date.now()}`)).ok, 10_000);
+    }
+    assert.equal(h.serve.log().filter((l) => l.start).length, 1, "one server, never replaced");
+    assert.ok(!h.logs.some((l) => /stopped the background OpenCode server/.test(l)), h.logs.join("\n"));
+  }
 });
 
 test("OpenCode's own question is answered with the option the user named, through the process asking it", async (t) => {
@@ -738,6 +785,24 @@ test("receipts: a database that can't be opened as its checks are read says they
   assert.equal(report.checksUnread, true);
 });
 
+test("setup reads OpenCode's database again and refuses an old reply if it is unreadable", async (t) => {
+  const h = harness(t);
+  const id = h.db.finished(h.cwd, "Ask", "Canary");
+  await h.adapter.start();
+  const local = new Local([{ prefix: "opencode", adapter: h.adapter }], h.policy);
+  const check = () => local.checkReply("opencode:" + id);
+  assert.equal(await check(), "read");
+  const adapter = h.adapter as any, real = adapter.dbPath;
+  adapter.scannedAt = Date.now() + 60_000;
+  adapter.dbPath = join(h.root, "unreadable.db");
+  writeFileSync(adapter.dbPath, "not a database");
+  assert.equal((await h.adapter.report(id)).text, "Canary");
+  assert.equal(await check(), "failed");
+  adapter.dbPath = real;
+  assert.equal(await check(), "read");
+  assert.deepEqual(h.serve.log(), []);
+});
+
 test("a finished parent session with a busy or asking child subagent stays running or waiting", async (t) => {
   const h = harness(t);
   const parent = h.db.finished(h.cwd, "Design the game", "Delegated to workers.", { title: "Game design" });
@@ -782,4 +847,33 @@ test("stop aborts a busy OpenCode session and refuses an idle one", async (t) =>
   assert.deepEqual(await h.adapter.execute({ kind: "stop", itemId: id }, "stop-busy"), { ok: true });
   assert.equal(fake.writes().at(-1)?.path, `/session/${id}/abort`);
   assert.equal((await h.adapter.list())[0]!.status, "completed");
+});
+
+test("OpenCode 2 starts and interrupts Driver's own turn, leaving other sessions alone", async (t) => {
+  const h = harness(t, { v2: true, policy: { maxRuntimeMode: "full-access" } });
+  h.db.project(h.cwd);
+  h.db.db.exec(`
+    DROP TABLE part; DROP TABLE message; DROP TABLE session;
+    CREATE TABLE session_v2(id,project_id,directory,title,agent,time_created,time_updated,version,parent_id,time_archived);
+    CREATE TABLE session_message(id,session_id,type,seq,time_created,time_updated,data);
+    CREATE TABLE session_part(session_id,message_id,ordinal,type,time_updated,data);`);
+  h.db.db.prepare("INSERT INTO session_v2 VALUES ('ses_other','p',?,'other','build',?,?,'2.6.4',NULL,NULL)").run(h.cwd, Date.now(), Date.now());
+  await h.adapter.start();
+  assert.deepEqual(await h.adapter.list(), []);
+  const placeId = h.adapter.places()[0]!.id;
+  const profile: LaunchProfile = { name: "Build", workspace: "root", runtimeMode: "full-access", interactionMode: "default" };
+  const action: Action = { kind: "start_work", placeId, profile, title: "Laps", message: "Add a lap counter" };
+  assert.match(await h.adapter.check({ ...action, profile: { ...profile, runtimeMode: "auto" } }) ?? "", /can't enforce/);
+  assert.deepEqual(await h.adapter.execute(action, "start"), { ok: true, itemId: "ses_test" });
+  assert.deepEqual((await h.adapter.list()).map((w) => [w.title, w.status]), [["Laps", "running"]]);
+  assert.equal((await h.adapter.report("ses_test")).progress, "partial");
+  const stop: Action = { kind: "stop", itemId: "ses_test" };
+  assert.deepEqual(await h.adapter.execute(stop, "stop"), { ok: true });
+  assert.deepEqual(await h.adapter.execute(stop, "stop"), { ok: true });
+  assert.match(await h.adapter.check(stop) ?? "", /isn't running/);
+  assert.equal((await h.adapter.list())[0]?.status, "cancelled");
+  assert.deepEqual(await h.adapter.replies("ses_test"), []);
+  assert.equal(h.serve.log().filter((l) => l.path.endsWith("/interrupt")).length, 1);
+  h.policy.maxRuntimeMode = "auto";
+  assert.match(await h.adapter.check(follow("ses_test", "again")) ?? "", /more than/);
 });

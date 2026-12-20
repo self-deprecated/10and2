@@ -40,6 +40,14 @@ const run = (command: string, args: string[]) => new Promise<boolean>((done) => 
 const endpointOf = (r: Record_): Endpoint => ({ via: "serve", kind: "serve", pid: r.pid, url: `http://127.0.0.1:${r.port}`,
   auth: "Basic " + Buffer.from(`opencode:${r.password}`).toString("base64"), directory: null, sessions: {}, startedAt: r.startedAt });
 
+/**
+ * How long a server this connector started may not answer before it's taken for hung and replaced. Its first look at a
+ * project installs what OpenCode's plugins need (OpenCode's plugin package, the first time after 10 & 2's plugin is
+ * installed and after each OpenCode update): one to two minutes on a fresh machine, answering nothing meanwhile (Boat, 6
+ * December). Replaced then, its work was lost and the next one started over.
+ */
+const STARTING_MS = 3 * 60_000;
+
 export class Serve {
   private readonly opts: ServeOptions;
   private readonly file: string;
@@ -83,10 +91,13 @@ export class Serve {
     if (this.rec && !this.rec.dirs.includes(dir)) { this.rec.dirs.push(dir); this.save(); }
   }
 
+  /** Whether it's one this connector started lately enough that not answering yet is starting up, not hung. */
+  get warming(): boolean { return !!this.rec && this.child?.pid === this.rec.pid && Date.now() - this.rec.startedAt < STARTING_MS; }
+
   /** The running server, starting one if there's none (or the one recorded doesn't answer with its password). */
   async ensure(): Promise<Endpoint> {
     const have = this.endpoint();
-    if (have && await healthy(have)) {
+    if (have && (this.warming || await healthy(have))) {
       // One started under another ceiling is replaced, once it's idle (the caller checks); until then it's still checked per session.
       return have;
     }
