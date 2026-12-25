@@ -511,6 +511,8 @@ export class Later {
    */
   async make(o: {
     proposalId: string; conversationId: string; via: LaterRule["made"]["via"]; at: number; zone: string; said: string;
+    /** A phone can lose access while we wait for the computer's view. */
+    refusal?: () => string | null;
     send?: { message: string; targets: ProposalTarget[] };
     start?: { placeId: string; place: string; title: string | null; message: string; profile: LaunchProfile; model?: NonNullable<Proposal["fields"]["model"]> };
     chain?: {
@@ -520,6 +522,8 @@ export class Later {
   }, write: (rule: LaterRule) => void): Promise<{ rule: LaterRule; line: string } | { refused: string }> {
     const now = this.now();
     const live = await this.d.adapter.list().catch(() => [] as WorkItem[]);
+    const refused = o.refusal?.();
+    if (refused) return { refused };
     const items = new Map(live.map((i) => [i.id, i]));
     const names = [...(o.send?.targets ?? []), ...(o.chain?.next ?? []), ...(o.chain ? [o.chain.after] : [])];
     const changed = changedNames(names, live);

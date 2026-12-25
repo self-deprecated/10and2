@@ -7,6 +7,7 @@ import { ASKS, isWorkingNoReply, type BriefingView } from "../briefing.ts";
 import { ago } from "../util.ts";
 import { validZone } from "../zone.ts";
 import { offlineAgo } from "../offline.ts";
+import { languageNote, type CallLanguage } from "./language.ts";
 import { fill, type Prompts } from "./sections.ts";
 import { READBACK_ALL, type ConfirmLevels, type KeepReplies, type Level } from "../proposals.ts";
 import { STANDARD_WAKE_WORD } from "./wakeWord.ts";
@@ -249,6 +250,23 @@ export const threadNamesOf = (body: { threadNames?: unknown }): ThreadNames => (
 const NAMES_NOTES = { voice: "voice.thread-names", backend: "backend.thread-names" } as const;
 const namesNote = (who: keyof typeof NAMES_NOTES, names: ThreadNames) => (names === "plain" ? "" : ` ${fill(NAMES_NOTES[who])}`);
 
+/**
+ * How much technical detail a call speaks unasked (Settings → Calls → Spoken detail, `POST /api/session`'s
+ * `spokenDetail`): "gist" (default, plain outcomes), "names" (adds short file/function names), or "exact" (adds the
+ * line and one short error message). In the car (`car: true`), "exact" is capped to "names".
+ */
+export type SpokenDetail = "gist" | "names" | "exact";
+export const spokenDetailOf = (body: { spokenDetail?: unknown }): SpokenDetail =>
+  body.spokenDetail === "names" || body.spokenDetail === "exact" ? body.spokenDetail : "gist";
+export const effectiveSpokenDetail = (detail: SpokenDetail, inCar: boolean): SpokenDetail =>
+  inCar && detail === "exact" ? "names" : detail;
+const DETAIL_NOTES = {
+  voice: { gist: "voice.detail.gist", names: "voice.detail.names", exact: "voice.detail.exact" },
+  backend: { gist: "backend.detail.gist", names: "backend.detail.names", exact: "backend.detail.exact" },
+} as const;
+const detailNote = (who: keyof typeof DETAIL_NOTES, detail: SpokenDetail, inCar: boolean) =>
+  fill(DETAIL_NOTES[who][effectiveSpokenDetail(detail, inCar)]);
+
 /** The words the user says (vocabulary.ts `words`), for `who`'s instructions: a line of its own, or nothing. */
 const VOCABULARY = { voice: "voice.vocabulary", backend: "backend.vocabulary" } as const;
 const vocabularyNote = (who: keyof typeof VOCABULARY, words: readonly string[]) => (words.length ? `\n${fill(VOCABULARY[who], { words: words.join(", ") })}` : "");
@@ -260,8 +278,22 @@ const vocabularyNote = (who: keyof typeof VOCABULARY, words: readonly string[]) 
 const USER_CONTEXT = { voice: "voice.user-context", backend: "backend.user-context" } as const;
 export const userContextNote = (who: keyof typeof USER_CONTEXT, text: string) => (text.trim() ? `\n${fill(USER_CONTEXT[who], { context: untagged(text.trim()) })}` : "");
 
-export function frontendInstructions(briefing: string, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wake = STANDARD_WAKE_WORD, words: readonly string[] = [], names: ThreadNames = "called", callBackHangUp: CallBackHangUp = "hang_up", userContext = ""): string {
-  return fill("voice", { briefing, user_context: userContextNote("voice", userContext), keep_replies: keepNote("voice", keep), confirm_levels: confirmNote("voice", confirm), wake, vocabulary: vocabularyNote("voice", words), thread_names: namesNote("voice", names), callback_hang_up: callBackHangUpNote("voice", callBackHangUp) }, prompts);
+/** `language`: the call's, when it isn't English (language.ts). */
+type SpokenOptions = { spokenDetail?: SpokenDetail; inCar?: boolean; language?: CallLanguage };
+
+export function frontendInstructions(briefing: string, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wake = STANDARD_WAKE_WORD, words: readonly string[] = [], names: ThreadNames = "called", callBackHangUp: CallBackHangUp = "hang_up", userContext = "", { spokenDetail = "gist", inCar = false, language }: SpokenOptions = {}): string {
+  return fill("voice", {
+    briefing,
+    user_context: userContextNote("voice", userContext),
+    keep_replies: keepNote("voice", keep),
+    confirm_levels: confirmNote("voice", confirm),
+    wake,
+    vocabulary: vocabularyNote("voice", words),
+    thread_names: namesNote("voice", names),
+    callback_hang_up: callBackHangUpNote("voice", callBackHangUp),
+    spoken_detail: detailNote("voice", spokenDetail, inCar),
+    parked_note: fill(inCar ? "voice.parked" : "voice.screen", {}, prompts),
+  }, prompts) + languageNote("voice", language);
 }
 
 /** How many of a coding app's models the launch note names, on one machine; the rest are counted. */
@@ -327,7 +359,7 @@ export function todoNote(items: TodoItem[]): string | null {
   ].join("\n");
 }
 
-export function backendInstructions(briefing: string, now: Date, note: string | null = null, launch: string | null = null, reports: string | null = null, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, kept: string | null = null, words: readonly string[] = [], newThread: NewThreadPrompt = "ask", defaults: NewThreadDefaults = NO_DEFAULTS, names: ThreadNames = "called", zone: string | null = null, callBackHangUp: CallBackHangUp = "hang_up", todos: string | null = null, userContext = ""): string {
+export function backendInstructions(briefing: string, now: Date, note: string | null = null, launch: string | null = null, reports: string | null = null, prompts: Prompts = {}, keep: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, kept: string | null = null, words: readonly string[] = [], newThread: NewThreadPrompt = "ask", defaults: NewThreadDefaults = NO_DEFAULTS, names: ThreadNames = "called", zone: string | null = null, callBackHangUp: CallBackHangUp = "hang_up", todos: string | null = null, userContext = "", { spokenDetail = "gist", inCar = false, language }: SpokenOptions = {}): string {
   // On the phone's clock, its zone isn't named (Fable's finding on 3.8: nothing the user hears names a zone or an offset,
   // so none is within reach of the model's words); the runtime's, as before, names its own.
   const local = now.toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", ...(validZone(zone) ? { timeZone: zone! } : { timeZoneName: "short" }) });
@@ -345,7 +377,8 @@ export function backendInstructions(briefing: string, now: Date, note: string | 
     thread_names: namesNote("backend", names),
     callback_hang_up: callBackHangUpNote("backend", callBackHangUp),
     user_context: userContextNote("backend", userContext),
-  }, prompts);
+    spoken_detail: detailNote("backend", spokenDetail, inCar),
+  }, prompts) + languageNote("backend", language);
 }
 
 /**

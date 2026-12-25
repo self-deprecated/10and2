@@ -353,6 +353,14 @@ type Plain = { clauses: string[]; bare: string[]; calls: boolean[]; night: boole
  * alone, which belongs to the call just before it when it's the line's last word.
  */
 function plainOf(line: string, on: On, a?: Account): Plain | null {
+  if (!a) return readPlain(line, on);
+  let last = PLAINS.get(a);
+  if (last?.line !== line || last.on !== on) PLAINS.set(a, (last = { line, on, plain: readPlain(line, on, a) }));
+  return last.plain;
+}
+/** Each account's last line read plainly, kept only while the account is: one draft's check asks for the same reading up to four times (no caller changes it). */
+const PLAINS = new WeakMap<Account, { line: string; on: On; plain: Plain | null }>();
+function readPlain(line: string, on: On, a?: Account): Plain | null {
   // A dash or a bracket reads as a comma; a "?" with more after it ("Call me when a build fails? Nope."), a contrast,
   // which `clausesOf` would split away, or an instruction offered with "or", refuses.
   // A night phrase set off by commas before another instruction ("Call me if a build fails, day or night, tell me when
@@ -932,6 +940,9 @@ export function modelReader(llm: Pick<Llm, "json">, model: string, effort: LlmCa
   };
 }
 
+/** The most threads `accountOf` keeps, the first ones given: whoever calls it names no more. */
+export const ACCOUNT_THREADS = 30;
+
 /** The account as the reader sees it: its projects' names, its computers and its threads' titles, as data. */
 export function accountOf(places: Place[], computers: string[], threads: { title: string; project: string }[]): Account {
   const seen = new Set<string>();
@@ -942,7 +953,7 @@ export function accountOf(places: Place[], computers: string[], threads: { title
     seen.add(k);
     return [{ name, ...(p.repo ? { repo: p.repo } : {}), ...(p.folder ? { folder: p.folder } : {}) }];
   });
-  return { projects: projects.slice(0, 40), computers: [...new Set(computers)].slice(0, 10), threads: threads.slice(0, 30) };
+  return { projects: projects.slice(0, 40), computers: [...new Set(computers)].slice(0, 10), threads: threads.slice(0, ACCOUNT_THREADS) };
 }
 
 // --- a judged line's check (op `rules_judge`): a yes or no on your own clause, about a reply ---

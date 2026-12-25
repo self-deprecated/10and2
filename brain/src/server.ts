@@ -12,13 +12,13 @@ import { attachConnectors, type ConnectorMachine } from "./connectors.ts";
 import type { Config } from "./config.ts";
 import { defaults, MAX_MINUTES_CAP, type Settings } from "./settings.ts";
 import type { Beat, CallEvent, Calls } from "./calls.ts";
-import { headTail, homeNeedsYou, offlineOf, questionKey, setStaleAfterDays, staleAfterDays, staleAfterOf, type BriefingView } from "./briefing.ts";
+import { headTail, homeNeedsYou, isNew, offlineOf, questionKey, setStaleAfterDays, staleAfterDays, staleAfterOf, type BriefingView } from "./briefing.ts";
 import { TAP, type KeptReply, type Proposal, type Seen, type Store, type TodoItem } from "./store.ts";
 import { cleanTodoProject, projectFromThread, todoProjects } from "./todos.ts";
 import { driftOf, type MemberSnap } from "./decisions.ts";
-import { markRead, newReplies, syncVisits } from "./reads.ts";
+import { markRead, markThrough, newReplies, syncVisits } from "./reads.ts";
 import { WatchedReplies } from "./updates.ts";
-import { docIdOf, inRange, masked, pastReplies, prepare, prepareDocument, prepareReply, type DocumentsReading, type ReadingStyle } from "./reading.ts";
+import { docIdOf, inRange, masked, pastReplies, prepare, prepareDocument, prepareReplies, type DocumentsReading, type ReadingStyle } from "./reading.ts";
 import { BRIEFING_ITEM, briefingHeard, prepareBriefing, prepareReplyWalkReading, replyWalkHeard, type BriefingWriter } from "./briefing-reading.ts";
 import { chunkReply } from "./walk.ts";
 import { accountLetThrough, accountScope, firewallOf, haltDeckCommits, LET_THROUGH_KEY, loadModes, MODE_SCOPES, modesNow, openModes, popTo, saveModes, SCOPE_KEY } from "./modes.ts";
@@ -30,7 +30,8 @@ import { awaitingSubagents, holdAfter, keptListed, namedItems, recordNames, setN
 import { followNewFrom, followNewOf, isNotify, notifyOf, setFollowNew } from "./follow.ts";
 import { NOT_FROM_NOTE } from "./levels.ts";
 import { wakeWordOf } from "./voice/wakeWord.ts";
-import { callBackHangUpOf, newThreadPromptOf, threadNamesOf, type CallBackHangUp, type NewThreadPrompt, type ThreadNames } from "./voice/prompts.ts";
+import { callBackHangUpOf, newThreadPromptOf, spokenDetailOf, threadNamesOf, type CallBackHangUp, type NewThreadPrompt, type SpokenDetail, type ThreadNames } from "./voice/prompts.ts";
+import { callLanguageOf, type CallLanguage } from "./voice/language.ts";
 import { attachSession, createWebRtcSession, type LiveConn, type OpenSocket, type SessionAnswer, type ProviderTiming } from "./voice/live.ts";
 import { ROLL_LATE } from "./voice/endPolicy.ts";
 import { endsCall, type EndReason } from "./voice/endReason.ts";
@@ -42,7 +43,7 @@ import { CallView, type CallRecord } from "./voice/callview.ts";
 import { describe, realClock, spokenHost, type Clock, type Timer } from "./util.ts";
 import { LET_RUN, NO_LONGER as HELD_NO_LONGER, toldNo } from "./held-lines.ts";
 import { watermark } from "./callback-reports.ts";
-import { replyPromptOf, sameReplyPrompt, type Receipt, type ReplyPrompt, type Report, type WorkItem } from "./adapter.ts";
+import { isQuestionId, MAX_QUESTION_ID, replyPromptOf, sameReplyPrompt, type Receipt, type ReplyPrompt, type Report, type WorkItem } from "./adapter.ts";
 import { currentGroup, threadGroups } from "./thread-groups.ts";
 import { offlineFor } from "./offline.ts";
 import { passOver, passReplied, testsFirst, testsOf, type PassRun } from "./receipts.ts";
@@ -61,7 +62,7 @@ import type { Choices, Engine } from "./engine.ts";
 import type { Boards } from "./board.ts";
 import { armable, CARD, SHEET, SIRI_NOTES_OFF, WHENS } from "./watch-card.ts";
 import { helloNews, notWrittenLine, type ReachOut } from "./reach.ts";
-import { isAgentTimedReachOut, readAgentRing, resumeAgentRing, saveAgentRing, SignalRouter, validateAgentRingPatch } from "./agent-ring.ts";
+import { agentRingDevices, type AgentRingSettings, isAgentTimedReachOut, readAgentRing, resumeAgentRing, saveAgentRing, SignalRouter, validateAgentRingPatch } from "./agent-ring.ts";
 import { headOf } from "./rules.ts";
 import { AUTO_PREFIX, checkSpec, parseRule, RULE_OPTIONS, specFromSheet, type SpecContext } from "./automations.ts";
 import type { LoopMode, Wait } from "./waits.ts";
@@ -84,6 +85,7 @@ export const READING_OFF = "The natural voice is off for now; your phone's voice
 
 /** A session request that can't go ahead, for a reason the phone shows the user. */
 class Refused extends Error {}
+class DeviceRevoked extends Error {}
 
 export const stagedCallback = (body: { mode?: unknown; staged?: unknown } | null) => body?.mode === "callback" && body.staged === true;
 export const CALL_IN_PROGRESS = "A call is already in progress.";
@@ -188,15 +190,30 @@ export const recallDaysOf = (made: { recallDays?: number; recall?: boolean; memo
 /** Makes a fresh demo world: each demo starts from the same workspace. */
 export type DemoWorlds = () => Promise<ServerDeps & { close(): Promise<void> }>;
 
-type CloudTiming = { authMs?: number; doPreambleMs?: number; otherWorld?: Promise<"idle" | "busy" | "unavailable"> };
-type RequestTiming = CloudTiming & { arrival: number };
+type RequestContext = {
+  authMs?: number; doPreambleMs?: number; otherWorld?: Promise<"idle" | "busy" | "unavailable">;
+  /** Business authenticates the phone outside the brain. Recheck after waits, before the call can start. */
+  device?: { id: string; valid: () => boolean };
+};
+type RequestTiming = RequestContext & { arrival: number };
 type OpeningTiming = RequestTiming & { traceId?: string; queueMs: number; caughtUpMs: number; openingReadsMs: number };
+
+function validDevice({ device }: RequestContext) {
+  // An unavailable directory must never leave a provider connection open after a failed check.
+  try { return !device || device.valid(); } catch { return false; }
+}
+
+function requireDevice(context: RequestContext) {
+  if (!validDevice(context)) throw new DeviceRevoked();
+}
 
 /** One world's API (the real brain's, or a demo's): every `/api/` route, past the access checks. */
 type Api = {
   handle(req: Request, url: URL, timing: RequestTiming, body?: any): Promise<Response>;
   /** Ends its live session, if any: another world's is starting (one person, one live session). */
   closeActive(): void;
+  /** Ends only a call from this phone, including one still connecting or ringing. */
+  closeDevice(deviceId: string): void;
   /** After a restart: takes back the session the last run left live, if it can; returns the ids it took. */
   reattach(): Promise<string[]>;
   /** Whether this world has had conversation `id`, or a watch waits to call into it. */
@@ -214,6 +231,8 @@ type Api = {
 const GONE = "That thread isn't open any more.";
 /** Room for a dictated reply (drafts.ts `DRAFT_MAX`) alongside the SDP offer. */
 const MAX_BODY = 128 * 1024;
+/** Already delivered notifications can have the full item ID, ":q:" and the original question ID. */
+const MAX_REACH_OUT = 300 + 3 + MAX_QUESTION_ID;
 const CONVERSATION_ID = /^[\w-]{8,64}$/;
 /** How far back `GET /api/usage` counts. */
 const USAGE_DAYS = 30;
@@ -230,6 +249,10 @@ const QUESTION_GRACE_MS = 80;
 const PREVIEW_GRACE_MS = 300;
 /** How long bringing the briefing up to date (`Briefing.catchUp`, no model call) may hold a call's start. */
 const CATCH_UP_MS = 3_000;
+/** What's read out or listed whole, asked first of a brain just woken, waits this long for its waking read (`Briefing.woken`). */
+const WOKEN_MS = 3_000;
+/** Home and the Timeline show what there is after this long: their next check has the rest. */
+const HOME_WOKEN_MS = 300;
 /** The provider's WebRTC initialization minimum, used when a staged session ends without a usage count. */
 const STAGED_FALLBACK_BILLED_S = 15;
 
@@ -239,6 +262,16 @@ const CODES: Record<number, string> = { 400: "bad_request", 401: "sign_in", 402:
 function send(status: number, body: unknown): Response {
   const coded = status >= 400 && body && typeof body === "object" && !("code" in body) ? { ...body, code: CODES[status] ?? "server" } : body;
   return new Response(JSON.stringify(coded), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+
+/** A cache hit needs no provider spend. Report a limit only if synthesis was actually refused. */
+function speechFailure(e: unknown, log: ServerDeps["log"], sample = false): Response {
+  const code = (e as { code?: unknown } | null)?.code;
+  if (code === "daily_spend_limit") return send(402, { error: "Daily AI spend limit reached. Try again tomorrow.", code });
+  if (code === "out_of_credits") return send(402, { error: (e as Error).message, code });
+  if (isReadingOff(e)) return send(503, { error: READING_OFF });
+  log(`${sample ? "voice sample" : "speech"}: ${describe(e)}`);
+  return send(502, { error: sample ? "Couldn't play that voice. Try again." : "The reading voice failed; try again or use the phone's voice" });
 }
 
 /** Strong ETag for a serialized JSON payload (first 16 hex chars of SHA-256). */
@@ -480,6 +513,7 @@ const documentsOf = (v: unknown): DocumentsReading => (v === "after" || v === "o
 const styleOf = (body: any, style: unknown, fastAllowed: boolean): ReadingStyle => ({
   skipCode: body.skipCode === true || body.skipCode === "true",
   adapted: style === "adapted",
+  ...(body.separateReplies === true || body.separateReplies === "true" ? { separateReplies: true } : {}),
   leadIn: body.leadIn === "prompt" ? "prompt" : "none",
   fast: fastOf(body, fastAllowed).readings,
   ...(body.documents !== undefined ? { documents: documentsOf(body.documents) } : {}),
@@ -504,6 +538,11 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    * and the next look has it (briefing.ts `look`).
    */
   const look = () => void deps.briefing.look().catch((e) => deps.log(`briefing: refresh failed: ${describe(e)}`));
+  /** The same on Home and the Timeline, once a question a brain just woken still hides has been checked, or soon after. */
+  const lookHome = () => {
+    look();
+    return deps.briefing.woken(HOME_WOKEN_MS, "questions");
+  };
   /** The briefing brought up to date (`Briefing.catchUp`), or as it stands after `CATCH_UP_MS`: never fails a call. */
   const caughtUp = async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -523,7 +562,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   // notes how many stops there have been (`stops`, counted by /api/session/stop and wait cancel) when it's accepted; a
   // stop after that, while it's queued, preparing or being created, ends its session as soon as it exists, before it
   // says anything.
-  let active: { id: string; conversationId: string; session: VoiceSession; view: CallView } | null = null;
+  let active: { id: string; conversationId: string; session: VoiceSession; view: CallView; deviceId?: string } | null = null;
+  // Starts run in order. As soon as the provider gives us an id, a revoke can end that session even during attach.
+  let attaching: { sessionId: string; deviceId: string } | null = null;
   const clock = deps.clock ?? realClock;
   /** Per-requestId idempotency cache for CLI `s-` signal replies. */
   const sigReplyCache = new Map<string, { sigId: string; message: string; status: number; body: Record<string, unknown> }>();
@@ -572,7 +613,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   for (const link of deps.adapter?.signalLinks?.() ?? []) {
     void signalRouter.syncLink(link).catch((e) => deps.log(`signals: initial sync failed (${describe(e)})`));
   }
-  let stagedSession: { sessionId: string; conversationId: string; live: LiveConn; promote: () => void; close: () => Promise<void> } | null = null;
+  let stagedSession: { sessionId: string; conversationId: string; live: LiveConn; promote: () => void; close: () => Promise<void>; deviceId?: string } | null = null;
   const closingStages = new Set<Promise<void>>();
   // Replaced sessions may still be writing their last receipts.
   const sessions = new Set<VoiceSession>();
@@ -582,7 +623,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   }
 
   /** A ringing sideband hears only provider usage and closure. The normal session takes it over synchronously on Answer. */
-  function stage(live: LiveConn, sessionId: string, conversationId: string, promote: () => void, snapshot: Settings, fast: boolean) {
+  function stage(live: LiveConn, sessionId: string, conversationId: string, promote: () => void, snapshot: Settings, fast: boolean, deviceId?: string) {
     let owned = true;
     let billed: number | null = null;
     const done = Promise.withResolvers<void>();
@@ -647,7 +688,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       if (ev.type === "session.closed") finish(true);
     });
     live.onClose(() => finish());
-    stagedSession = { sessionId, conversationId, live, close, promote: () => {
+    stagedSession = { sessionId, conversationId, live, close, deviceId, promote: () => {
       release();
       owned = false;
       promote();
@@ -693,6 +734,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   });
   /** Threads watched during a call that rolled over, for its next session (only a `resume` takes them). */
   const carried = new Map<string, Watched[]>();
+  /** Conversations whose last session could answer nothing more (a `lost` rollover): the next says so and asks again. */
+  const lost = new Set<string>();
   /** Conversations started waiting for the user (Tone only / speak-first off) where they haven't spoken yet: a reconnect (`resume`) keeps the gate. */
   const awaitingUser = new Set<string>();
   let stops = 0;
@@ -766,7 +809,11 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    * Otherwise a session with no conversation rejoins the last one, if it was in use in the last `REJOIN_MS` and the
    * client rejoins (`rejoins`: a phone; not the desk page, whose new tab is a new conversation).
    */
-  async function opening(conversationId: string | null, mode: unknown, accepted: number, rejoins: boolean, reachOut: string | null = null, itemId: string | null = null): Promise<{ conversationId: string | null; open: Opening; created?: () => void; news?: boolean; heard?: Heard[] }> {
+  async function opening(conversationId: string | null, mode: unknown, accepted: number, rejoins: boolean, greeting: Greeting, reachOut: string | null = null, itemId: string | null = null): Promise<{ conversationId: string | null; open: Opening; created?: () => void; news?: boolean; heard?: Heard[]; tellFollowed?: boolean }> {
+    async function withNews(open: Extract<Opening, { kind: "new" | "rejoin" }>, id: string | null = null) {
+      const told = await openingNews(id, open.kind === "rejoin", greeting === "hello");
+      return told ? { open: { ...open, news: told.news }, heard: told.heard, tellFollowed: told.tellFollowed } : { open };
+    }
     if (!conversationId && mode === "thread" && itemId) {
       const found = namedItems(deps.briefing).find((n) => n.id === itemId);
       if (found) {
@@ -893,7 +940,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     // A call-back with nothing left to tell, in a conversation with nothing said yet (a watch made by hand, `watch-…`):
     // opened as a new call, Driver speaking first, not carried on in silence (22 November).
     if (mode === "callback" && !deps.store.conversation(conversationId)) return { conversationId, ...await withNews({ kind: "new" }, conversationId) };
-    return { conversationId, open: { kind: mode === "continue" || mode === "callback" ? "continue" : "resume" } };
+    return { conversationId, open: mode === "continue" || mode === "callback" ? { kind: "continue" } : { kind: "resume", ...(lost.has(conversationId) ? { lost: true as const } : {}) } };
   }
 
   /**
@@ -906,7 +953,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   /**
    * The engine's untold news a call the voice opens tells first (stage 2b; Fable's 2b topic 3), read now: the first three
    * in full, the rest counted; each told only once it's said (`heard`, the voice's `expect` proof, as a call-back's), so
-   * what's counted, or not said, opens the next call until its 24 hours. None without an engine.
+   * what's counted, or not said, opens the next call while eligible. Business follows can outlast the usual 24 hours.
    */
   /**
    * The news a call opens with while a mode is open and live (modes.ts): the reach-out it was opened for (`own`), and
@@ -918,40 +965,45 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     return news.filter((r) => r.key === own || wall.scope.has(r.news.itemId)) as T;
   }
 
-  async function untoldNews(conversationId: string | null, scoped = false): Promise<{ news: OpeningNews; heard: Heard[] } | null> {
+  async function openingNews(conversationId: string | null, scoped = false, hello = false): Promise<{ news: OpeningNews; heard: Heard[]; tellFollowed: boolean } | null> {
     const read = await deps.engine?.openingNews().catch((e) => (deps.log(`engine: couldn't read the untold news (${describe(e)})`), [])) ?? [];
     // A rejoined call carries on the modes as they were (a brand-new one parks them): its news is the mode's.
-    const all = scoped ? inMode(read) : read;
+    const available = scoped ? inMode(read) : read;
+    // "Tell me on my next call" replaces a short hello only for the requested updates. Leave other news untold.
+    // Tone only still waits for the user, and Say what's new still gets every kind of news in the usual order.
+    const followed = hello ? available.filter((r) => deps.engine!.requestedOnCall(r)) : [];
+    const all = followed.length ? followed : available;
     if (!all.length) return null;
     const shown = all.slice(0, 3);
     const parts = await Promise.all(shown.map((r) => newsReplies(conversationId ?? "", r)));
     const items = shown.map((r, i) => ({ replies: parts[i].map((x) => x.reply), why: deps.engine!.whyOf(r), question: r.kind === "question", handle: r.news.handle }));
-    const heard = shown.map((r, i): Heard => ({
-      handle: r.news.handle,
-      // Its hold's lines, which a call that keeps the news says only once it's asked (`VoiceSession.armQuiet`).
-      held: items[i].replies.flatMap((x) => (x.held ? [x.held] : [])),
-      ...(r.kind !== "offline" ? { itemId: r.news.itemId } : {}),
-      ...(r.news.seen.runAt ? { at: new Date(r.news.seen.runAt).toISOString() } : {}),
-      said: (heardIn) => {
-        try {
-          deps.store.db.transaction(() => {
-            // A computer gone offline is no thread's reply: nothing of a thread is marked heard by it (stage 3.7).
-            if (r.kind !== "offline") for (const x of parts[i]) deps.store.markSeen(x.itemId, x.seen, heardIn);
-            return deps.engine!.owned([r.key]);
-          })();
-        } catch (e) {
-          deps.log(`voice: couldn't record that ${r.news.itemId}'s news was heard (${describe(e)})`);
-        }
-      },
-    }));
+    const heard = shown.flatMap((r, i): Heard[] => {
+      // Naming a reply we couldn't read from a sleeping laptop doesn't fulfill a Business follow.
+      // Leave it for a later call, just as an unread call-back stays untold in newsFor.
+      if (deps.engine!.requestedOnCall(r) && parts[i].some((x) => x.reply.unread)) return [];
+      return [{
+        handle: r.news.handle,
+        // Its hold's lines, which a call that keeps the news says only once it's asked (`VoiceSession.armQuiet`).
+        held: items[i].replies.flatMap((x) => (x.held ? [x.held] : [])),
+        ...(r.kind !== "offline" ? { itemId: r.news.itemId } : {}),
+        ...(r.news.seen.runAt ? { at: new Date(r.news.seen.runAt).toISOString() } : {}),
+        said: (heardIn) => {
+          try {
+            deps.store.db.transaction(() => {
+              // Owned first: its call-back goes with it here, where a reply marked heard would tell it with that still to do.
+              const after = deps.engine!.owned([r.key]);
+              // A computer gone offline is no thread's reply: nothing of a thread is marked heard by it (stage 3.7).
+              if (r.kind !== "offline") for (const x of parts[i]) deps.store.markSeen(x.itemId, x.seen, heardIn);
+              return after;
+            })();
+          } catch (e) {
+            deps.log(`voice: couldn't record that ${r.news.itemId}'s news was heard (${describe(e)})`);
+          }
+        },
+      }];
+    });
     deps.log(`voice: the call opens with untold news (${all.length})`);
-    return { news: { items, more: all.length - shown.length, hello: helloNews(all.map((r) => ({ handle: r.news.handle, question: r.kind === "question" }))) }, heard };
-  }
-
-  /** A new or rejoined call's opening with the untold news it tells first, if there's any (`untoldNews`). */
-  async function withNews(open: Extract<Opening, { kind: "new" | "rejoin" }>, conversationId: string | null = null): Promise<{ open: Opening; heard?: Heard[] }> {
-    const told = await untoldNews(conversationId, open.kind === "rejoin");
-    return told ? { open: { ...open, news: told.news }, heard: told.heard } : { open };
+    return { news: { items, more: all.length - shown.length, hello: helloNews(all.map((r) => ({ handle: r.news.handle, question: r.kind === "question" }))) }, heard, tellFollowed: followed.length > 0 };
   }
 
   /**
@@ -1199,7 +1251,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       })),
       // The engine's untold news (stage 2b; Fable's 2b topic 3), after what this opening asks, as `opening.meanwhile` tells
       // a call-back's: the first three, each told once said.
-      base.kind === "callback" ? Promise.resolve(null) : untoldNews(conversationId),
+      base.kind === "callback" ? Promise.resolve(null) : openingNews(conversationId),
     ]);
     const read: ReadOut[] = [];
     for (const item of loaded) {
@@ -1358,7 +1410,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    * to for the whole call. `settings`: the snapshot the call started with (none in a session made before it was kept:
    * the settings current then).
    */
-  type Made = { recallDays?: number; recall?: boolean; memoryDays?: number; userContext?: string; voice: string; readingStyle?: ReadingStyle; readingVoice?: string; fast: boolean; phoneBuild: string | null; settings?: Settings; keepReplies?: KeepReplies; confirm?: ConfirmLevels; wakeWord?: string; threadNames?: ThreadNames; promptsBack?: boolean; greeting?: Greeting; announceNewsOnStart?: boolean; newThreadPrompt?: NewThreadPrompt; newThreadDefaults?: NewThreadDefaults; callBackHangUp?: CallBackHangUp };
+  type Made = { recallDays?: number; recall?: boolean; memoryDays?: number; userContext?: string; voice: string; readingStyle?: ReadingStyle; readingVoice?: string; fast: boolean; phoneBuild: string | null; settings?: Settings; keepReplies?: KeepReplies; confirm?: ConfirmLevels; wakeWord?: string; threadNames?: ThreadNames; promptsBack?: boolean; greeting?: Greeting; announceNewsOnStart?: boolean; newThreadPrompt?: NewThreadPrompt; newThreadDefaults?: NewThreadDefaults; callBackHangUp?: CallBackHangUp; spokenDetail?: SpokenDetail; inCar?: boolean; language?: CallLanguage };
   const settingsOf = (made: Made) => made.settings ?? current();
 
   /**
@@ -1393,6 +1445,20 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     return callBackHangUpOf((deps.store.lastResume(conversationId) as Made | null)?.callBackHangUp);
   }
 
+  /** The call's `spokenDetail` (Settings → Calls → Spoken detail), decided as `keepRepliesFor` is; else "gist". */
+  function spokenDetailFor(body: any, conversationId: string): SpokenDetail {
+    const carriesOn = typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) && body.mode !== "new";
+    if (body.spokenDetail !== undefined || !carriesOn) return spokenDetailOf(body);
+    return spokenDetailOf({ spokenDetail: (deps.store.lastResume(conversationId) as Made | null)?.spokenDetail });
+  }
+
+  /** The call's `language` (Settings → Calls → Call language), decided as `keepRepliesFor` is; else English. */
+  function languageFor(body: any, conversationId: string): CallLanguage | undefined {
+    const carriesOn = typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) && body.mode !== "new";
+    if (body.language !== undefined || !carriesOn) return callLanguageOf(body.language);
+    return callLanguageOf((deps.store.lastResume(conversationId) as Made | null)?.language);
+  }
+
   /**
    * The call's `confirm` levels, decided as `keepRepliesFor` is: the phone's (each kind it doesn't say, its default), or
    * for a request carrying a conversation on that doesn't send any, the ones its last session had; else the defaults
@@ -1417,7 +1483,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   }
 
   /** `voice`: the phone's choice, or null for the settings' default. */
-  async function startSession(timing: OpeningTiming, sdp: string, conversationId: string, open: Opening, recallDays: number, accepted: number, voice: string | null, created?: () => void, news = false, readingStyle?: ReadingStyle, readingVoice?: string, fast = false, phoneBuild: string | null = null, keepReplies: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wakeWord?: string, promptsBack = false, greeting: Greeting = "news", newThreadPrompt: NewThreadPrompt = "ask", newThreadDefaults?: NewThreadDefaults, threadNames: ThreadNames = "called", heard: Heard[] = [], announceNewsOnStart = true, callBackHangUp: CallBackHangUp = "hang_up", onAnswer?: () => void) {
+  async function startSession(timing: OpeningTiming, sdp: string, conversationId: string, open: Opening, recallDays: number, accepted: number, voice: string | null, created?: () => void, news = false, readingStyle?: ReadingStyle, readingVoice?: string, fast = false, phoneBuild: string | null = null, keepReplies: KeepReplies = "send", confirm: ConfirmLevels = READBACK_ALL, wakeWord?: string, promptsBack = false, greeting: Greeting = "news", newThreadPrompt: NewThreadPrompt = "ask", newThreadDefaults?: NewThreadDefaults, threadNames: ThreadNames = "called", heard: Heard[] = [], announceNewsOnStart = true, callBackHangUp: CallBackHangUp = "hang_up", onAnswer?: () => void, spokenDetail: SpokenDetail = "gist", inCar = false, language?: CallLanguage) {
+    // Nothing from an expired start should displace another phone's live call.
+    requireDevice(timing);
     // 7 November: a call started again after hanging up lost its agenda and receipts on the phone.
     const view = viewFor(conversationId, open.kind !== "new");
     // A dictated reply kept for later as the call opened is closed already: its receipt is still this call's.
@@ -1436,7 +1504,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       // Keep exactly the names used to build this provider session's configuration.
       recordNames(deps, conversationId);
       const snapshot = current();
-      const settings: Made = { recallDays, userContext: userContextNow(), voice: voice ?? snapshot.voice, readingStyle, readingVoice, fast, phoneBuild, settings: snapshot, keepReplies, confirm, wakeWord, threadNames, promptsBack, greeting, announceNewsOnStart, newThreadPrompt, newThreadDefaults, callBackHangUp };
+      const settings: Made = { recallDays, userContext: userContextNow(), voice: voice ?? snapshot.voice, readingStyle, readingVoice, fast, phoneBuild, settings: snapshot, keepReplies, confirm, wakeWord, threadNames, promptsBack, greeting, announceNewsOnStart, newThreadPrompt, newThreadDefaults, callBackHangUp, spokenDetail, inCar, ...(language ? { language } : {}) };
       const configStart = performance.now();
       const config = buildSessionConfig(sessionOptions(settings), deps, conversationId, new Date(), open);
       const configMs = Math.round(performance.now() - configStart);
@@ -1445,6 +1513,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         const other = await timing.otherWorld;
         if (other === "busy") throw new Refused(CALL_IN_PROGRESS);
         if (other === "unavailable") throw new Error("could not check the other voice session");
+        requireDevice(timing);
       }
       const createStart = performance.now();
       const preCreateMs = Math.round(createStart - timing.arrival) + (timing.authMs ?? 0) + (timing.doPreambleMs ?? 0);
@@ -1454,6 +1523,13 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         created: (id) => {
           createdAt = clock.now();
           deps.hangups.created(id, conversationId);
+          if (timing.device) {
+            attaching = { sessionId: id, deviceId: timing.device.id };
+            if (!validDevice(timing)) {
+              deps.hangups.close(id);
+              throw new DeviceRevoked();
+            }
+          }
         },
         close: (id) => deps.hangups.close(id),
       }, deps.openSocket!);
@@ -1477,7 +1553,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         if (waitForUser) awaitingUser.add(conversationId);
         else awaitingUser.delete(conversationId);
         const told = newsMode === "none" ? [] : heard.map((h) => (newsMode === "kept" ? { ...h, quiet: true as const } : newsMode === "after" ? { ...h, after: true as const } : h));
-        const session = takeOn(live, sessionId, conversationId, open, settings, view, { created, news, heard: told, startedAt: onAnswer ? createdAt : undefined });
+        const session = takeOn(live, sessionId, conversationId, open, settings, view, { created, news, heard: told, startedAt: onAnswer ? createdAt : undefined, deviceId: timing.device?.id });
         try {
           deps.store.saveResume(sessionId, settings);
         } catch (e) {
@@ -1485,9 +1561,10 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         }
         const watching = carried.get(conversationId);
         carried.delete(conversationId);
+        lost.delete(conversationId);
         if (watching && open.kind === "resume") session.watch(watching);
         trackOf(sessionId, conversationId)("session_started", {
-          opening: open.kind, staged: !!onAnswer, fast, voice: settings.voice, transport: "webrtc", config_version: snapshot.version, threads: namedItems(deps.briefing).length,
+          opening: open.kind, staged: !!onAnswer, fast, voice: settings.voice, language: settings.language ?? "en", transport: "webrtc", config_version: snapshot.version, threads: namedItems(deps.briefing).length,
           starred: deps.store.stars().size, machines: machines().length, news: open.kind === "callback" ? open.replies.length : (open.kind === "new" || open.kind === "rejoin") && open.news ? open.news.items.length + open.news.more : 0,
           trace_id: spans.trace_id, auth_ms: spans.auth_ms, do_preamble_ms: spans.do_preamble_ms, pre_create_ms: spans.pre_create_ms,
           queue_ms: spans.queue_ms, caught_up_ms: spans.caught_up_ms, opening_reads_ms: spans.opening_reads_ms, config_ms: spans.config_ms,
@@ -1503,21 +1580,28 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         // as before 3 November.
         else if (onAnswer || speaks) session.speakFirst();
       };
-      if (onAnswer) {
-        stage(live, sessionId, conversationId, promote, snapshot, fast);
+      const revoked = !validDevice(timing);
+      if (onAnswer || revoked) {
+        // A phone revoked during creation gets no SDP or tools. Keep only the usage listener until close.
+        stage(live, sessionId, conversationId, promote, snapshot, fast, timing.device?.id);
+        if (revoked) {
+          closeStaged(sessionId);
+          throw new DeviceRevoked();
+        }
         if (stops !== accepted) closeStaged(sessionId);
         return { sdp: answerSdp, sessionId, conversationId, spans, staged: true, expiresInMs: 26_000 };
       }
       promote();
       return { sdp: answerSdp, sessionId, conversationId, spans };
     } finally {
+      attaching = null;
       if (starting === view) starting = null;
     }
   }
 
   const sessionOptions = (s: Made) => {
     const { liveModel, backendModel, prompts, speakFirstNew } = settingsOf(s);
-    return { liveModel, backendModel, prompts, speakFirstNew, voice: s.voice, transport: "webrtc" as const, captions: true, recallDays: recallDaysOf(s), userContext: s.userContext, fast: s.fast, keepReplies: s.keepReplies, confirm: s.confirm, wakeWord: s.wakeWord, greeting: s.greeting, announceNewsOnStart: s.announceNewsOnStart, newThreadPrompt: s.newThreadPrompt, newThreadDefaults: s.newThreadDefaults, threadNames: s.threadNames, callBackHangUp: s.callBackHangUp };
+    return { liveModel, backendModel, prompts, speakFirstNew, voice: s.voice, transport: "webrtc" as const, captions: true, recallDays: recallDaysOf(s), userContext: s.userContext, fast: s.fast, keepReplies: s.keepReplies, confirm: s.confirm, wakeWord: s.wakeWord, greeting: s.greeting, announceNewsOnStart: s.announceNewsOnStart, newThreadPrompt: s.newThreadPrompt, newThreadDefaults: s.newThreadDefaults, threadNames: s.threadNames, callBackHangUp: s.callBackHangUp, spokenDetail: s.spokenDetail, inCar: s.inCar, language: s.language };
   };
   /** Usage analytics for a session (contracts §5), with its ids on every event. */
   const trackOf = (sessionId: string, conversationId: string) => (event: string, props: Props = {}) =>
@@ -1528,9 +1612,10 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    * `recordingId`) taken back after a restart. If anything fails before a VoiceSession owns it, it's ended (the reaper
    * hangs it up until OpenAI confirms).
    */
-  function takeOn(live: LiveConn, sessionId: string, conversationId: string, open: Opening, settings: Made, view: CallView, opts: { created?: () => void; news?: boolean; startedAt?: number; recordingId?: string; heard?: Heard[] } = {}): VoiceSession {
+  function takeOn(live: LiveConn, sessionId: string, conversationId: string, open: Opening, settings: Made, view: CallView, opts: { created?: () => void; news?: boolean; startedAt?: number; recordingId?: string; heard?: Heard[]; deviceId?: string } = {}): VoiceSession {
     const { readingStyle, readingVoice, fast, phoneBuild } = settings;
     const snapshot = settingsOf(settings);
+    deps.conversations.speaks(conversationId, settings.language);
     const recordingId = opts.recordingId ?? sessionId;
     const policy = resolveStartupPolicy(open, { speakFirstNew: snapshot.speakFirstNew, greeting: settings.greeting, waitingForUser: open.kind === "resume" && awaitingUser.has(conversationId) });
     const recording = record(recordingId, conversationId, open, phoneBuild, snapshot);
@@ -1554,6 +1639,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
           if (reason.kind === "rollover") {
             // Threads the user asked to hear about during the call are still watched in the next session.
             if (watched.length) carried.set(conversationId, watched);
+            if (reason.lost) lost.add(conversationId);
             return deps.store.saveHandoff(conversationId, { handle: "", rollover: true });
           }
           // A hold (the tool saved it already; a pause the phrase check heard, here): the phone holds whether or not a
@@ -1601,7 +1687,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       conn.terminate();
       throw e;
     }
-    active = { id: sessionId, conversationId, session, view };
+    active = { id: sessionId, conversationId, session, view, deviceId: opts.deviceId };
     lastView = view;
     sessions.add(session);
     void session.done.then((end) => {
@@ -1836,7 +1922,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    * and kept for the timeline. An unsettle is of a settled thread; anything else of an open one. `fields`: a snooze's
    * `until`, a reply's `message` (and a kept reply's `keptId`, and its `draftId` if it was dictated).
    */
-  /** Parses an optional Ping-Pong `watch` block on `POST /api/reply`, which arms a wait atomically before returning. */
+  /** Parses an optional Walkie-Talkie `watch` block on `POST /api/reply`, which arms a wait atomically before returning. */
   function parseReplyWatch(raw: unknown): { conversationId: string; timeoutMinutes: number; loop: LoopMode } | null {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const w = raw as Record<string, unknown>;
@@ -1854,6 +1940,18 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       timeoutMinutes,
       loop: { playback, ...(longFallback ? { longFallback } : {}), ...(longParagraphs !== undefined ? { longParagraphs } : {}), ...(skillId ? { skillId } : {}), ...(afterInput ? { afterInput } : {}) },
     };
+  }
+
+  /** A missing action can be a managed restriction, local read-only access or an older connector. */
+  function tapRefusal(target: string, action: TapAction | "start_work"): string | null {
+    const actions = deps.adapter.actionsFor?.(target) ?? deps.adapter.actions;
+    if (actions.includes(action)) return null;
+    const policy = deps.adapter.orgRefusalFor?.(target, action);
+    if (policy) return policy;
+    if (action === "start_work") return "Your computer only lets 10 & 2 listen in, so nothing was started.";
+    if (action === "follow_up") return "Your computer only lets 10 & 2 listen in, so nothing was sent.";
+    if (action === "stop" && !actions.includes("follow_up")) return "Your computer only lets 10 & 2 listen in, so nothing was stopped.";
+    return "Your computer can't do that yet. Update 10 & 2 on it, then try again.";
   }
 
   async function tapped(body: any, action: TapAction, fields: { until?: string; message?: string; keptId?: string; keptIds?: string[]; draftId?: string; questionId?: string; replyPrompt?: ReplyPrompt; questionKey?: string; afterReply?: string; guard?: Record<string, MemberSnap>; todoId?: string } = {}): Promise<Response> {
@@ -1919,23 +2017,23 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     if (!thread) return send(404, { error: action === "unsettle" ? "no such settled thread" : "no such open thread", ...(fields.questionId ? { note: ANSWERED_NOTE, named: false } : {}) });
     if (action === "settle" && thread.item.status === "running") return send(409, { error: `${thread.handle} is still working. Mark it done once it finishes.` });
     if (action === "stop" && thread.item.status !== "running" && thread.item.status !== "waiting") return send(409, { error: `${thread.handle} isn't running right now.` });
-    // An older connector can't undo a snooze or a settle or stop a running thread, and one set to listen in only takes no replies: what the
-    // thread's own computer can do.
-    if (!(deps.adapter.actionsFor?.(thread.id) ?? deps.adapter.actions).includes(action)) {
-      const error = action === "follow_up" ? "Your computer only lets 10 & 2 listen in, so nothing was sent."
-        : action === "stop" && !(deps.adapter.actionsFor?.(thread.id) ?? deps.adapter.actions).includes("follow_up") ? "Your computer only lets 10 & 2 listen in, so nothing was stopped."
-        : "Your computer can't do that yet. Update 10 & 2 on it, then try again.";
-      return send(409, { error, ...(fields.questionId ? { note: error, named: false } : {}) });
-    }
+    const error = tapRefusal(thread.id, action);
+    if (error) return send(409, { error, ...(fields.questionId ? { note: error, named: false } : {}) });
     // A suggested answer is an editable tap. Also bind any actual prompt so the connector can recheck it.
     if (fields.questionKey && fields.replyPrompt === undefined) fields.replyPrompt = replyPromptOf(thread.item);
     // How it was agreed to, kept with a send (the Timeline's "how each send was approved").
     const how = action === "follow_up" ? approvedOf(body) : {};
+    // Keep a match from before Send. A fast reply can replace the card before the receipt arrives.
+    const answered: string[] = action === "follow_up" && !noted
+      ? (Array.isArray(body.parts) ? body.parts.map((part: any) => part?.messageId) : [body.messageId])
+        .filter((id: unknown): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    const atSend = answered.length ? deps.briefing.view().cards.find((c) => c.itemId === thread.id)?.reply : null;
     const sentAt = Date.now();
     const p = await deps.proposals.tap(action, { itemId: thread.id, handle: thread.handle, group: thread.group }, { ...fields, ...how }, body.requestId);
     deps.log(`tap ${p.id} ${action} ${thread.id} → ${p.state}`);
     if (deps.analytics) trackChange(deps.analytics.track, p, tapVia(body.via, !!fields.keptId), body.dictated === true);
-    // Ping-Pong (`loop` archetype): arm the wait BEFORE returning so fast replies aren't missed. Only on a clean send.
+    // Walkie-Talkie (`loop` archetype): arm the wait BEFORE returning so fast replies aren't missed. Only on a clean send.
     let watched = false;
     if (watch && p.state === "executed") {
       const heardQuestion = thread.item.pendingQuestion ? (thread.item.questionId ?? null) : undefined;
@@ -1946,6 +2044,12 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         sentAt,
       );
       watched = true;
+    }
+    // The send is final. A failed lookup must never turn it into a failed send. A retry above returns the original
+    // receipt without looking at a different message id or advancing to a reply that arrived during the send.
+    if (p.state === "executed" && answered.length) {
+      await markThrough(deps, thread.id, answered, null, atSend)
+        .catch((e) => deps.log(`reads: couldn't mark the reply answered on ${thread.id} (${describe(e)})`));
     }
     // The user answered the question: its news was heard (engine.ts `tapped`).
     if (fields.questionId && (p.state === "executed" || p.state === "unknown")) deps.engine?.tapped(thread.id, fields.questionId);
@@ -2295,6 +2399,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     const keys = new Set<string>();
     const mixed = () => send(409, { error: "Those drafts were written for different questions. Check the thread before replying." });
     for (const one of given as any[]) {
+      if (one?.questionId !== undefined || one?.answerText !== undefined) return send(400, { error: "Send an answer to a question on its own." });
       if (one?.questionKey !== undefined) {
         if (!isQuestionKey(one.questionKey)) return send(400, { error: "Invalid questionKey." });
         keys.add(one.questionKey);
@@ -2388,7 +2493,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     const again = earlierTap(body, (p) => sameStart(p, given, body.placeId) && p.fields.message === message && p.fields.keptId === keptId);
     if (again) return again;
     const start = parseNewThread(target);
-    if (start?.placeId && !(deps.adapter.actionsFor?.(start.placeId) ?? deps.adapter.actions).includes("start_work")) return send(409, { error: "Your computer only lets 10 & 2 listen in, so nothing was started." });
+    const error = start?.placeId && tapRefusal(start.placeId, "start_work");
+    if (error) return send(409, { error });
     const p = await deps.proposals.tapStart(target, message, body.requestId, keptId, { ...approvedOf(body), ...(todoId ? { todoId } : {}) }, undefined, audit);
     if ("error" in p) return send(409, p);
     deps.log(`tap ${p.id} start_work ${p.fields.placeId} → ${p.state}`);
@@ -2450,6 +2556,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       return "error" in r ? { status: 409, answer: { error: r.error, ...(r.kept ? { kept: true } : {}) } } : { status: 200, answer: { ok: true, ...r } };
     }
     const engine = deps.engine;
+    // As in `rulesRoute`: on a brain just started too, it's checked against the threads and joins them as they are now.
+    await engine?.viewedOnce();
     const siri = body.via === "siri";
     // The unified rule (automations.ts): a spec from the Rule Builder, or the sheet's several threads or standing watch.
     if (body.spec !== undefined || specFromSheet(body) !== null) {
@@ -2825,12 +2933,14 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     if (i.kind === "reply") {
       const thread = namedItems(deps.briefing).find((n) => n.id === i.threadId);
       if (!earlier && !thread) return failed("That thread isn't open any more.");
-      if (!earlier && !(deps.adapter.actionsFor?.(thread!.id) ?? deps.adapter.actions).includes("follow_up")) return failed("Your computer only lets 10 & 2 listen in, so nothing was sent.");
+      const error = !earlier && tapRefusal(thread!.id, "follow_up");
+      if (error) return failed(error);
       p = earlier ? await earlier.done : await deps.proposals.tap("follow_up", { itemId: thread!.id, handle: thread!.handle, group: thread!.group },
         { message: i.prompt, replyPrompt: batchPrompt(i, thread!.item), ...kept, ...how }, rid);
     } else {
       if (!earlier && !i.placeId) return failed("Choose a project for it first.");
-      if (!earlier && !(deps.adapter.actionsFor?.(i.placeId!) ?? deps.adapter.actions).includes("start_work")) return failed("Your computer only lets 10 & 2 listen in, so nothing was started.");
+      const error = !earlier && tapRefusal(i.placeId!, "start_work");
+      if (error) return failed(error);
       const target = newThreadTarget({ placeId: i.placeId, profile: null }, itemKey(batchId, i).slice(8, 16));
       p = earlier ? await earlier.done : await deps.proposals.tapStart(target, i.prompt, rid, i.keptId, how, i.title);
     }
@@ -3056,20 +3166,30 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     return [...new Set([deps.demo?.machine ?? spokenHost(), ...others])];
   }
 
+  function agentRingResponse(settings: AgentRingSettings, saved = false) {
+    const devices = agentRingDevices(deps.adapter);
+    return send(200, { ...(saved ? { ok: true } : {}), ...settings, devices, machines: devices.map((d) => d.id) });
+  }
+
   async function handle(req: Request, url: URL, timing: RequestTiming, pre?: any): Promise<Response> {
     {
       if (req.method === "POST" && url.pathname === "/api/session") {
         const body = pre ?? await readJson(req);
+        requireDevice(timing);
         if (typeof body.sdp !== "string" || !body.sdp.startsWith("v=")) return send(400, { error: "sdp offer required" });
         // The test call (ring.ts `TEST_RING`) has nothing to answer: a phone that doesn't know it opens no call, uses no minutes.
         if (body.conversationId === TEST_RING.conversationId) return send(409, { error: TEST_CALL_ANSWERED });
         // The phone ended the lock screen's board as it started this call (its `LiveActivity.start`), whether or not the
         // call gets going: it isn't kept current any more, and no `end` goes to it as the call takes the wait.
         const staged = stagedCallback(body);
-        const reachOutPre = typeof body.reachOut === "string" && body.reachOut.length <= 200 ? body.reachOut : null;
+        // Never reinterpret a selected callback as an untargeted ring or a new conversation.
+        if (body.reachOut !== undefined && (typeof body.reachOut !== "string" || !body.reachOut.trim() || body.reachOut.length > MAX_REACH_OUT)) {
+          return send(400, { error: "Invalid call-back notification." });
+        }
+        const reachOut: string | null = body.reachOut ?? null;
         // Agent-timed and standing-rule rings must never incur a Connect-while-ringing missed-call charge, even on older
         // phones that ignore `Push.connectOnAnswer`: reject `staged: true` before any billable provider call.
-        if (staged && isAgentTimedReachOut(reachOutPre, deps.store)) {
+        if (staged && isAgentTimedReachOut(reachOut, deps.store)) {
           return send(409, { error: "Agent-timed calls connect when you answer.", code: "connect_on_answer" });
         }
         if (!staged) deps.boards?.forget();
@@ -3090,7 +3210,6 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         if (deps.ringer) deps.ringer.situate(tz, typeof body.car === "boolean" ? body.car : undefined);
         else if (tz) savePhoneZone(deps.store, tz);
         // A ring answered, or Call back on a notification: the ring that led here is connecting (engine.ts, item 8).
-        const reachOut = typeof body.reachOut === "string" && body.reachOut.length <= 200 ? body.reachOut : null;
         // A call opened directly on one thread (Android Auto tile tap, or a thread page's Call button).
         const itemId = typeof body.itemId === "string" && body.itemId.length > 0 && body.itemId.length <= 300 ? body.itemId : null;
         if (!staged && body.mode === "callback") deps.engine?.connecting(given, reachOut);
@@ -3108,6 +3227,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         const queued = performance.now();
         if (!staged) activeStarts++;
         const run = creating.then(async () => {
+          requireDevice(timing);
           if (staged && active) throw new Refused(CALL_IN_PROGRESS);
           if (stagedSession) await closeStaged();
           const catchUpStart = performance.now();
@@ -3118,14 +3238,19 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
           // only after both reads finish. Other openings (e.g. a thread call) consult the briefing immediately.
           if (body.mode !== "callback") await briefingReady;
           const openingStart = performance.now();
-          const { conversationId, open, created, news, heard } = await opening(given, body.mode, accepted, rejoins, reachOut, itemId);
+          const greeting = greetingOf(body);
+          const { conversationId, open, created, news, heard, tellFollowed } = await opening(given, body.mode, accepted, rejoins, greeting, reachOut, itemId);
           const openingReadsMs = Math.round(performance.now() - openingStart);
           const caughtUpMs = await briefingReady;
+          requireDevice(timing);
           const measured: OpeningTiming = {
             ...timing, traceId: callbackTraceId(req.headers), queueMs: Math.round(catchUpStart - queued),
             caughtUpMs, openingReadsMs,
           };
           const id = conversationId ?? randomUUID();
+          // Before a dictated reply is read back for the opening, which is in the call's language.
+          const language = languageFor(body, id);
+          deps.conversations.speaks(id, language);
           const reading = body.mode === "reading" ? await readingOpening(id, body, open) : null;
           let first = reading?.open ?? open;
           if (!reading && (open.kind === "continue" || open.kind === "resume" || open.kind === "rejoin")) first = unaskedPrompt(id) ?? first;
@@ -3137,10 +3262,10 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
           // Back from dictating several threads (Gishgallop): they're kept, and Driver asks what to do with them.
           if (!draft && first.kind === "reading" && (body.batchId !== undefined || body.gishgallopText !== undefined)) first = await gishgallopOpening(id, body, first, newThreadDefaultsFor(body, id));
           // The news must be in place before the session's first words, so `created` runs as the session is made.
-          const started = await startSession(measured, body.sdp, id, first, recallDays, accepted, voice, created, news, readingStyle, readingVoice, fastOf(body, fastAllowed()).conversations, phoneBuildOf(headed(req)), keepRepliesFor(body, id), confirm, wakeWordOf(body), body.newThreads === "talk", greetingOf(body), newThreadPromptFor(body, id), newThreadDefaultsFor(body, id), threadNamesOf(body), told, announceOf(body), callBackHangUpFor(body, id), staged ? () => {
+          const started = await startSession(measured, body.sdp, id, first, recallDays, accepted, voice, created, news, readingStyle, readingVoice, fastOf(body, fastAllowed()).conversations, phoneBuildOf(headed(req)), keepRepliesFor(body, id), confirm, wakeWordOf(body), body.newThreads === "talk", tellFollowed && first === open ? "news" : greeting, newThreadPromptFor(body, id), newThreadDefaultsFor(body, id), threadNamesOf(body), told, announceOf(body), callBackHangUpFor(body, id), staged ? () => {
             deps.boards?.forget();
             deps.engine?.connecting(given, reachOut);
-          } : undefined);
+          } : undefined, spokenDetailFor(body, id), body.car === true, language);
           // What was read to the end counts as heard once there's a session to tell about it.
           reading?.heard();
           // The reply left unsent is kept here now: the phone drops its own copy.
@@ -3150,10 +3275,14 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         creating = run.catch(() => {});
         try {
           const { spans, ...answer } = await run;
+          requireDevice(timing);
           const response = send(200, answer);
           response.headers.set("X-Brain-Timing", JSON.stringify(spans));
           return response;
         } catch (e) {
+          // A revoke can also make the provider reject an in-progress attach.
+          if (e instanceof DeviceRevoked) throw e;
+          requireDevice(timing);
           const status = (e as { status?: unknown }).status;
           deps.analytics?.track("session_failed", { stage: e instanceof Refused ? "refused" : "create", http_status: typeof status === "number" ? status : null });
           if (e instanceof Refused) return send(409, { error: e.message });
@@ -3164,7 +3293,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       }
       if (req.method === "POST" && url.pathname === "/api/session/answer") {
         const sessionId = (await readJson(req))?.sessionId;
+        requireDevice(timing);
         const staged = stagedSession;
+        if (staged?.deviceId && staged.deviceId !== timing.device?.id) return send(410, { error: "Staged session expired", expired: true });
         if (!staged || staged.sessionId !== sessionId || staged.live.closed) {
           if (staged && staged.sessionId === sessionId) closeStaged(sessionId);
           return send(410, { error: "Staged session expired", expired: true });
@@ -3250,7 +3381,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
           if (w.ready && !early) {
             const loop = w.mode?.loop;
             const r = w.replies.length === 1 ? w.replies[0] : null;
-            // Ping-Pong auto-play ONLY on clean `finished` or `question` (never failed, offline, held, gone, or timed out).
+            // Walkie-Talkie auto-play ONLY on clean `finished` or `question` (never failed, offline, held, gone, or timed out).
             if (loop && loop.playback !== "talk" && r && (r.outcome === "finished" || r.outcome === "question") && !r.gone && !r.held && !r.offline) {
               const replies = (await deps.adapter.replies?.(r.itemId).catch(() => null)) ?? null;
               const latest = replies?.[0] ?? null;
@@ -3446,28 +3577,15 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       }
       // Settings → Calls → Ring Me Back (docs/launch/agent-cli.md §5): dedicated brain-validated store (never `/api/preferences`).
       if (url.pathname === "/api/agent-ring") {
-        const pairedDevices = () => {
-          const fromAdapter = deps.adapter?.devices?.() ?? [];
-          if (fromAdapter.length) return fromAdapter.map((d) => ({ id: d.deviceId, name: d.name }));
-          return machines().map((m) => ({ id: m, name: m }));
-        };
-        if (req.method === "GET") {
-          const devices = pairedDevices();
-          return send(200, { ...readAgentRing(signalStore), devices, machines: devices.map((d) => d.id) });
-        }
+        if (req.method === "GET") return agentRingResponse(readAgentRing(signalStore));
         if (req.method === "PUT") {
           const patch = validateAgentRingPatch(await readJson(req));
           if (typeof patch === "string") return send(400, { error: patch, code: "bad_request" });
-          const next = saveAgentRing(signalStore, patch);
-          const devices = pairedDevices();
-          return send(200, { ok: true, ...next, devices, machines: devices.map((d) => d.id) });
+          return agentRingResponse(saveAgentRing(signalStore, patch), true);
         }
       }
       if (req.method === "POST" && url.pathname === "/api/agent-ring/resume") {
-        const next = resumeAgentRing(signalStore);
-        const fromAdapter = deps.adapter?.devices?.() ?? [];
-        const devices = fromAdapter.length ? fromAdapter.map((d) => ({ id: d.deviceId, name: d.name })) : machines().map((m) => ({ id: m, name: m }));
-        return send(200, { ok: true, ...next, devices, machines: devices.map((d) => d.id) });
+        return agentRingResponse(resumeAgentRing(signalStore), true);
       }
       // Settings → Calls → Call me back → Test call (stage 5, Fable's topic 8): calls the registered phone once, in
       // `seconds`, or says why not (ring.ts `test`).
@@ -3502,6 +3620,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         const body = await readJson(req);
         if (!deps.engine) return send(404, { error: SHEET.gone });
         if (body.spec === undefined) return send(400, { error: "spec required" });
+        await deps.engine.viewedOnce();
         const checked = checkSpec(body.spec, specContext());
         if ("error" in checked) return send(checked.error === GONE ? 404 : 400, { error: checked.error });
         const r = deps.engine.changeAutomation(ruleChange[1], checked.spec);
@@ -3547,7 +3666,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       // `icons=0` omits base64 project icons (clients that don't display them); `haveIcons=<h1,h2,…>` omits icons the
       // client already holds by content hash so icons transfer once per hash.
       if (req.method === "GET" && url.pathname === "/api/threads") {
-        look();
+        await lookHome();
         const threads = threadRows();
         const omitIcons = url.searchParams.get("icons") === "0";
         const haveIcons = new Set((url.searchParams.get("haveIcons") ?? "").split(",").map((s) => s.trim()).filter(Boolean));
@@ -3641,6 +3760,19 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       // Running threads take it as a spoken reply does: the work system has it.
       if (req.method === "POST" && url.pathname === "/api/reply") {
         const body = await readJson(req);
+        // Check before routing batches, kept drafts or new threads. An answer must
+        // never fall through to a send that ignores which question was on screen.
+        const questionId = body.questionId;
+        if (questionId !== undefined && (!isQuestionId(questionId) || body.parts !== undefined || body.keptId !== undefined ||
+          body.afterReply !== undefined || typeof body.id !== "string" || isNewThread(body.id))) {
+          return send(400, { error: "That answer needs a valid question on one open thread." });
+        }
+        // Older servers discarded IDs over 200 characters. New phones omit text
+        // for those IDs so the old route refuses instead of sending unguarded.
+        if (body.answerText !== undefined) {
+          if (!questionId || body.text !== undefined || typeof body.answerText !== "string") return send(400, { error: "Invalid question answer." });
+          body.text = body.answerText;
+        }
         if (body.questionKey !== undefined && (!isQuestionKey(body.questionKey) || body.parts !== undefined ||
           body.questionId !== undefined || body.afterReply !== undefined || (typeof body.id === "string" && isNewThread(body.id)))) {
           return send(400, { error: "A questionKey belongs to one reply to an open thread." });
@@ -3662,11 +3794,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         }
         // A dictated draft's new thread ("new:…", drafts.ts): started with this as its first prompt.
         if (typeof body.id === "string" && isNewThread(body.id)) return tappedStart(body, body.id, text, undefined, undefined, todoId);
-        // A tap on one of a question's own options (a notification's button, `via: lock_screen`): that question's only.
-        const questionId = typeof body.questionId === "string" && body.questionId.length > 0 && body.questionId.length <= 200 ? body.questionId : undefined;
         // A quick reply or Reply…'s words on a reply's notification (Fable's 4-K): after that reply (its reach-out) only.
         const afterReply = typeof body.afterReply === "string" && body.afterReply.length > 0 && body.afterReply.length <= 300 ? body.afterReply : undefined;
-        if (body.afterReply !== undefined && (!afterReply || questionId)) return send(400, { error: "afterReply must be a reply notification's reachOut, without questionId" });
+        if (body.afterReply !== undefined && !afterReply) return send(400, { error: "afterReply must be a reply notification's reachOut, without questionId" });
         return tapped(body, "follow_up", { message: tappedReply(text, typeof body.quote === "string" ? body.quote : null), ...(body.questionKey ? { questionKey: body.questionKey } : {}), ...(questionId ? { questionId } : {}), ...(afterReply ? { afterReply } : {}), ...(todoId ? { todoId } : {}) });
       }
       // Replies kept for later in calls (the phone's Drafts): listed, edited before sending, discarded, or all sent.
@@ -3853,7 +3983,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       }
       // What happened, newest first: replies, calls and taps, in pages (timeline.ts).
       if (req.method === "GET" && url.pathname === "/api/timeline") {
-        look();
+        await lookHome();
         const q = timelineQuery(url);
         if ("error" in q) return send(400, q);
         const page = await timeline(deps, q);
@@ -4018,8 +4148,25 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       // The replies new to the user: each thread's latest, until it's read out in full or opened in T3.
       if (req.method === "GET" && url.pathname === "/api/inbox") {
         look();
+        await deps.briefing.woken(WOKEN_MS);
         void syncVisits(deps);
         return send(200, { replies: await newReplies(deps) });
+      }
+      // The player checks one open thread, starred or not. Unlike opening its page, browsing the index and checking
+      // for arrivals never acknowledges news, prepares speech or returns the words. Polls share the watcher's cache.
+      if (req.method === "GET" && url.pathname === "/api/reading-replies") {
+        const thread = namedItems(deps.briefing).find((n) => n.id === url.searchParams.get("id"));
+        if (!thread) return send(404, { error: "no such open thread" });
+        const latest = url.searchParams.get("latest") === "1";
+        const live = latest ? (await updates.replies([thread.id]))[0] : null;
+        const refs = latest
+          ? live && (live.item.status !== "running" || live.item.pendingQuestion) ? [live.reply] : []
+          : await deps.adapter.replies?.(thread.id) ?? [];
+        const read = deps.store.reads().get(thread.id);
+        const visited = (live?.item ?? thread.item).visitedAt;
+        return sendConditional(req, 200, { replies: refs.map((r) => ({
+          messageId: r.messageId, finishedAt: r.at, unread: isNew(r, read, visited),
+        })) });
       }
       // A thread's replies, newest first, to pick an earlier one to hear (and any linked documents on the latest reply).
       if (req.method === "GET" && url.pathname === "/api/replies") {
@@ -4046,11 +4193,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         if (!(READING_VOICES as readonly string[]).includes(voice)) return send(400, { error: "unknown voice" });
         const samples = deps.samples ?? deps.speech;
         if (!samples) return send(503, { error: "speech isn't set up on this brain" });
-        let off = false;
-        const audio = await samples.audio(current().sampleText, voice).catch((e) => ((off = isReadingOff(e)) || deps.log(`voice sample: ${describe(e)}`), null));
-        // Switched off (settings `readingEngine`): nothing is made, and the phone says why.
-        if (off) return send(503, { error: READING_OFF });
-        if (!audio) return send(502, { error: "Couldn't play that voice. Try again." });
+        const audio = await samples.audio(current().sampleText, voice).catch((e) => speechFailure(e, deps.log, true));
+        if (audio instanceof Response) return audio;
         return new Response(new Uint8Array(audio), { status: 200, headers: { "content-type": "audio/aac", "content-length": String(audio.length), "cache-control": "private, max-age=86400" } });
       }
       // Replies to read out in full: the given threads' latest, or every reply new to the user, as spoken segments.
@@ -4059,7 +4203,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         const body = await readJson(req);
         const ids = typeof body.ids === "string" && body.ids.trim() ? body.ids.split(",").map((s: string) => s.trim()).filter(Boolean) : null;
         const style = styleOf(body, body.style, fastAllowed());
-        // Consume any ready Ping-Pong loop wait for `itemId` once the phone begins reading its reply aloud.
+        // Consume any ready Walkie-Talkie loop wait for `itemId` once the phone begins reading its reply aloud.
         const markLoopWaitTold = (itemId: string) => {
           for (const w of deps.waits.all()) {
             if (w.ready && w.mode?.loop && w.replies.some((r) => r.itemId === itemId)) deps.waits.told(w.conversationId, w);
@@ -4082,12 +4226,11 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         // One thread's particular reply (or a `doc:<docId>` handoff from `read_aloud`).
         if (typeof body.messageId === "string" && ids?.length === 1) {
           if (!namedItems(deps.briefing).some((n) => n.id === ids[0])) return send(404, { error: "no such open thread" });
-          const reading = await prepareReply(deps, ids[0], body.messageId, style);
-          if (!reading) return send(404, { error: docIdOf(body.messageId) ? "no such document" : "no such reply" });
-          markLoopWaitTold(ids[0]);
-          const list = [reading];
+          const list = await prepareReplies(deps, ids[0], body.messageId, style);
+          if (!list.length) return send(404, { error: docIdOf(body.messageId) ? "no such document" : "no such reply" });
+          if (body.ahead !== true && body.ahead !== "true") markLoopWaitTold(ids[0]);
           if (style.documents === "after" && !docIdOf(body.messageId)) {
-            const primary = reading.docs?.find((d) => d.offer === "primary");
+            const primary = list.at(-1)?.docs?.find((d) => d.offer === "primary");
             if (primary) {
               const docReading = await prepareDocument(deps, ids[0], primary.id, style);
               if (docReading) list.push(docReading);
@@ -4096,6 +4239,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
           return send(200, { readings: list });
         }
         const announce = body.announce === true || body.announce === "true";
+        await deps.briefing.woken(WOKEN_MS);
         const prepared = await prepare(deps, ids, announce ? { ...style, announce } : style);
         if (style.documents !== "after") return send(200, { readings: prepared });
         const withDocs = [];
@@ -4129,6 +4273,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       if (req.method === "POST" && url.pathname === "/api/briefing") {
         look();
         const body = await readJson(req);
+        await deps.briefing.woken(WOKEN_MS);
         const hour = Number.isInteger(body.hour) && body.hour >= 0 && body.hour <= 23 ? body.hour : undefined;
         return send(200, await prepareBriefing(deps, { fast: fastOf(body, fastAllowed()).readings, skipCode: body.skipCode !== false && body.skipCode !== "false", hour }));
       }
@@ -4139,19 +4284,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         const voice = url.searchParams.get("voice") ?? "marin";
         if (!(READING_VOICES as readonly string[]).includes(voice)) return send(400, { error: "unknown voice" });
         if (!deps.speech) return send(503, { error: "speech isn't set up on this brain" });
-        let outOfCredits: string | null = null;
-        let off = false;
-        const audio = await deps.speech.audio(text, voice).catch((e) => {
-          // The cloud's meter refuses to make audio the account can't pay for (contracts §4); kept audio still plays.
-          if ((e as { code?: unknown }).code === "out_of_credits") outOfCredits = (e as Error).message;
-          else if (isReadingOff(e)) off = true;
-          else deps.log(`speech: ${describe(e)}`);
-          return null;
-        });
-        if (outOfCredits) return send(402, { error: outOfCredits, code: "out_of_credits" });
-        // The reading voice is switched off (settings `readingEngine`): nothing is made; the phone reads it in its own.
-        if (off) return send(503, { error: READING_OFF });
-        if (!audio) return send(502, { error: "The reading voice failed; try again or use the phone's voice" });
+        const audio = await deps.speech.audio(text, voice).catch((e) => speechFailure(e, deps.log));
+        if (audio instanceof Response) return audio;
         // The minutes making it used, once (made ahead, or for this request), so a call's playback can count them.
         const used = deps.speech.charge(text, voice);
         return new Response(new Uint8Array(audio), {
@@ -4159,7 +4293,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
           headers: { "content-type": "audio/aac", "content-length": String(audio.length), "cache-control": used ? "private, no-store" : "private, max-age=604800, immutable", ...(used ? { "x-driver-used-seconds": String(used) } : {}) },
         });
       }
-      // The reader played `messageId` (the thread's latest reply) to the end.
+      // The reader played or answered `messageId`. A reader with individual replies can finish an earlier one.
       if (req.method === "POST" && url.pathname === "/api/read") {
         const body = await readJson(req);
         if (typeof body.id !== "string" || typeof body.messageId !== "string") return send(400, { error: "id and messageId required" });
@@ -4170,11 +4304,15 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         }
         // Finishing a linked document never marks the thread's reply read.
         if (docIdOf(body.messageId)) return send(200, { ok: true, skipped: true });
-        // Ping-Pong's Point by Point reading of a reply whose message id wasn't known (`loop-<readyAt>`, `/api/wait`):
+        // Walkie-Talkie's Point by Point reading of a reply whose message id wasn't known (`loop-<readyAt>`, `/api/wait`):
         // there's no reply of that id to mark read.
         if (body.messageId.startsWith("loop-")) return send(200, { ok: true, skipped: true });
         replyWalkHeard(deps.store, body.id, body.messageId);
         const conversationId = typeof body.conversationId === "string" && CONVERSATION_ID.test(body.conversationId) ? body.conversationId : null;
+        if (body.through === true) {
+          const taken = await markThrough(deps, body.id, [body.messageId], conversationId);
+          return taken ? send(200, { ok: true }) : send(409, { error: "no such reply to mark read" });
+        }
         const r = await markRead(deps, body.id, body.messageId, conversationId);
         return send("error" in r ? 409 : 200, r);
       }
@@ -4332,7 +4470,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         return send(200, { usedSeconds: deps.store.usedSeconds().get(used[1]) ?? 0 });
       }
       if (req.method === "GET" && url.pathname === "/api/state") {
-        look();
+        await lookHome();
         const view = deps.briefing.view(await deps.adapter.list().catch(() => undefined));
         const slim = url.searchParams.get("slim") === "1";
         if (slim) {
@@ -4376,6 +4514,14 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       closeStaged();
       stops++;
       active?.session.close({ kind: "replaced" });
+    },
+    closeDevice: (deviceId) => {
+      if (attaching?.deviceId === deviceId) deps.hangups.close(attaching.sessionId);
+      if (stagedSession?.deviceId === deviceId) closeStaged();
+      if (active?.deviceId === deviceId) {
+        active.session.close({ kind: "ended_by_staff" });
+        deps.proposals.revokeCall(active.conversationId);
+      }
     },
     // A watch made by hand opens a conversation of its own (`watch-…`) with nothing said in it yet: answering its call
     // carries on this world too (a demo's, stage 5), not a fresh one.
@@ -4441,9 +4587,14 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
     return next;
   };
 
+  function closeDevice(deviceId: string) {
+    real.closeDevice(deviceId);
+    world?.api.closeDevice(deviceId);
+  }
+
   /** Every request: through `node:http` on Lattice (`startServer`), from the Worker in the cloud. */
-  async function handle(req: Request, cloud?: CloudTiming): Promise<Response> {
-    const timing = { ...cloud, arrival: performance.now() };
+  async function handle(req: Request, requestContext?: RequestContext): Promise<Response> {
+    const timing = { ...requestContext, arrival: performance.now() };
     const url = new URL(req.url);
     const h = headed(req);
     try {
@@ -4551,6 +4702,11 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       real.closeActive();
       return await target.handle(req, url, timing, body);
     } catch (e) {
+      if (e instanceof DeviceRevoked && timing.device) {
+        // The credential can also expire after the session starts, just before the phone gets its answer.
+        closeDevice(timing.device.id);
+        return send(401, { error: "Sign in again to make a call." });
+      }
       deps.log(`http ${req.method} ${url.pathname}: ${describe(e)}`);
       deps.analytics?.exception("server", e, { route: url.pathname.replace(/\/[\w-]{8,}(?=\/|$)/g, "/:id"), ...(wantsDemo(cfg, h) ? { mode: "demo" } : {}) });
       return send(500, { error: "Something went wrong. Try again." });
@@ -4573,6 +4729,7 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       real.closeActive();
       world?.api.closeActive();
     },
+    closeDevice,
     close: async () => {
       await Promise.all([real.close(), world?.api.close()]);
       await world?.deps.close();

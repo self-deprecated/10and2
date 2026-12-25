@@ -7,7 +7,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { nodeSql, type SqlDb } from "./sql.ts";
 import type { LaterCard } from "./later-lines.ts";
-import { readReplyPrompt, type FirstAsk, type LaunchProfile, type ReplyPrompt, type ReplyRef } from "./adapter.ts";
+import { readReplyPrompt, type FirstAsk, type ItemStatus, type LaunchProfile, type ReplyPrompt, type ReplyRef } from "./adapter.ts";
 import { askText, cleanPurpose } from "./purposes.ts";
 import type { Segment } from "./reading.ts";
 import type { Wait } from "./waits.ts";
@@ -17,6 +17,7 @@ import { reasonText, type EndReason } from "./voice/endReason.ts";
 import type { CostRow } from "./spend.ts";
 import { parseBatch, type DictateBatch } from "./dictate-items.ts";
 import { markCardTold, parseDecisionWalk, type DecisionWalk, type MemberSnap } from "./decisions.ts";
+import type { CallLanguage } from "./voice/language.ts";
 import { fromLegacyRundown, markChunkTold, markTold, parseReplyWalk, parseWalk, WALK_KEPT_MS, type ReplyWalk, type Walk } from "./walk.ts";
 export type { Walk, WalkScope } from "./walk.ts";
 import { cleanTodoNote, cleanTodoProject, cleanTodoQuote, cleanTodoTitle, newTodoChangeId, newTodoId, parseTodoKind, TODO_DELETED_KEPT_MS, type TodoChange, type TodoChangeAction, type TodoDoneVia, type TodoItem, type TodoKind } from "./todos.ts";
@@ -54,6 +55,9 @@ export type Card = {
   classifiedAt: string;
   /** The reply the card was read from, if the system says which. */
   reply?: CardReply | null;
+  /** How its thread stood when the card was made, and whether its work system held a prompt open: the card may tell that
+   * prompt, in its summary alone too. Null on a card from before this was kept (25 December), until its thread is read. */
+  madeOf?: { status: ItemStatus; held: boolean } | null;
 };
 /** A reply, and the item's `updatedAt` when it was read: what marking it read in the system sends (`markRead`). */
 export type CardReply = ReplyRef & { watermark: string };
@@ -93,7 +97,7 @@ export type Proposal = {
    * `confirm`: how the user must agree to it (proposals.ts `Level`); none (a proposal made before levels): the readback
    * heard, then a yes.
    */
-  fields: { message?: string; until?: string; /** The zone `until` was read in (stage 3.8): its lines say it there. */ tz?: string; draftId?: string; /** A Point by Point walkthrough whose bundled answers this sends (deleted once sent). */ walkId?: string; placeId?: string; place?: string; title?: string; profile?: LaunchProfile; model?: { id: string; name: string; said: boolean; provider?: string; /** The user named its provider. */ named?: boolean }; itemId?: string; target?: string; keptId?: string; /** Drafts' Send of several kept replies as one message (`/api/reply` with `parts`): each, claimed in its dictated batch before it goes (`claimBatchItem`). */ keptIds?: string[]; /** A tap on a question's own option (a notification's button): sent only while the thread asks it. */ questionId?: string; confirm?: "none" | "yes" | "readback" | "tap"; /** Carried out by the brain on the user's spoken yes (`VoiceSession.yesHeard`). */ heardYes?: boolean; /** When `yesHeard` began carrying out the proposal (ms). */ heardYesAt?: number; /** The user's first answer to its readback was a yes or a keep (`VoiceSession.answered`). */ answered?: boolean; /** Stage 4b: set up for later, due then (ms), its readback's time read in `tz`. */ at?: number; /** Its card in Call mode (later-lines.ts `LaterCard`). */ card?: LaterCard; /** Commands that wait: a message for a thread holding a command, which stops it (its readback said so). */ held?: { matched: string; questionId: string }; /** Fable's 4-K: a write from a reply's notification (a quick reply, Reply…), the reach-out of the reply it answers: sent only while that reply is still the thread's latest. */ afterReply?: string; /** How the user agreed to a send (the Timeline's "how each send was approved"): a spoken yes, Send tapped, Face ID, or from a notification on the lock screen. */ approved?: Approved; /** Sent from a notification (`via: lock_screen`): an answer's button, a quick reply, Reply…, Send now. */ noted?: true; /** Not sent because its computer was offline (carryOut's refusal). */ offline?: true;
+  fields: { message?: string; until?: string; /** Read back in this language (voice/language.ts), and its yes checked in it; none, English. */ language?: CallLanguage; /** The zone `until` was read in (stage 3.8): its lines say it there. */ tz?: string; draftId?: string; /** A Point by Point walkthrough whose bundled answers this sends (deleted once sent). */ walkId?: string; placeId?: string; place?: string; title?: string; profile?: LaunchProfile; model?: { id: string; name: string; said: boolean; provider?: string; /** The user named its provider. */ named?: boolean }; itemId?: string; target?: string; keptId?: string; /** Drafts' Send of several kept replies as one message (`/api/reply` with `parts`): each, claimed in its dictated batch before it goes (`claimBatchItem`). */ keptIds?: string[]; /** A tap on a question's own option (a notification's button): sent only while the thread asks it. */ questionId?: string; confirm?: "none" | "yes" | "readback" | "tap"; /** Carried out by the brain on the user's spoken yes (`VoiceSession.yesHeard`). */ heardYes?: boolean; /** When `yesHeard` began carrying out the proposal (ms). */ heardYesAt?: number; /** The user's first answer to its readback was a yes or a keep (`VoiceSession.answered`). */ answered?: boolean; /** Stage 4b: set up for later, due then (ms), its readback's time read in `tz`. */ at?: number; /** Its card in Call mode (later-lines.ts `LaterCard`). */ card?: LaterCard; /** Commands that wait: a message for a thread holding a command, which stops it (its readback said so). */ held?: { matched: string; questionId: string }; /** Fable's 4-K: a write from a reply's notification (a quick reply, Reply…), the reach-out of the reply it answers: sent only while that reply is still the thread's latest. */ afterReply?: string; /** How the user agreed to a send (the Timeline's "how each send was approved"): a spoken yes, Send tapped, Face ID, or from a notification on the lock screen. */ approved?: Approved; /** Sent from a notification (`via: lock_screen`): an answer's button, a quick reply, Reply…, Send now. */ noted?: true; /** Not sent because its computer was offline (carryOut's refusal). */ offline?: true;
     /** The caller's turn used by the last attempt. A second handoff cannot reuse that same yes. */
     attemptTurn?: number;
     /** End of the speech the caller answered, so a retry checks the next question. */
@@ -161,7 +165,7 @@ export type LoopHandoff = {
 
 /**
  * What a conversation hung up to hand the phone (`/api/wait`): a thread's name, and which reply to read out
- * (`read_aloud`), which thread to dictate a reply to (`dictate`), or Hold (`hold`), optionally in a Ping-Pong `loop`.
+ * (`read_aloud`), which thread to dictate a reply to (`dictate`), or Hold (`hold`), optionally in a Walkie-Talkie `loop`.
  */
 export type Handoff =
   | { handle: string; reply: { itemId: string; messageId: string }; loop?: LoopHandoff }
@@ -262,6 +266,10 @@ CREATE TABLE IF NOT EXISTS todo_changes (
   title TEXT NOT NULL, kind TEXT NOT NULL, thread_id TEXT, thread_name TEXT,
   before_json TEXT, after_json TEXT, request_key TEXT UNIQUE, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS todo_changes_by_conv ON todo_changes (conversation_id, at ASC);
+CREATE INDEX IF NOT EXISTS proposals_by_conversation ON proposals (conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS operations_by_proposal ON operations (proposal_id, at);
+CREATE INDEX IF NOT EXISTS sessions_by_conversation ON sessions (conversation_id, started_at);
+CREATE INDEX IF NOT EXISTS heard_by_item ON heard (item_id, run_at);
 `;
 
 /** How long what's kept for a thread's purpose outlasts the thread on the list (`Store.forgetPurposes`). */
@@ -313,6 +321,7 @@ export class Store {
     if (!(this.db.prepare("PRAGMA table_info(cards)").all() as any[]).some((c) => c.name === "reply")) this.db.exec("ALTER TABLE cards ADD COLUMN reply TEXT");
     // The answers a card offers to tap (the look, 12 November): a card read before has none until its thread reports again.
     if (!(this.db.prepare("PRAGMA table_info(cards)").all() as any[]).some((c) => c.name === "answers")) this.db.exec("ALTER TABLE cards ADD COLUMN answers TEXT");
+    if (!(this.db.prepare("PRAGMA table_info(cards)").all() as any[]).some((c) => c.name === "made_of")) this.db.exec("ALTER TABLE cards ADD COLUMN made_of TEXT");
     // Sessions used to count as over once the brain stopped using them. Now one is over only when OpenAI says so
     // (`closed_at`); a session that reported its billed seconds got OpenAI's session.closed, so that counts.
     const sessionCols = (this.db.prepare("PRAGMA table_info(sessions)").all() as any[]).map((c) => c.name);
@@ -328,6 +337,9 @@ export class Store {
     if (!(this.db.prepare("PRAGMA table_info(sessions)").all() as any[]).some((c) => c.name === "resume")) this.db.exec("ALTER TABLE sessions ADD COLUMN resume TEXT");
     // What the phone showed of each call as it ended (callview.ts `final`): the call's record in History.
     if (!(this.db.prepare("PRAGMA table_info(sessions)").all() as any[]).some((c) => c.name === "view")) this.db.exec("ALTER TABLE sessions ADD COLUMN view TEXT");
+    // The few sessions not confirmed over (`unclosedSessions`, asked at every request in the cloud). Here, not in SCHEMA:
+    // an older table has no `closed_at` until the migration above.
+    this.db.exec("CREATE INDEX IF NOT EXISTS sessions_unclosed ON sessions (started_at) WHERE closed_at IS NULL");
     // What Driver said that didn't happen, with its correction (`correctLastTurn`).
     if (!(this.db.prepare("PRAGMA table_info(turns)").all() as any[]).some((c) => c.name === "corrected")) this.db.exec("ALTER TABLE turns ADD COLUMN corrected TEXT");
     // 24 November: conversation-scoped `rundowns` moved to per-user `walks` with an explicit cursor (docs/launch/walk.md).
@@ -347,20 +359,17 @@ export class Store {
       itemId: r.item_id, contentKey: r.content_key, state: r.state,
       summary: r.summary, ask: r.ask, suggested: r.suggested, classifiedAt: r.classified_at,
       reply: r.reply ? JSON.parse(r.reply) : null, answers: r.answers ? JSON.parse(r.answers) : [],
+      madeOf: r.made_of ? JSON.parse(r.made_of) : null,
     }));
   }
   putCard(c: Card) {
     this.db.prepare(
-      `INSERT INTO cards (item_id, content_key, state, summary, ask, suggested, classified_at, reply, answers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO cards (item_id, content_key, state, summary, ask, suggested, classified_at, reply, answers, made_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(item_id) DO UPDATE SET
        content_key=excluded.content_key, state=excluded.state, summary=excluded.summary,
-       ask=excluded.ask, suggested=excluded.suggested, classified_at=excluded.classified_at, reply=excluded.reply, answers=excluded.answers`,
+       ask=excluded.ask, suggested=excluded.suggested, classified_at=excluded.classified_at, reply=excluded.reply, answers=excluded.answers, made_of=excluded.made_of`,
     ).run(c.itemId, c.contentKey, c.state, c.summary, c.ask, c.suggested, c.classifiedAt, c.reply ? JSON.stringify(c.reply) : null,
-      c.answers?.length ? JSON.stringify(c.answers) : null);
-  }
-  /** The same report from a later read: only which reply it is, and the watermark, move on. */
-  setCardReply(itemId: string, reply: CardReply | null) {
-    this.db.prepare("UPDATE cards SET reply = ? WHERE item_id = ?").run(reply ? JSON.stringify(reply) : null, itemId);
+      c.answers?.length ? JSON.stringify(c.answers) : null, c.madeOf ? JSON.stringify(c.madeOf) : null);
   }
   deleteCard(itemId: string) {
     this.db.prepare("DELETE FROM cards WHERE item_id = ?").run(itemId);
@@ -446,11 +455,14 @@ export class Store {
 
   /** A conversation's sessions, oldest first, with how each ended. */
   sessionsOf(conversationId: string): { id: string; startedAt: number; endedAt: number | null; endReason: string | null }[] {
-    return (this.db.prepare("SELECT id, started_at, ended_at, end_reason FROM sessions WHERE conversation_id = ? ORDER BY started_at").all(conversationId) as any[])
+    return (this.db.prepare("SELECT id, started_at, ended_at, end_reason FROM sessions WHERE conversation_id = ? ORDER BY started_at, rowid").all(conversationId) as any[])
       .map((r) => ({ id: r.id, startedAt: r.started_at, endedAt: r.ended_at ?? null, endReason: r.end_reason ?? null }));
   }
 
-  /** Newest first, with a title from the user's first words and how many changes went through. */
+  /**
+   * Newest first, with a title from the user's first words and how many changes went through. The limit comes first, so
+   * the title and counts are looked up only for the conversations given.
+   */
   conversations(limit: number): ConversationSummary[] {
     return (
       this.db
@@ -459,8 +471,9 @@ export class Store {
              (SELECT text FROM turns WHERE conversation_id = c.id AND role = 'user' ORDER BY id LIMIT 1) AS first_words,
              (SELECT COUNT(*) FROM turns WHERE conversation_id = c.id) AS turns,
              (SELECT COUNT(*) FROM proposals WHERE conversation_id = c.id AND state IN ('executed', 'partial')) AS changes
-           FROM conversations c WHERE EXISTS (SELECT 1 FROM turns WHERE conversation_id = c.id)
-           ORDER BY c.last_active DESC LIMIT ?`,
+           FROM (SELECT rowid AS made, * FROM conversations v WHERE EXISTS (SELECT 1 FROM turns WHERE conversation_id = v.id)
+             ORDER BY last_active DESC, made LIMIT ?) c
+           ORDER BY c.last_active DESC, c.made`,
         )
         .all(limit) as any[]
     ).map((r) => ({ id: r.id, startedAt: r.created_at, lastActive: r.last_active, title: r.first_words ?? "", turns: r.turns, changes: r.changes }));
@@ -527,13 +540,13 @@ export class Store {
     return r ? rowToProposal(r) : null;
   }
   openProposals(conversationId: string): Proposal[] {
-    return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? AND state = 'proposed' ORDER BY created_at").all(conversationId) as any[]).map(rowToProposal);
+    return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? AND state = 'proposed' ORDER BY created_at, rowid").all(conversationId) as any[]).map(rowToProposal);
   }
   allOpenProposals(): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals WHERE state = 'proposed'").all() as any[]).map(rowToProposal);
   }
   proposalsFor(conversationId: string): Proposal[] {
-    return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? ORDER BY created_at").all(conversationId) as any[]).map(rowToProposal);
+    return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? ORDER BY created_at, rowid").all(conversationId) as any[]).map(rowToProposal);
   }
   /**
    * What was done while this conversation went on, oldest first: its proposals, and the user's taps on the phone since it
@@ -543,7 +556,7 @@ export class Store {
   changesIn(conversationId: string): Proposal[] {
     const since = this.conversation(conversationId)?.startedAt;
     if (since === undefined) return this.proposalsFor(conversationId);
-    return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? OR (conversation_id = ? AND created_at >= ?) ORDER BY created_at")
+    return (this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? OR (conversation_id = ? AND created_at >= ?) ORDER BY created_at, rowid")
       .all(conversationId, TAP, since) as any[]).map(rowToProposal);
   }
   /** Every proposal to send a dictated reply, oldest first. */
@@ -797,6 +810,8 @@ export class Store {
   starTimes(): Map<string, number> {
     return new Map((this.db.prepare("SELECT item_id, at FROM stars").all() as any[]).map((r) => [r.item_id, r.at]));
   }
+  /** The user heard a reply (`markSeen`), however: the engine's news of it is told (engine.ts `replyHeard`), with the mark or not at all. */
+  onSeen: (itemId: string, seen: Seen) => void = () => {};
   /** Each starred thread, with the last reply and question the user heard. */
   starsSeen(): Map<string, Seen> {
     return new Map((this.db.prepare("SELECT item_id, seen_run_at, seen_question FROM stars").all() as any[]).map((r) => [r.item_id, { runAt: r.seen_run_at, question: r.seen_question }]));
@@ -807,6 +822,12 @@ export class Store {
    * Without a conversation (a reply read out on its own), only the star's.
    */
   markSeen(itemId: string, seen: Seen, conversationId: string | null, now = Date.now()) {
+    this.db.transaction(() => {
+      this.seen(itemId, seen, conversationId, now);
+      this.onSeen(itemId, seen);
+    });
+  }
+  private seen(itemId: string, seen: Seen, conversationId: string | null, now: number) {
     this.db.prepare("UPDATE stars SET seen_run_at = MAX(seen_run_at, ?), seen_question = COALESCE(?, seen_question) WHERE item_id = ?").run(seen.runAt, seen.question, itemId);
     if (conversationId === null) return;
     this.db
@@ -851,12 +872,13 @@ export class Store {
   }
   /**
    * The latest summary of each thread the user has heard: as marked here, or as any conversation told the thread's news
-   * (`heard`, by when the run it told finished), whichever is later.
+   * (`heard`, by when the run it told finished; only threads with a card, the ones a briefing lists), whichever is later.
    */
   briefedAll(): Map<string, Briefed> {
     const out = new Map<string, Briefed>();
     for (const r of this.db.prepare("SELECT item_id, reply_at, content_key FROM briefed").all() as any[]) out.set(r.item_id, { replyAt: r.reply_at, contentKey: r.content_key });
-    for (const r of this.db.prepare("SELECT item_id, MAX(run_at) AS run_at FROM heard GROUP BY item_id").all() as any[]) {
+    for (const r of this.db.prepare("SELECT item_id, (SELECT MAX(run_at) FROM heard WHERE item_id = c.item_id) AS run_at FROM cards c").all() as any[]) {
+      if (r.run_at === null) continue;
       const b = out.get(r.item_id);
       if (!b) out.set(r.item_id, { replyAt: r.run_at, contentKey: null });
       else if (r.run_at > b.replyAt) b.replyAt = r.run_at;
@@ -864,9 +886,9 @@ export class Store {
     return out;
   }
 
-  // --- reads: the latest reply of each item the user has heard read out in full ---
+  // --- reads: the latest reply of each item the user has heard or answered ---
   /**
-   * The user heard `reply` in full. Only ever moves forward: an older reply heard again changes nothing. A newer one,
+   * The user heard or answered `reply`. Only ever moves forward: an older reply heard again changes nothing. A newer one,
    * or the same one with a later watermark (the thread's state when it was heard), is to be marked read in the system
    * too (`pendingVisits`).
    */
@@ -885,19 +907,19 @@ export class Store {
     this.db.prepare("UPDATE reads SET read_at = MAX(read_at, ?) WHERE item_id = ?").run(now, itemId);
     return false;
   }
-  /** When the user last heard one of the item's replies in full here. */
+  /** When the user last heard or answered one of the item's replies here. */
   readAt(itemId: string): number | null {
     return (this.db.prepare("SELECT read_at FROM reads WHERE item_id = ?").get(itemId) as any)?.read_at ?? null;
   }
-  /** The items whose latest reply the user last heard in full between `from` and `to`. */
+  /** The items the user last heard or answered between `from` and `to`. */
   readsBetween(from: number, to: number): string[] {
     return (this.db.prepare("SELECT item_id FROM reads WHERE read_at >= ? AND read_at <= ?").all(from, to) as any[]).map((r) => r.item_id);
   }
-  /** When the latest reply each item's user heard in full finished. */
+  /** When the latest reply the user heard or answered in each item finished. */
   reads(): Map<string, string> {
     return new Map((this.db.prepare("SELECT item_id, reply_at FROM reads").all() as any[]).map((r) => [r.item_id, r.reply_at]));
   }
-  /** Replies heard in full that the system hasn't been told about yet. */
+  /** Replies heard or answered that the system hasn't been told about yet. */
   pendingVisits(): { itemId: string; runId: string | null; messageId: string; watermark: string }[] {
     return (this.db.prepare("SELECT item_id, run_id, message_id, watermark FROM reads WHERE visit_pending = 1").all() as any[])
       .map((r) => ({ itemId: r.item_id, runId: r.run_id, messageId: r.message_id, watermark: r.watermark }));
@@ -1059,7 +1081,7 @@ export class Store {
   }
   /** What conversation `conversationId`'s latest session was made with (`saveResume`), or null. */
   lastResume(conversationId: string): any {
-    const r = this.db.prepare("SELECT resume FROM sessions WHERE conversation_id = ? AND resume IS NOT NULL ORDER BY started_at DESC LIMIT 1").get(conversationId) as any;
+    const r = this.db.prepare("SELECT resume FROM sessions WHERE conversation_id = ? AND resume IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1").get(conversationId) as any;
     return r ? JSON.parse(r.resume) : null;
   }
   /** What the phone showed of session `id`'s call as it ended (its agenda and receipts). */
@@ -1071,7 +1093,7 @@ export class Store {
    * rollover, a reconnect) keeps one record, kept again as each of its sessions ends.
    */
   callView<T>(conversationId: string): T | null {
-    const r = this.db.prepare("SELECT view FROM sessions WHERE conversation_id = ? AND view IS NOT NULL ORDER BY started_at DESC LIMIT 1").get(conversationId) as any;
+    const r = this.db.prepare("SELECT view FROM sessions WHERE conversation_id = ? AND view IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1").get(conversationId) as any;
     return r ? JSON.parse(r.view) : null;
   }
   /** Sessions the brain never ended, started since `since`, that it can take back: each with its settings. */
@@ -1142,6 +1164,10 @@ export class Store {
   }
 
   // --- the engine (engine.ts, docs/launch/engine.md §3): facts' identities, rules, reach-outs and deliveries ---
+  /** Every thread's observation, by thread. */
+  observations(): Map<string, string> {
+    return new Map((this.db.prepare("SELECT item_id, obs FROM observations").all() as any[]).map((r) => [r.item_id, r.obs]));
+  }
   /** Each thread's observation (observations.ts), as JSON; null for none. */
   observation(itemId: string): string | null {
     return (this.db.prepare("SELECT obs FROM observations WHERE item_id = ?").get(itemId) as any)?.obs ?? null;
@@ -1221,11 +1247,15 @@ export class Store {
   }
   /**
    * A delivery's first write, before its push (§3's attempt): false when one was ever written for this fact and channel,
-   * which the primary key refuses, so a channel is tried at most once per fact.
+   * which the primary key refuses, so a channel is tried at most once per fact (but for a missed call's: `redeliver`).
    */
   attemptDelivery(d: Delivery): boolean {
     const r = this.db.prepare("INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, ?, ?, ?, ?)").run(d.key, d.channel, d.state, d.at, d.acceptedAt ?? null, d.missedAt ?? null, d.callback ?? null);
     return Number(r.changes) > 0;
+  }
+  /** A delivery made again on a channel that had one before (a call missed after its news was notified): now, in its place. */
+  redeliver(d: Delivery) {
+    this.db.prepare("INSERT OR REPLACE INTO deliveries VALUES (?, ?, ?, ?, ?, ?, ?)").run(d.key, d.channel, d.state, d.at, d.acceptedAt ?? null, d.missedAt ?? null, d.callback ?? null);
   }
   /** A claim (`attemptDelivery`) whose push got no answer that counts: it goes, so the next attempt claims again. */
   unclaimDelivery(key: string, channel: Delivery["channel"]) {

@@ -3,7 +3,7 @@
 // brain keeps already: each thread's card (its latest reply), the conversations, their carried-out changes, and the
 // taps (`TAP`). A thread's page is the same stream narrowed to it, with every one of its replies. From the engine's
 // stage 3.9, Away's lines too: when it was turned on, until when, and how it ended (away.ts).
-import { aged, ASKS, isNew, staleAfterDays } from "./briefing.ts";
+import { ASKS, isNew } from "./briefing.ts";
 import { awayLines, awayLog } from "./away.ts";
 import { laterTimeline } from "./later.ts";
 import { VIA_SAID } from "./later-lines.ts";
@@ -109,16 +109,16 @@ export async function timeline(deps: ReadDeps, q: TimelineQuery): Promise<{ item
     // Opened in the system since the last refresh: the live list's visits, as the Inbox reads them (`newReplies`).
     const visited = new Map((await deps.adapter.list().catch(() => [...items.values()])).map((i) => [i.id, i.visitedAt]));
     const cards = new Map(store.cards().map((c) => [c.itemId, c]));
+    // As Home tells them: a question its thread has moved on from isn't asked, nor told in the summary.
+    const shown = new Map(briefing.view().cards.map((c) => [c.itemId, c]));
     // The stream has each briefed thread's latest reply, with its card; a thread's page has all its replies, whatever
     // its state, the earlier ones saying how they begin (as the reply picker does).
     const threads = q.thread === null ? [...cards.keys()] : [q.thread];
     // A question asks only while it counts on Home: one gone stale with age (the account's setting) has no ask here
     // either, so it gets no dot and no answers to tap.
-    const staleAfter = staleAfterDays(store);
-    const now = Date.now();
     for (const id of threads) {
       const i = items.get(id);
-      const card = cards.get(id);
+      const card = cards.get(id), told = shown.get(id);
       if (!i || !wanted(threadOf(id))) continue;
       const all = q.thread === null ? [] : await pastReplies(deps, id).catch(() => []);
       const refs = all.length ? all.map((r) => ({ messageId: r.messageId, at: r.finishedAt, firstSentence: r.firstSentence })) : card?.reply ? [{ ...card.reply, firstSentence: "" }] : [];
@@ -126,7 +126,7 @@ export async function timeline(deps: ReadDeps, q: TimelineQuery): Promise<{ item
         const latest = card?.reply?.messageId === r.messageId;
         out.push({
           kind: "reply", id: `reply:${id}:${r.messageId}`, at: Date.parse(r.at), thread: threadOf(id), messageId: r.messageId,
-          ask: latest && ASKS.has(aged(card!, i, null, now, staleAfter).state) ? card!.ask : null, summary: latest ? card!.summary : r.firstSentence || null,
+          ask: latest && told && ASKS.has(told.state) ? told.ask : null, summary: latest ? told?.summary ?? null : r.firstSentence || null,
           // Every reply the user hasn't heard, not only the newest: hearing that one marks the rest heard too.
           unread: isNew({ runId: null, messageId: r.messageId, at: r.at }, reads.get(id), visited.has(id) ? visited.get(id) : i.visitedAt),
         });

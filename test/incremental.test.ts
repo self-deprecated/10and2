@@ -107,6 +107,33 @@ test("a trusted worktree and a separate adapter's policy can't grant icon access
   }
 });
 
+test("T3's own picture for a project goes once, again only when it's changed, and never when it's only repeated", async (t) => {
+  const { local, shell } = fixture(t, [thread("one"), thread("two"), thread("home", { projectId: "q" })]);
+  const at = (over: object) => ({ kind: "project.updated", project: { ...projects[0], workspaceRoot: "/no/such/work", ...over } });
+  shell(at({ projectIcon: { kind: "emoji", emoji: "🏁" } }));
+  const sent = new Sent();
+  const first = sent.read(await view(local), null);
+  const [key] = Object.keys(first.icons ?? {});
+  assert.deepEqual(first.icons, { [key!]: "text:🏁" });
+  assert.deepEqual(first.items.map((i) => i.icon), [key, key, undefined]);
+  // T3 repeats every project in a refresh, and threads change all the time: neither sends a picture again.
+  shell(at({ projectIcon: { kind: "emoji", emoji: "🏁" } }));
+  assert.equal(sent.changed(await view(local)).any, false);
+  shell({ kind: "thread.updated", thread: thread("one", { updatedAt: time(5) }) });
+  const moved = sent.read(await view(local), sent.rev);
+  assert.deepEqual([moved.items.map((i) => i.id), moved.icons], [["one"], undefined]);
+  // Another choice changes that project's rows only, and goes once.
+  shell(at({ projectIcon: { kind: "monogram", text: "Wk", color: "sky" } }));
+  const next = await view(local);
+  assert.equal(sent.changed(next).any, true);
+  const read = sent.read(next, sent.rev);
+  assert.deepEqual([read.items.map((i) => i.id), Object.values(read.icons ?? {})], [["one", "two"], ["text:Wk"]]);
+  // A symbol can't be sent; with no picture in the repository there's none.
+  shell(at({ projectIcon: { kind: "lucide", name: "rocket", color: "sky" } }));
+  const none = sent.read(await view(local), sent.rev);
+  assert.deepEqual([none.items.map((i) => i.icon), none.icons], [[undefined, undefined], undefined]);
+});
+
 test("idle and sparse reads share immutable rows, including when a second adapter makes fresh copies", async (t) => {
   const threads = Array.from({ length: 300 }, (_, i) => thread(String(i)));
   const { adapter, update, shell } = fixture(t, threads);
@@ -409,9 +436,12 @@ test("project activity and refusals follow timestamp-only updates, moves, remova
   assert.deepEqual(Object.keys(local.refusals()).sort(), ["a", "b"]);
   update({ ...b, updatedAt: time(2) });
   assert.equal(sent.changed(await view(local)).any, false);
+  // The project's latest activity moved, but by too little to wake the brain for.
   update({ ...b, updatedAt: time(20) });
+  assert.equal(sent.changed(await view(local)).any, false);
+  update({ ...b, updatedAt: time(610) });
   assert.equal(sent.changed(await view(local)).any, true);
-  assert.deepEqual(sent.read(await view(local), sent.rev).items.map((i) => i.updatedAt), [time(20)]);
+  assert.deepEqual(sent.read(await view(local), sent.rev).items.map((i) => i.updatedAt), [time(610)]);
   const active = () => local.places().map((p) => p.activeAt);
   update({ ...b, updatedAt: time(1) });
   assert.deepEqual(active(), [time(10), null]);

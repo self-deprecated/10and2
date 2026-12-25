@@ -402,6 +402,14 @@ export class Signals {
     });
   }
 
+  get listening() { return this.server?.listening === true; }
+
+  private started(server: Server) {
+    this.server = server;
+    // Managed machines can receive their first work read before the CLI socket opens.
+    for (const fn of this.listeners) fn();
+  }
+
   /** Starts listening on `cli.sock` (Unix) or random `cli.pipe` + mutual HMAC-nonce secret (Windows). */
   async start(): Promise<string> {
     if (this.server && this.socketPath) return this.socketPath;
@@ -415,7 +423,7 @@ export class Signals {
       mkdirSync(stateDirectory(), { recursive: true, mode: 0o700 });
       this.pipeFilePath = join(stateDirectory(), "cli.pipe");
       writeFileSync(this.pipeFilePath, `${pipe}\n${secret}\n`, { mode: 0o600 });
-      this.server = srv;
+      this.started(srv);
       return pipe;
     }
     const target = this.deps.socketPath ?? cliSocket()?.path ?? join(stateDirectory(), "cli.sock");
@@ -433,7 +441,7 @@ export class Signals {
     await new Promise<void>((res, rej) => { srv.once("error", rej); srv.listen(target, () => res()); });
     if (file) chmodSync(target, 0o600);
     this.socketPath = target;
-    this.server = srv;
+    this.started(srv);
     return target;
   }
 

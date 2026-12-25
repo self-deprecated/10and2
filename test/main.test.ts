@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { maskedEmail, proof, randomHex } from "../src/util.ts";
 import { NODE, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 
@@ -241,6 +242,50 @@ test("status says what this computer may do for later, and lists what it holds, 
   assert.match(badFeat.stderr, /Unknown feature "nope"/);
 });
 
+test("features lists agent calls in a terminal too, and calls off never enables other messages", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "connector-calls-"));
+  t.after(() => removeDir(dir));
+  const config = join(dir, "config", "10and2"), path = join(config, "connector.json");
+  mkdirSync(config, { recursive: true });
+  const before = { brain: "ws://127.0.0.1:9/connector", projects: [], pollSeconds: 9, documents: "project" };
+  writeFileSync(path, JSON.stringify(before));
+  const env = { ...isolated(dir), NO_COLOR: "1" };
+  const run = (...args: string[]) => spawnSync(NODE, [main, ...args], { env, encoding: "utf8", timeout });
+  const calls = (...args: string[]) => run("features", "calls", ...args);
+  const saved = () => JSON.parse(readFileSync(path, "utf8"));
+  const tty = join(dir, "terminal.mjs");
+  writeFileSync(tty, 'for (const stream of [process.stdin, process.stdout]) Object.defineProperty(stream, "isTTY", {value:true});');
+  const result = spawnSync(NODE, ["--import", pathToFileURL(tty).href, main, "features"], { env, encoding: "utf8", timeout });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(stripVTControlCharacters(result.stdout), run("features", "list").stdout);
+  assert.match(result.stdout, /calls +on +Agent calls.*ask --call.*done --call/);
+  assert.match(result.stdout, /Settings → Calls → Ring Me Back/);
+  assert.match(run("help").stdout, /10and2 features calls/);
+  assert.match(calls().stdout, /reach +call/);
+  assert.doesNotMatch(calls("on").stdout, /restarted|next starts/);
+  assert.equal(readFileSync(path, "utf8"), JSON.stringify(before), "reading the default doesn't save or restart");
+  assert.match(calls("off").stdout, /Agent calls off locally/);
+  assert.deepEqual(saved(), { ...before, reach: "ask" });
+  assert.match(run("status").stdout, /Agent calls +off locally/);
+  for (const reach of ["ask", "notify", "off"]) {
+    assert.equal(run("features", "reach", reach).status, 0);
+    assert.match(calls("off").stdout, /calls +off/);
+    assert.deepEqual(saved(), { ...before, reach });
+  }
+  assert.notEqual(calls("yes").status, 0);
+  assert.equal(saved().reach, "off");
+  assert.match(calls("on").stdout, /Agent calls on locally/);
+  assert.deepEqual(saved(), { ...before, reach: "call" });
+});
+
+test("features and status distinguish a running limit or failed socket from saved call settings", { skip: WINDOWS }, (t) => {
+  const run = connectedComputer(t, { pid: process.pid, reach: "ask", cliReady: true, orgReachLimited: true });
+  assert.match(run("features").stdout, /calls +off[\s\S]*organization's policy[\s\S]*reach +call/);
+  assert.match(run("status").stdout, /Agent calls +off locally/);
+  const failed = connectedComputer(t, { pid: process.pid, reach: "call", cliReady: false });
+  assert.match(failed("features", "calls").stdout, /calls +unavailable/);
+});
+
 test("features poll shows, saves and resets this computer's interval without touching other choices", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "connector-poll-"));
   t.after(() => removeDir(dir));
@@ -275,6 +320,33 @@ test("features poll shows, saves and resets this computer's interval without tou
   assert.match(poll().stdout, /every 30 seconds \(default\)/);
   writeFileSync(path, JSON.stringify({ ...before, pollSeconds: -1 }));
   assert.equal(poll("default").status, 0, "can fix an invalid hand-edited interval");
+  assert.deepEqual(saved(), before);
+});
+
+test("features settled shows, sets and resets how far back settled threads go", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "connector-settled-"));
+  t.after(() => removeDir(dir));
+  const config = join(dir, "config", "10and2"), path = join(config, "connector.json");
+  mkdirSync(config, { recursive: true });
+  const before = { brain: "ws://127.0.0.1:9/connector", pollSeconds: 5 };
+  writeFileSync(path, JSON.stringify(before));
+  const run = (...args: string[]) => spawnSync(NODE, [main, ...args], { env: isolated(dir), encoding: "utf8", timeout: 10_000 * SLOW });
+  const settled = (...args: string[]) => run("features", "settled", ...args);
+  const saved = () => JSON.parse(readFileSync(path, "utf8"));
+  assert.match(settled().stdout, /open threads, and settled ones active in the last 14 days \(default\)/);
+  assert.equal(settled("30").status, 0);
+  assert.deepEqual(saved(), { ...before, settledDays: 30 });
+  assert.match(run("features", "list").stdout, /settled +active in the last 30 days/);
+  assert.match(run("status").stdout, /Settled +threads active in the last 30 days/);
+  for (const input of ["0", "1.5", "2w", "3651"]) {
+    const invalid = settled(input);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /whole number of days/);
+  }
+  assert.equal(settled("all").status, 0);
+  assert.deepEqual(saved(), { ...before, settledDays: "all" });
+  assert.match(settled().stdout, /however old/);
+  assert.equal(settled("default").status, 0);
   assert.deepEqual(saved(), before);
 });
 
@@ -376,6 +448,22 @@ test("uninstall removes 10and2's Copilot extension too, and turns off the experi
   assert.equal(existsSync(extension), false);
   assert.equal(JSON.parse(readFileSync(join(dir, "copilot", "settings.json"), "utf8")).experimental, false);
   assert.doesNotMatch(run("uninstall", "--yes").stdout, /Removed/, "nothing left to remove");
+});
+
+test("10and2 cursor adds its hook beside the user's own, and uninstall takes only that away", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "connector-cursor-hook-"));
+  t.after(() => removeDir(dir));
+  const cursor = join(dir, "cursor-data"), hooks = join(cursor, "hooks.json"), own = { version: 1, hooks: { stop: [{ command: "./mine.sh" }] } };
+  mkdirSync(cursor); writeFileSync(hooks, JSON.stringify(own));
+  const env = { ...isolated(dir), CURSOR_DATA_DIR: cursor };
+  const run = (...args: string[]) => spawnSync(process.execPath, [main, ...args], { env, encoding: "utf8", timeout: 10_000 * SLOW });
+  assert.match(run("cursor", "status").stdout, /isn't installed/);
+  assert.match(run("cursor", "install").stdout, /hook is installed/);
+  assert.equal(JSON.parse(readFileSync(hooks, "utf8")).hooks.stop.length, 2);
+  assert.match(run("uninstall", "--yes").stdout, /Removed its Cursor hook/);
+  assert.deepEqual(JSON.parse(readFileSync(hooks, "utf8")), own);
+  assert.equal(existsSync(join(cursor, "10and2")), false);
+  assert.notEqual(run("cursor", "nonsense").status, 0);
 });
 
 test("uninstall signs out of Lovable and v0 and deletes their OAuth tokens; setup error names Lovable and v0", (t) => {

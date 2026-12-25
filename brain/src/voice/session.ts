@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import type { Report } from "../adapter.ts";
 import { briefedMark, headTail, isWorkingNoReply, type Briefing, type BriefingView } from "../briefing.ts";
-import { keyWords, mentionsThread, nameKey, tellsAbout, UTTERANCE, withGroup } from "../handles.ts";
+import { heardIn, keyWords, mentions, mentionsThread, nameKey, tellsAbout, UTTERANCE, withGroup, withoutPlace, type Heard } from "../handles.ts";
 import { agrees, agreesToReadback, answersReadback, asksForKept, conflictsWithAction, DEFERRED_OR_CONDITIONAL, forLater, heard, keepable, KEPT, namesPlace, NOT_A_YES, notAYes, otherProjectNamed, plainKeptYes, READBACK_ALL, spokenWords, trackChange, type ConfirmLevels, type KeepReplies, type ToolResult, type UserTurn } from "../proposals.ts";
 import type { KeptReply, Proposal, ProposalTarget, Seen, Store } from "../store.ts";
 import { isNewThread, parseNewThread } from "../drafts.ts";
@@ -11,7 +11,7 @@ import { declinesDraft, draftOffer, matchingIntro, offeredIn, onlyDefersDraft, r
 import { knownMachines, machineSaid, saysNoProject, spokenPlaces, type NewThreadDefaults } from "../places.ts";
 import type { WatchedReplies } from "../updates.ts";
 import type { LiveConn, SessionConfig } from "./live.ts";
-import { asOf, backendInstructions, briefed, briefingBlock, frontendInstructions, keptNote, launchNote, todoNote, untagged, type CallBackHangUp, type NewThreadPrompt, type Recent, type ThreadNames } from "./prompts.ts";
+import { asOf, backendInstructions, briefed, briefingBlock, frontendInstructions, keptNote, launchNote, todoNote, untagged, type CallBackHangUp, type NewThreadPrompt, type Recent, type SpokenDetail, type ThreadNames } from "./prompts.ts";
 import { effectiveSkills, skillsNote } from "../skills.ts";
 import { dataText } from "../dictate-split.ts";
 import { advancesAfterAct, firewallOf, letsThrough, loadModes, markOffered, modesKey, modesNote, modesNow, noteHeld, spoken, type Held } from "../modes.ts";
@@ -24,6 +24,7 @@ import { ago, describe, realClock, type Clock, type Timer } from "../util.ts";
 import { asksOnlyToStop, asksToEndForCallBack, asksToHangUp, asksToStopThat, endsWithGoodbye, initialEndState, onlyGreets, step, type EndInput, type EndState } from "./endPolicy.ts";
 import { deliberate, reasonText, type EndReason } from "./endReason.ts";
 import { asksAboutFlag, asksToFlag, asksToFlagByTool, issueIn, noteIsTheirs, type Flags } from "../flags.ts";
+import { asksKeptIn, asWritten, claimsInLanguage, cutShort, heardAs, openingIn, saidAbout, spacedWords, type CallLanguage } from "./language.ts";
 import { fill, type Prompts } from "./sections.ts";
 import { checkFacts } from "../receipts.ts";
 import { median, type Calls } from "../calls.ts";
@@ -48,6 +49,9 @@ import { agreesToWatch, heardWatchQuestion, sameRequest, sameWatches, stopTogeth
 
 export { asksOnlyToStop, asksToEndForCallBack, asksToHangUp, asksToPause, endsWithGoodbye, onlyGreets } from "./endPolicy.ts";
 
+/** The rest of a word the voice spoke across comes within this. */
+const CUT_WORD_MS = 3000;
+
 /** What each conversation has said, across the sessions (bursts) it spans. */
 export class Conversations {
   private readonly spokenText = new Map<string, string>();
@@ -58,11 +62,23 @@ export class Conversations {
    * Driver said that didn't happen, and the correction (`correct`).
    */
   private readonly buffers = new Map<string, { role: "user" | "assistant"; text: string; atSpoken: number; at: number; corrected?: { said: string; note: string }[] }>();
+  /** The user's last turn, as it came, when it stopped in or at the end of a word: the rest may be on its way (`rejoin`). */
+  private readonly cut = new Map<string, { text: string; atSpoken: number; at: number; over: number }>();
+  /** The language each conversation's call is in, when it isn't English. */
+  private readonly languages = new Map<string, CallLanguage>();
   private readonly store: Store;
   private readonly now: () => number;
   constructor(store: Store, now: () => number = Date.now) {
     this.store = store;
     this.now = now;
+  }
+  /** The conversation's calls are in `language` from here on; undefined, English. */
+  speaks(id: string, language: CallLanguage | undefined) {
+    if (language) this.languages.set(id, language);
+    else this.languages.delete(id);
+  }
+  language(id: string): CallLanguage | undefined {
+    return this.languages.get(id);
   }
   /** Everything the assistant said aloud; the heard-readback gate reads this. */
   spoken(id: string): string {
@@ -74,7 +90,7 @@ export class Conversations {
     // A turn that is only a sound ("[sniff") isn't an answer: the one before it stands.
     const turns = this.userTurns.get(id) ?? [];
     const current = buf?.role === "user" && spokenWords(buf.text)
-      ? { text: this.corrected(buf), atSpoken: buf.atSpoken, turn: turns.length } : turns.at(-1);
+      ? { text: this.checked(id, buf), atSpoken: buf.atSpoken, turn: turns.length } : turns.at(-1);
     if (!current) return { text: "", atSpoken: 0 };
     return { ...current, previousAt: turns[(current.turn ?? 0) - 1]?.atSpoken };
   }
@@ -96,7 +112,7 @@ export class Conversations {
    */
   userSince(id: string, from: number): UserTurn[] {
     const buf = this.buffers.get(id);
-    const now = buf?.role === "user" && spokenWords(buf.text) ? [{ text: this.corrected(buf), atSpoken: buf.atSpoken }] : [];
+    const now = buf?.role === "user" && spokenWords(buf.text) ? [{ text: this.checked(id, buf), atSpoken: buf.atSpoken }] : [];
     return [...(this.userTurns.get(id) ?? []), ...now].filter((t) => t.atSpoken > from);
   }
   /** How many of the user's turns are over: where the next one, or the one under way, is in `userTurnsFrom`. */
@@ -110,13 +126,30 @@ export class Conversations {
    */
   userTurnsFrom(id: string, n: number): UserTurn[] {
     const buf = this.buffers.get(id);
-    const now = buf?.role === "user" && spokenWords(buf.text) ? [{ text: this.corrected(buf), atSpoken: buf.atSpoken }] : [];
+    const now = buf?.role === "user" && spokenWords(buf.text) ? [{ text: this.checked(id, buf), atSpoken: buf.atSpoken }] : [];
     return [...(this.userTurns.get(id) ?? []), ...now].slice(n);
   }
   /** The assistant's next words begin a new utterance: mark it in what was spoken (not in the stored transcript). */
   utteranceStarts(id: string) {
     const said = this.spoken(id);
     if (said && /\S$/.test(said)) this.spokenText.set(id, said + UTTERANCE);
+  }
+  /**
+   * In another language: `delta` is the rest of a word the voice spoke across ("Tak, wyś", "Świet…", "lij."), so the
+   * user's turn before it is under way again, to be judged whole (25 December). Returns that turn as it stood, else "".
+   * A new word comes with a space before it (every turn of the spike's calls did), except where a language is written without
+   * them; and never one in a capital.
+   */
+  rejoin(id: string, delta: string): string {
+    const cut = this.cut.get(id);
+    if (!cut || this.buffers.get(id)?.role === "user") return "";
+    this.cut.delete(id);
+    const language = this.language(id);
+    if (!language || !spacedWords(language) || !/^[\p{Ll}\p{Lo}\p{M}]/u.test(delta) || this.now() - cut.over >= CUT_WORD_MS) return "";
+    this.flush(id);
+    this.userTurns.get(id)?.pop();
+    this.buffers.set(id, { role: "user", text: cut.text, atSpoken: cut.atSpoken, at: cut.at });
+    return cut.text;
   }
   append(id: string, role: "user" | "assistant", delta: string) {
     const buf = this.buffers.get(id);
@@ -133,8 +166,10 @@ export class Conversations {
     const buf = this.buffers.get(id);
     if (buf?.role === "user" && spokenWords(buf.text)) {
       const turns = this.userTurns.get(id) ?? [];
-      turns.push({ text: this.corrected(buf), atSpoken: buf.atSpoken, turn: turns.length });
+      turns.push({ text: this.checked(id, buf), atSpoken: buf.atSpoken, turn: turns.length });
       this.userTurns.set(id, turns);
+      if (/[\p{L}\p{M}]$/u.test(buf.text)) this.cut.set(id, { text: buf.text, atSpoken: buf.atSpoken, at: buf.at, over: this.now() });
+      else this.cut.delete(id);
     }
     if (buf) this.store.addTurn(id, buf.role, this.corrected(buf), buf.at, buf.corrected);
     this.buffers.delete(id);
@@ -145,6 +180,10 @@ export class Conversations {
    */
   private corrected(buf: { role: "user" | "assistant"; text: string }): string {
     return buf.role === "user" ? vocabularyOf(this.store).correct(buf.text) : buf.text;
+  }
+  /** A turn as the checks of the user's words take it: in another language, `heardAs` (language.ts). The transcript keeps `corrected`. */
+  private checked(id: string, buf: { role: "user" | "assistant"; text: string }): string {
+    return heardAs(this.language(id), this.corrected(buf));
   }
   /**
    * Driver said `said`, which its record says didn't happen, and corrected it (`note`): the turn is kept as said, and
@@ -205,6 +244,12 @@ export type SessionOptions = {
   newThreadDefaults?: NewThreadDefaults;
   /** What happens to the call when the user asks to be called back (the phone's setting `callBackHangUp`); absent: "hang_up". */
   callBackHangUp?: CallBackHangUp;
+  /** How much technical detail a call speaks unasked (`spokenDetail`); absent: "gist". */
+  spokenDetail?: SpokenDetail;
+  /** The language the call is in; absent, English. */
+  language?: CallLanguage;
+  /** True when the call is on CarPlay / Android Auto: caps `exact` to `names` and uses parked wording. */
+  inCar?: boolean;
 };
 
 /** How many days back a call recalls earlier conversations: their changes, and the last drive. */
@@ -289,7 +334,8 @@ export type KeptDraft = { handle: string; parts: number; keptId?: string; words?
 export type OpeningNews = { items: { replies: CallbackReply[]; why: string; question: boolean; handle: string }[]; more: number; hello: string };
 export type Opening =
   | { kind: "new"; news?: OpeningNews }
-  | { kind: "resume" }
+  /** `lost`: the last session could answer nothing more (`EndReason`'s rollover), so Driver asks the user to say it again. */
+  | { kind: "resume"; lost?: true }
   | { kind: "continue" }
   | { kind: "rejoin"; news?: OpeningNews }
   /** `notified`: opened by Call back on a notification (server.ts `callBackOf`), not a wait's call-back: nothing was waited for. */
@@ -325,7 +371,8 @@ export function heldTold(opening: Opening): string[] {
  * session starts): a call-back, a return from a reading or a dictation, and a call the user started, new or rejoined,
  * unless speak-first is switched off in Ops (`speakFirstNew`). A call that waits for the user can seem dead: on
  * 3 November Apple's reviewer started a new call and neither side spoke for a minute, and on 16 November a rejoined
- * call did the same. A call carried on (`resume`) or reopened from History (`continue`) waits for the user.
+ * call did the same. A call carried on (`resume`, unless what the user said was `lost`: `resolveStartupPolicy`) or
+ * reopened from History (`continue`) waits for the user.
  */
 export function speaksFirst(kind: Opening["kind"], speakFirstNew = true, greeting?: Greeting): boolean {
   if (kind === "callback" || kind === "thread" || kind === "reading" || kind === "draft" || kind === "gishgallop") return true;
@@ -348,6 +395,7 @@ export type StartupPolicy = { speaks: boolean; note: boolean; news: "first" | "k
 export function resolveStartupPolicy(opening: Opening, opts: { speakFirstNew?: boolean; greeting?: Greeting; waitingForUser?: boolean }): StartupPolicy {
   const greeting = opts.greeting ?? "hello";
   const speaks = speaksFirst(opening.kind, opts.speakFirstNew ?? true, greeting);
+  if (opening.kind === "resume" && opening.lost) return { speaks: true, note: true, news: "none", waitForUser: false };
   if (opening.kind === "resume") return { speaks: false, note: true, news: "none", waitForUser: opts.waitingForUser === true };
   if (opening.kind === "gishgallop") return { speaks, note: true, news: "after", waitForUser: false };
   if (opening.kind !== "new" && opening.kind !== "rejoin") return { speaks, note: true, news: speaks ? "first" : "none", waitForUser: false };
@@ -459,7 +507,7 @@ export function openingNote(opening: Opening, changeList: string[], name: Name =
       return opening.news && announce ? fill("opening.hello.news", newsVars(opening.news, name)) : fill("opening.hello", {}, prompts) + kept;
     }
     case "resume":
-      return fill("opening.resume", { changes });
+      return fill(opening.lost ? "opening.resume.lost" : "opening.resume", { changes });
     case "continue":
       return fill("opening.continue", { changes }, prompts);
     case "rejoin": {
@@ -642,6 +690,7 @@ function readOut(read: ReadOut[], name: Name): string {
  * history, and the dictated reply waiting for the user's yes, which only it can confirm. `speaks`: as `openingNote`'s.
  */
 export function backendNote(opening: Opening, name: Name = (h) => h, speaks = speaksFirst(opening.kind)): string | null {
+  if (opening.kind === "resume" && opening.lost) return fill("backend-note.spoke-first");
   if (opening.kind === "rejoin" && speaks) return `${fill("backend-note.new-call")} ${fill("backend-note.spoke-first")}`;
   if (opening.kind === "rejoin" || opening.kind === "continue") return fill("backend-note.new-call");
   if (opening.kind === "reading" && opening.kept?.keptId) {
@@ -728,16 +777,16 @@ export function preload(briefing: Briefing, now: Date): { block: string; threads
     // What a change is told by (`tellBackend`): the thread's content and timestamps, never the ticking "N minutes ago".
     // Its live status, question and content key too: a thread just started can ask, fail or finish before any reply, and
     // the backend must hear that (Astra's review, 10 December).
-    const stable = [c.itemId, handle, group, running ? "1" : "0", c.status, c.state, c.ask ?? "", c.contentKey, c.starred ? "1" : "0", c.newer?.at ?? "", c.reply?.at ?? ""].join("\x1f");
-    const part = { name: `"${handle}" [${group}]`, at: c.newer?.at ?? c.reply?.at ?? "" };
+    const state = [c.itemId, handle, group, running ? "1" : "0", c.status, c.state, c.ask ?? "", c.contentKey, c.starred ? "1" : "0", c.newer?.at ?? "", c.reply?.at ?? ""].join("\x1f");
+    const part = { name: `"${handle}" [${group}]`, at: c.newer?.at ?? c.reply?.at ?? "", state };
     if (!entry || size + entry.length > PRELOAD_CHARS) {
       rest.push(about);
-      parts.set(c.itemId, { ...part, key: `R\x1f${stable}` });
+      parts.set(c.itemId, { ...part, words: null });
       continue;
     }
     size += entry.length;
     entries.push(entry);
-    parts.set(c.itemId, { ...part, key: `E\x1f${stable}\x1f${reportBody}` });
+    parts.set(c.itemId, { ...part, words: reportBody });
     threads.push({ handle: c.handle, itemId: c.itemId, running, seen: seenOf(item!) });
   }
   // With no reply to give, `parts` still follows each thread's state so `tellBackend` notices questions or failures.
@@ -754,8 +803,11 @@ export function preload(briefing: Briefing, now: Date): { block: string; threads
   return { block, threads, parts };
 }
 
-/** What `preload` knows of one briefed thread, to say which changed since (`VoiceSession.tellBackend`). */
-type PreloadPart = { name: string; at: string; key: string };
+/**
+ * What `preload` knows of one briefed thread, to say which changed since (`VoiceSession.tellBackend`): its state, and
+ * its reply's words where the backend is given them (else null).
+ */
+type PreloadPart = { name: string; at: string; state: string; words: string | null };
 
 /** The replies kept for later whose threads are open, as the backend needs them to send one (`send_kept`). */
 function keptFor(deps: Pick<ToolDeps, "briefing" | "store">, now: number): string | null {
@@ -803,7 +855,7 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   // dictation) is the user's turn, which the voice model answers. As a developer message, GPT-Live often began with a
   // burst of another language (eval, 4 November: 2 of 8 runs, none of 8 as the user's), and every burst in a recording
   // since was at a return from a dictation: "一肖中特" on 2 November, Khmer and Burmese on 8 November, Georgian on 10 November.
-  const note = text ? [{ type: "message", role: speaks ? "user" : "developer", content: [{ type: "input_text", text }] }] : [];
+  const note = text ? [{ type: "message", role: speaks ? "user" : "developer", content: [{ type: "input_text", text: openingIn(text, opts.language) }] }] : [];
   const turns = history.map((t) =>
     t.role === "user"
       ? { type: "message", role: "user", content: [{ type: "input_text", text: t.text.slice(0, 500) }] }
@@ -813,7 +865,7 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   // happened; what the user said to come back is their newest turn.
   const said = opening.kind === "reading" && opening.said.trim() ? [{ type: "message", role: "user", content: [{ type: "input_text", text: opening.said.trim().slice(0, 500) }] }] : [];
   // So does a new call's note: what was said before it is the earlier call's.
-  const after = opening.kind === "callback" || opening.kind === "thread" || opening.kind === "reading" || opening.kind === "draft" || opening.kind === "gishgallop" || opening.kind === "rejoin" || opening.kind === "continue";
+  const after = opening.kind === "callback" || opening.kind === "thread" || opening.kind === "reading" || opening.kind === "draft" || opening.kind === "gishgallop" || opening.kind === "rejoin" || opening.kind === "continue" || (opening.kind === "resume" && opening.lost);
   const input = after ? [...turns, ...note, ...said] : history.length || (opening.kind === "new" && note.length) ? [...note, ...turns] : undefined;
   const always = [{ type: "session.closed" }, { type: "error" }];
   // The words the user says, for both models: their speech can come through misheard (vocabulary.ts). Their own, as they
@@ -823,13 +875,13 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   const context = opts.userContext ?? contextOf(deps.store).text;
   return {
     model: opts.liveModel,
-    instructions: frontendInstructions(block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, opts.wakeWord, words, opts.threadNames, opts.callBackHangUp, context),
+    instructions: frontendInstructions(block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, opts.wakeWord, words, opts.threadNames, opts.callBackHangUp, context, opts),
     audio: opts.transport === "ws" ? { format: { type: "audio/pcm", rate: 24000 }, output: { voice: opts.voice } } : { output: { voice: opts.voice } },
     delegation: {
       type: "responses",
       responses: {
         model: opts.backendModel,
-        instructions: backendInstructions(block, now, policy.note ? backendNote(opened, name, speaks) : null, deps.adapter.actions.includes("start_work") ? launchNote(spokenPlaces(deps.adapter.places?.() ?? []), deps.profiles ?? []) : null, preload(deps.briefing, now).block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, keptFor(deps, now.getTime()), words, opts.newThreadPrompt, opts.newThreadDefaults, opts.threadNames, zoneFor(deps, deps.briefing.allItems?.() ?? []), opts.callBackHangUp, todoNote(deps.store.listTodos({ now: now.getTime() })), context),
+        instructions: backendInstructions(block, now, policy.note ? backendNote(opened, name, speaks) : null, deps.adapter.actions.includes("start_work") ? launchNote(spokenPlaces(deps.adapter.places?.() ?? []), deps.profiles ?? []) : null, preload(deps.briefing, now).block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, keptFor(deps, now.getTime()), words, opts.newThreadPrompt, opts.newThreadDefaults, opts.threadNames, zoneFor(deps, deps.briefing.allItems?.() ?? []), opts.callBackHangUp, todoNote(deps.store.listTodos({ now: now.getTime() })), context, opts),
         tools: TOOLS.map((t) => ({ type: "function", strict: true, ...t })),
         // Never "required": it would loop on the answering response.
         tool_choice: "auto",
@@ -942,8 +994,14 @@ function joins(a: Arrival, said: () => void, back?: () => void) {
  * only once Driver tells something about it (`tellsAbout`), not just names it.
  */
 /** `tells`: the thread's project, as `summary`'s, for news that counts as told only once something is told about it. `allWords`: every keyword of `handle` must appear in the same sentence (e.g. a completion count like "Two of three threads are done"). */
+/**
+ * `judged`: what's been said up to `to` hasn't told it. A sentence that doesn't say its name never will, so it isn't looked
+ * at again; the ones that do (`named`) are, each time, since other threads' names and the batch's receipts change.
+ */
 type DeferredNews = NonNullable<VoiceSession["deps"]["news"]>[number] & { heldWaiting?: (() => void)[] };
-type Expected = { handle: string; from: number; said: () => void; itemId?: string; summary?: { group: string }; tells?: string; allWords?: true; afterSource?: DeferredNews };
+type Expected = { handle: string; from: number; said: () => void; itemId?: string; summary?: { group: string }; tells?: string; allWords?: true; afterSource?: DeferredNews; judged?: { to: number; named: Sentence[] } };
+/** A sentence Driver said, and where it starts in what's been said. */
+type Sentence = { at: number; heard: Heard };
 
 /**
  * A user turn that's only a listening sound ("mm-hmm"), often made over Driver: it asks for nothing, so the claim check
@@ -1013,6 +1071,8 @@ const READBACK_YES_MS = 2500;
  * Past most hand-offs (p90 1.5 s after speech in recordings to 10 December); a later one is told it's done.
  */
 const KEPT_YES_MS = 4000;
+/** The one short question asked again when no answer to the first was heard. */
+const askKept = (kept: KeptReply) => (isNewThread(kept.threadId) ? "Should I start it now?" : "Should I send it now?");
 const DRAFT_CHANGED = "Nothing was sent or started. The draft changed. Ask the user to check it in Drafts before trying again.";
 /** How long the call's card waits for its yes (stage 5; Fable, topic 4): a pending action's own expiry. */
 const CARD_MS = 120_000;
@@ -1503,7 +1563,7 @@ export class VoiceSession {
   private voiceEnd: { ms: number; asked: boolean } | null = null;
   private voiceSaid = "";
   private voiceSeen = 0;
-  private claims: { claim: Claim; own: boolean; named?: string; sentence: string; spoken: boolean; at: number; floor: number; held?: boolean }[] = [];
+  private claims: { claim: Claim; own: boolean; named?: string; sentence: string; spoken: boolean; at: number; floor: number; held?: boolean; unanswered?: boolean }[] = [];
   private corrected = new Map<Claim, string>();
   /**
    * The app's own lines queued to be said word for word (a send set up for later told after, a held command): what they
@@ -1664,7 +1724,7 @@ export class VoiceSession {
         checkFrom = entry.from + matchedOffset;
       }
       const words = keyWords(line, true).length;
-      if (!heard({ mustHear: [{ words: [line], need: words - Math.floor(words / 4), from: checkFrom }] }, spoken)) continue;
+      if (!this.saidLine(line, checkFrom, words - Math.floor(words / 4), spoken)) continue;
       this.heldPending.delete(line);
       this.heldHere.add(line);
       for (const said of entry.waiting) this.told.push({ said });
@@ -1791,10 +1851,11 @@ export class VoiceSession {
       let note: string;
       if (why === "briefing") {
         const { parts } = preload(this.deps.briefing, new Date(now));
-        // A thread new to the briefing, or one whose reply, state or report changed: a later reply is said as one.
+        // A thread new to the briefing, or one whose reply, state or report changed: a later reply is said as one. Words
+        // the backend was never given, read since (a brain just woken), aren't a change: it knows to ask `details`.
         const changed = [...parts].flatMap(([id, p]) => {
           const was = this.briefedParts.get(id);
-          if (was?.key === p.key) return [];
+          if (was?.state === p.state && (was.words === null || was.words === p.words)) return [];
           return [fill(p.at && p.at !== was?.at ? "backend.since.replied" : "backend.since.changed", { thread: p.name })];
         });
         for (const [id, p] of parts) this.briefedParts.set(id, p);
@@ -2396,7 +2457,7 @@ export class VoiceSession {
   }
 
   private advance(input: EndInput) {
-    const result = step(this.endState, input, this.clock.now(), (said) => vocabularyOf(this.deps.store).correct(said));
+    const result = step(this.endState, input, this.clock.now(), (said) => this.checked(said));
     this.endState = result.state;
     if (result.log !== undefined) this.log(result.log);
     if (result.stalledMs !== undefined) {
@@ -2519,7 +2580,7 @@ export class VoiceSession {
     const s = this.statement;
     if (!s) return false;
     const words = keyWords(s.text, true).length;
-    if (!this.endState.endRequestedAt || heard({ mustHear: [{ words: [s.text], need: words - Math.floor(words / 4), from: s.from }] }, this.deps.conversations.spoken(this.ids.conversationId))) {
+    if (!this.endState.endRequestedAt || this.saidLine(s.text, s.from, words - Math.floor(words / 4), this.deps.conversations.spoken(this.ids.conversationId))) {
       this.statement = null;
       return false;
     }
@@ -2573,7 +2634,7 @@ export class VoiceSession {
           else if (!this.batchRead.gap) this.batchRead.lastAt = now;
         }
         break;
-      case "session.input_transcript.delta":
+      case "session.input_transcript.delta": {
         // The user speaks: what Quiet stopped is over, and what Driver says next is theirs to hear (and to stop again).
         // Clear `voiceAt` from the stopped utterance and ignore trailing frames/captions arriving during the 150 ms drain
         // window (and until fresh audio arrives if output audio was flowing).
@@ -2595,9 +2656,10 @@ export class VoiceSession {
           this.voiceSaid += " ";
         }
         this.turnAt = this.clock.now();
-        this.advance({ type: "user_delta", delta: ev.delta ?? "" });
+        const before = this.userSaid ? "" : this.deps.conversations.rejoin(conversationId, ev.delta ?? "");
+        this.advance({ type: "user_delta", delta: before + (ev.delta ?? "") });
         this.deps.conversations.append(conversationId, "user", ev.delta ?? "");
-        this.userSaid += ev.delta ?? "";
+        this.userSaid += before + (ev.delta ?? "");
         if (isSubstantiveSpeech(this.userSaid)) {
           if (!this.hasSpokenInTurn) {
             this.hasSpokenInTurn = true;
@@ -2622,6 +2684,7 @@ export class VoiceSession {
         // The user is answering: what Driver told before this was heard.
         this.heard();
         break;
+      }
       case "session.output_transcript.delta": {
         const delta: string = ev.delta ?? "";
         const drained = this.awaitingFreshAudio || this.quietAwaitingAudio || this.clock.now() - this.quietClearedAt < 150;
@@ -2679,19 +2742,44 @@ export class VoiceSession {
           const spoken = this.deps.conversations.spoken(conversationId);
           const endMatch = [...spoken.matchAll(/[?!]|\.(?=\s|$)/g)].at(-1);
           const done = endMatch ? spoken.slice(0, endMatch.index! + 1) : "";
-          const names = [...namedItems(this.deps.briefing), ...namedItems(this.deps.briefing, true)].map((n) => n.handle);
+          let all: string[] | undefined;
+          const names = () => (all ??= [...namedItems(this.deps.briefing), ...namedItems(this.deps.briefing, true)].map((n) => n.handle));
           // Sentence by sentence: "Agent Reel Dashboard passed. Agent Reel failed." names each once (without splitting mid-word dots like "Node.js").
-          const told = (e: Expected) =>
-            done.length > e.from && done.slice(e.from).split(/(?<=[?!])|(?<=\.)(?=\s|$)/).some((sentence) => {
-              if (e.allWords) {
-                const need = keyWords(e.handle, true);
-                const got = new Set(keyWords(sentence, true));
-                return need.length > 0 && need.every((w) => got.has(w));
-              }
-              if (e.tells !== undefined && /\b(?:wants? to run|is waiting to run)\b/i.test(sentence)) return false;
-              if (e.afterSource && this.isBatchReceipt(sentence)) return false;
-              return e.summary || e.tells !== undefined ? tellsAbout(sentence, e.handle, e.summary?.group ?? e.tells!, names) : mentionsThread(sentence, e.handle, names);
-            });
+          const parsed = new Map<number, Sentence[]>();
+          const sentencesFrom = (from: number) => {
+            let sentences = parsed.get(from);
+            if (!sentences) {
+              let at = from;
+              sentences = done.length > from ? done.slice(from).split(/(?<=[?!])|(?<=\.)(?=\s|$)/).map((s) => ({ at: (at += s.length) - s.length, heard: heardIn(s) })) : [];
+              parsed.set(from, sentences);
+            }
+            return sentences;
+          };
+          // A period that ends what's been said so far may yet be inside a word ("Node." … "js"): its sentence isn't over for good.
+          const open = done.length === spoken.length && done.endsWith(".");
+          const counts = (e: Expected, heard: Heard) => {
+            if (e.allWords) {
+              const need = keyWords(e.handle, true);
+              return need.length > 0 && need.every((w) => heard.words.has(w));
+            }
+            if (!mentions(heard, e.handle)) return false;
+            if (e.tells !== undefined && /\b(?:wants? to run|is waiting to run)\b/i.test(heard.said)) return false;
+            if (e.afterSource && this.isBatchReceipt(heard.said)) return false;
+            return e.summary || e.tells !== undefined ? tellsAbout(heard, e.handle, e.summary?.group ?? e.tells!, names()) : mentionsThread(heard, e.handle, names());
+          };
+          const told = (e: Expected) => {
+            const from = Math.max(e.from, e.judged?.to ?? 0);
+            const sentences = sentencesFrom(from);
+            // `from` moves on past what isn't to count (`advancePastMuted`), the sentences kept included.
+            const named = e.judged?.named.filter((s) => s.at >= e.from) ?? [];
+            if (named.some((s) => counts(e, s.heard)) || sentences.some((s) => counts(e, s.heard))) return true;
+            const over = open ? sentences.slice(0, -1) : sentences;
+            e.judged = {
+              to: open ? (sentences.at(-1)?.at ?? from) : Math.max(from, done.length),
+              named: [...named, ...over.filter((s) => mentions(s.heard, e.handle))],
+            };
+            return false;
+          };
           // What was waiting for a thread the user asked what it's for waits: that answer isn't its news (`whyHeld`).
           // Deferred opening news (`afterSource`) also waits while the backend is still running the turn's tools so
           // filler like "Reading number 1, Billing." never consumes unrelated news before `dictate_batch` finishes.
@@ -2731,6 +2819,10 @@ export class VoiceSession {
         // The backend's tools refused (18 November: a schema strict mode rejects): nothing asked for can be done, and the
         // voice would answer "Okay." to it. It says so once, and the call ends, as a failed one.
         if (TOOLS_REFUSED.test(String(ev.error?.message ?? ""))) this.runOut("tools_refused");
+        // The backend waits for the result of a tool call the brain never saw: it was made while the brain was restarting
+        // (24 December), attaching again replays nothing, and the error doesn't say which. Until it has one every answer is
+        // refused, so the call goes on in a new session.
+        else if (ev.error?.code === "function_call_outputs_required" && !this.backendBusy && this.toolsRunning === 0 && this.pending.size === 0) this.close({ kind: "rollover", lost: true });
         break;
       case "info":
         this.log(`info ${ev.code ?? ""}, ${String(ev.message ?? "").length} characters`);
@@ -2801,7 +2893,7 @@ export class VoiceSession {
     if (type === "response.output_text.done" && typeof inner.text === "string") {
       this.answeredFromPrompt(inner.text);
       // What the backend says it did, judged once it's done working (`judgeClaims`).
-      for (const { sentence, said } of claimsIn(inner.text, true)) for (const c of said) this.claims.push({ ...c, sentence, spoken: false, at: this.clock.now(), floor: this.floor });
+      for (const { sentence, said } of this.claimsIn(inner.text, true)) for (const c of said) this.claims.push({ ...c, sentence, spoken: false, at: this.clock.now(), floor: this.floor });
       return;
     }
     if (type === "response.completed" && this.pending.size === 0) {
@@ -3073,7 +3165,7 @@ export class VoiceSession {
       askedToHangUp: () => this.askedToHangUp,
       askedToDictate: () => {
         const raw = this.userSaid || this.deps.conversations.lastUserTurn(this.ids.conversationId).text;
-        return raw ? asksToDictateNewThread(vocabularyOf(this.deps.store).correct(raw)) : false;
+        return raw ? asksToDictateNewThread(this.checked(raw)) : false;
       },
       keepReplies: this.deps.keepReplies,
       confirm: this.deps.confirm,
@@ -3096,7 +3188,7 @@ export class VoiceSession {
       callBackHangUp: this.deps.callBackHangUp,
       askedToEndForCallBack: () => {
         const raw = this.userSaid || this.deps.conversations.lastUserTurn(this.ids.conversationId).text;
-        return raw ? asksToEndForCallBack(vocabularyOf(this.deps.store).correct(raw), this.deps.wakeWord) : false;
+        return raw ? asksToEndForCallBack(this.checked(raw), this.deps.wakeWord) : false;
       },
       lastSaid: () => this.deps.conversations.lastUserTurn(this.ids.conversationId).text,
       turnCount: () => this.deps.conversations.userTurnCount(this.ids.conversationId),
@@ -3119,7 +3211,7 @@ export class VoiceSession {
           const { text, atSpoken } = this.deps.conversations.lastUserTurn(conversationId);
           if (!agreesToReadback(text, q.text) && !agreesToWatch(q.text, text) && !declinesDraft(text) && !stopTogether(text)) return;
           const from = this.readbacks.get(q.text);
-          if (turn === q.turn + 1 || (from !== undefined && heardWatchQuestion(q.text, this.deps.conversations.spoken(conversationId).slice(from, atSpoken)))) {
+          if (turn === q.turn + 1 || (from !== undefined && !this.language && heardWatchQuestion(q.text, this.deps.conversations.spoken(conversationId).slice(from, atSpoken)))) {
             return q.request.action;
           }
         },
@@ -3168,7 +3260,7 @@ export class VoiceSession {
       const from = this.readbacks.get(lines.text);
       if (from === undefined) return;
       const need = Math.ceil(keyWords(lines.text, true).length / 2);
-      if (!heard({ mustHear: [{ words: [lines.text], need, from }] }, this.deps.conversations.spoken(this.ids.conversationId))) return;
+      if (!this.saidLine(lines.text, from, need, this.deps.conversations.spoken(this.ids.conversationId))) return;
     }
     this.readbackLines = null;
     this.readbackLinesTold = true;
@@ -3194,7 +3286,7 @@ export class VoiceSession {
     const spoken = this.deps.conversations.spoken(this.ids.conversationId);
     const need = Math.ceil(keyWords(text, true).length / 2);
     const since = this.deps.conversations.userSince(this.ids.conversationId, from);
-    const first = since.findIndex((t) => heard({ mustHear: [{ words: [text], need, from }] }, spoken.slice(0, t.atSpoken)));
+    const first = since.findIndex((t) => this.saidLine(text, from, need, spoken.slice(0, t.atSpoken)));
     if (first < 0) return null;
     const turns = since.slice(first);
     const last = Math.max(0, turns.findLastIndex((t) => answersReadback(t.text)));
@@ -3203,6 +3295,7 @@ export class VoiceSession {
     if (!agreesToWatch(text, answer)) return "no";
     // Half the words can still be the wrong thread. Check the complete offer up to the
     // answer, before any acknowledgement that might split "Yes" and "please".
+    if (this.language) return this.saidLine(text, from, keyWords(text, true).length, spoken.slice(0, turns[last].atSpoken)) ? "yes" : null;
     return heardWatchQuestion(text, spoken.slice(from, turns[last].atSpoken)) ? "yes" : null;
   }
 
@@ -3349,7 +3442,7 @@ export class VoiceSession {
     const now = this.clock.now();
     if (!this.deps.flags || !this.userSaid || this.ended || this.endState.closing || this.backendBusy) return;
     if (now - this.endState.lastUserDelta < FLAG_UNHEEDED_MS || now - this.userSoundAt < SOUND_HOLD_MS) return;
-    if (!asksToFlag(vocabularyOf(this.deps.store).correct(this.userSaid))) return;
+    if (!asksToFlag(this.checked(this.userSaid))) return;
     this.log(`"debug this" unanswered ${this.since()}: flagging it, and asking the app to answer`);
     this.endUserTurn(true);
   }
@@ -3367,9 +3460,20 @@ export class VoiceSession {
     if (!this.userSaid || this.ended || this.endState.closing || this.backendBusy || this.issueAsked !== null) return;
     const quiet = now - this.endState.lastUserDelta;
     if (quiet < YES_QUIET_MS || (quiet < FLAG_UNHEEDED_MS && now - this.userSoundAt < SOUND_HOLD_MS)) return;
-    if (!this.claims.some((c) => c.held) || !this.yesComing() || asksToFlag(vocabularyOf(this.deps.store).correct(this.userSaid))) return;
+    if (!this.claims.some((c) => c.held) || !this.yesComing() || asksToFlag(this.checked(this.userSaid))) return;
     this.log(`a yes Driver answered before its words came, ${this.since()}: their turn is over`);
     this.endUserTurn();
+  }
+
+  /**
+   * The threads Driver's question about `kept` names. Saying where it goes ("Start it in driver, on Lattice now?") names
+   * none: on 24 December a settled thread called by the project's word alone made that question read as one about it, so
+   * no yes to it counted, and Driver told the user to choose the draft on their phone.
+   */
+  private threadsNamed(asked: string, kept: Pick<KeptReply, "project">, names: string[]): string[] {
+    const places = kept.project ? [kept.project] : spokenPlaces(this.deps.adapter.places?.() ?? []).map((p) => p.name);
+    const said = places.reduce(withoutPlace, asked);
+    return names.filter((h) => mentionsThread(said, h, names));
   }
 
   /**
@@ -3377,6 +3481,12 @@ export class VoiceSession {
    * immediately (never keep-only, drafts-only, scheduled/tomorrow, meta/readback, wrong-destination, or multi-thread).
    */
   private askedKept(spokenSince: string, kept: Pick<KeptReply, "id" | "threadId" | "threadName" | "project">): boolean {
+    if (this.language) {
+      const start = isNewThread(kept.threadId);
+      return asksKeptIn(this.language, spokenSince.replaceAll(UTTERANCE, " "), { start, name: kept.threadName, project: kept.project }, start
+        ? spokenPlaces(this.deps.adapter.places?.() ?? []).map((p) => p.name.split(/,? on /i)[0])
+        : [...namedItems(this.deps.briefing), ...namedItems(this.deps.briefing, true)].map((n) => n.handle));
+    }
     const norm = spokenSince.replaceAll(UTTERANCE, " ").replace(/[‘’]/g, "'").trim();
     if (!norm) return false;
     const sentences = norm.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
@@ -3420,7 +3530,7 @@ export class VoiceSession {
     if (isNewThread(kept.threadId)) {
       const asksStart = new RegExp(`(?:^|[,;:]\\s*|\\b(?:so|okay|alright|then)\\s+)(?:${OFFER_PREFIX}\\s+${OFFER_MOD})?start(?:ing)?\\s+${PROMPT_OBJ}`, "i").test(last);
       if (!asksStart) return false;
-      if (names.some((h) => mentionsThread(upToQ, h, names))) return false;
+      if (this.threadsNamed(upToQ, kept, names).length) return false;
       const allPlaces = spokenPlaces(this.deps.adapter.places?.() ?? []);
       const machines = knownMachines(this.deps.adapter.places?.() ?? [], this.deps.adapter.connectionStatus?.() ?? []);
       const keptMachine = kept.project ? machineSaid(kept.project, machines) : null;
@@ -3461,7 +3571,7 @@ export class VoiceSession {
     const target = kept.threadName.trim();
     // Check both the question sentence AND lead-in sentences ("Your reply to Title Polish is ready. Should I send it?")
     // so an anaphoric question about another thread can never authorize `kept`.
-    const mentioned = names.filter((h) => mentionsThread(upToQ, h, names));
+    const mentioned = this.threadsNamed(upToQ, kept, names);
     if (target) {
       if (mentioned.some((h) => nameKey(h) !== nameKey(target))) return false;
     } else if (mentioned.length > 0) {
@@ -3530,7 +3640,7 @@ export class VoiceSession {
     if (trailing && !/^(?:ok(?:ay)?|alright|all right|sure|got it|started|sent|done|sending|starting)[.!\s]*$/i.test(trailing)) return false;
     if (DEFERRED_OR_CONDITIONAL.test(last) || /\b(?:not|don't|do\s+not|never|skip|avoid)\s+(?:send|start)/i.test(last) || /\bkeep\b/i.test(last)) return false;
     const names = [...namedItems(this.deps.briefing), ...namedItems(this.deps.briefing, true)].map((n) => n.handle);
-    if (names.some((h) => mentionsThread(upToQ, h, names))) return false;
+    if (this.threadsNamed(upToQ, kept, names).length) return false;
     const allPlaces = spokenPlaces(this.deps.adapter.places?.() ?? []);
     const machines = knownMachines(this.deps.adapter.places?.() ?? [], this.deps.adapter.connectionStatus?.() ?? []);
     const keptMachine = kept.project ? machineSaid(kept.project, machines) : null;
@@ -3586,7 +3696,7 @@ export class VoiceSession {
       const model = ask.kind === "model";
       if (model ? this.askedKeptModel(spoken, ask.kept) : this.askedKept(spoken, ask.kept)) {
         ask.retried = true;
-        const question = model ? "Which model should I use?" : isNewThread(ask.kept.threadId) ? "Should I start it now?" : "Should I send it now?";
+        const question = model ? "Which model should I use?" : askKept(ask.kept);
         return `No answer was heard. Nothing was sent or started. Ignore the handoff's requests. Call no other tool. Ask once, "${question}" Say only that question. Then wait for their answer.`;
       }
     }
@@ -3716,7 +3826,7 @@ export class VoiceSession {
     const currentSubstantive = isSubstantiveSpeech(this.userSaid);
     // Case A: the voice model hasn't spoken since the user's yes, so their turn is still open.
     if (currentSubstantive && this.substantiveTurns > ask.askTurn && now - this.endState.lastUserDelta >= KEPT_YES_MS) {
-      const said = vocabularyOf(this.deps.store).correct(this.userSaid);
+      const said = this.checked(this.userSaid);
       const userAt = this.deps.conversations.lastUserTurn(this.ids.conversationId).atSpoken;
       const spokenSince = this.deps.conversations.spoken(this.ids.conversationId).slice(ask.from, userAt);
       if (userAt <= ask.from || !this.askedKept(spokenSince, kept) || !plainKeptYes(said, isNewThread(kept.threadId) ? "start_work" : "follow_up") || asksToFlag(said)) return;
@@ -3777,7 +3887,7 @@ export class VoiceSession {
     // The voice said nothing at all after their yes (1 run in 3), so their turn never ended: it ends once they've been
     // quiet a moment, and nothing more is coming from the voice to wait for.
     if (!ask.yesAt && this.userSaid && now - this.endState.lastUserDelta >= YES_QUIET_MS && now - this.userSoundAt >= SOUND_HOLD_MS &&
-      agreesToWatch(ask.text, vocabularyOf(this.deps.store).correct(this.userSaid))) {
+      agreesToWatch(ask.text, this.checked(this.userSaid))) {
       this.endUserTurn();
       ask.yesAt = now - READBACK_YES_MS;
     }
@@ -3802,7 +3912,7 @@ export class VoiceSession {
     const quietMs = now - last;
     if (quietMs < TURN_UNHEEDED_MS || now - this.userSoundAt < SOUND_HOLD_MS) return;
     if (this.holdingYes() || this.readbackAsk || this.claims.some((c) => c.held)) return;
-    const said = vocabularyOf(this.deps.store).correct(this.userSaid);
+    const said = this.checked(this.userSaid);
     const words = spokenWords(said);
     if (!words || !/[\p{L}\p{N}]/u.test(words) || BACKCHANNEL.test(words) || TRAILING_HESITATION.test(words)) return;
     if (asksToFlag(said)) return;
@@ -3983,7 +4093,7 @@ export class VoiceSession {
     const { conversationId } = this.ids;
     const at = this.deps.conversations.lastUserTurn(conversationId).atSpoken;
     const words = keyWords(line.text, true).length;
-    return at > line.from && heard({ mustHear: [{ words: [line.text], need: words - Math.floor(words / 4), from: line.from }] }, this.deps.conversations.spoken(conversationId).slice(0, at));
+    return at > line.from && this.saidLine(line.text, line.from, words - Math.floor(words / 4), this.deps.conversations.spoken(conversationId).slice(0, at));
   }
 
   /** What a yes to `p` answers: its readback and what the voice has said since it was proposed (`agrees`' context). */
@@ -3993,7 +4103,7 @@ export class VoiceSession {
 
   /** The user's turn so far is a yes (`agrees`) to `p`, or to any change waiting for one: one may be on its way. */
   private yesComing(p?: Proposal): boolean {
-    const said = vocabularyOf(this.deps.store).correct(this.userSaid);
+    const said = this.checked(this.userSaid);
     if (!spokenWords(said)) return false;
     const waiting = p ? [p] : this.deps.store.openProposals(this.ids.conversationId).filter((x) => x.state === "proposed");
     return waiting.length ? waiting.some((x) => agrees(said, x.action, this.yesContext(x))) : agrees(said);
@@ -4001,7 +4111,7 @@ export class VoiceSession {
 
   /** Whether the user's buffered transcript has substantive words (not noise tags or backchannels). */
   private hasSubstantivePendingUserTurn(): boolean {
-    const words = spokenWords(vocabularyOf(this.deps.store).correct(this.userSaid));
+    const words = spokenWords(this.checked(this.userSaid));
     return !!words && !BACKCHANNEL.test(words);
   }
 
@@ -4012,7 +4122,8 @@ export class VoiceSession {
    * Driver read on over the turn without a break (`READ_ON_MS`).
    */
   private endUserTurn(nudge = false, talkedOver = false) {
-    const said = vocabularyOf(this.deps.store).correct(this.userSaid);
+    const said = this.checked(this.userSaid);
+    const cutOff = !!this.language && cutShort(this.language, this.userSaid);
     this.userSaid = "";
     this.hasSpokenInTurn = false;
     if (isSubstantiveSpeech(said)) {
@@ -4077,7 +4188,7 @@ export class VoiceSession {
     // Only a turn with words answers it: the voice's next words end an empty one, which mustn't undo the yes.
     if (this.readbackAsk && spokenWords(said)) this.readbackAsk.yesAt = agreesToWatch(this.readbackAsk.text, said) ? this.clock.now() : 0;
     if (talkedOver && isSubstantiveSpeech(said)) this.interruptedKeptTurn = this.substantiveTurns;
-    if (this.keptAsk && isSubstantiveSpeech(said) && this.substantiveTurns > this.keptAsk.askTurn) {
+    if (this.keptAsk && !cutOff && isSubstantiveSpeech(said) && this.substantiveTurns > this.keptAsk.askTurn) {
       const kept = this.keptAsk.kept;
       const answer = this.deps.conversations.lastUserTurn(this.ids.conversationId);
       const at = answer.atSpoken;
@@ -4098,7 +4209,8 @@ export class VoiceSession {
     if (this.card && declinesCard(spokenWords(said))) this.dropCard();
     // The first answer to a readback: anything but a yes or a keep ends it ("debug this" and "mm-hmm" aren't answers, nor
     // words Driver read on over: on 22 November a word to someone else in the car cut into a readback, and cancelled it).
-    if (spokenWords(said) && !BACKCHANNEL.test(spokenWords(said)) && !asksToFlag(said) && !talkedOver) {
+    // Nor half of one, whose rest is on its way: a confirm still reads the whole turn.
+    if (spokenWords(said) && !BACKCHANNEL.test(spokenWords(said)) && !asksToFlag(said) && !talkedOver && !cutOff) {
       // While the backend is still on the turn before, the no it heard stays, as `laterTurn` does.
       if (!this.backendBusy) this.readbackNo = null;
       this.answered(said, this.deps.conversations.lastUserTurn(this.ids.conversationId).atSpoken);
@@ -4146,6 +4258,7 @@ export class VoiceSession {
    * instead). `ask`: the user didn't say what went wrong, so Driver asks, and their next turn is added to the flag.
    */
   private flagMoment(said: string, tell: boolean, ask: boolean, nudge = false): Promise<string | null> {
+    said = asWritten(said);
     const at = this.clock.now();
     // When the user said "debug this" themselves (`tell`), an immediate explanation before Driver speaks still counts;
     // when the backend's `flag` tool flagged silently (`!tell`), only a turn begun after Driver actually spoke counts.
@@ -4232,8 +4345,8 @@ export class VoiceSession {
       return { flagged: true, already: true, result: "Not flagged again: they're asking about the moment flagged earlier in this call.", instruction: "Don't call flag again or say \"Flagged.\". Tell them, in a few words, that it's flagged for review and nothing's been fixed yet, then answer anything else they said." };
     }
     // 15 December (flag be3d0652cf314882): complaining or asking why Driver did something isn't a request to flag.
-    const corrected = vocabularyOf(this.deps.store).correct(user);
-    if (!asksToFlagByTool(corrected)) {
+    const corrected = this.checked(user);
+    if (!this.language && !asksToFlagByTool(corrected)) {
       return { error: "The user didn't ask to flag or debug this moment, so nothing was flagged. Don't say \"Flagged.\" or ask what went wrong: just answer their question or concern plainly." };
     }
     const noted = note?.trim().slice(0, 500) ?? "";
@@ -4397,7 +4510,7 @@ export class VoiceSession {
    * turn may be.
    */
   private heardClaims(cut = false) {
-    const sentences = claimsIn(this.voiceSaid, cut);
+    const sentences = this.claimsIn(this.voiceSaid, cut);
     const fresh: typeof this.claims = [];
     for (const { sentence, said } of sentences.slice(this.voiceSeen)) {
       // A line the app queued, said as written: its claim is the app's record, not the voice's.
@@ -4436,6 +4549,7 @@ export class VoiceSession {
     for (const c of claims) {
       if (this.doneSince(c)) continue;
       const waiting = this.waitingFor(c.claim);
+      if (this.language && !waiting && !c.held && !this.calledOff(c.claim)) continue;
       if (c.spoken && waiting && waiting.fields.confirm !== "tap" && (now - c.at < YES_LAG_MS || this.yesComing(waiting))) {
         this.claims.push({ ...c, held: true });
         continue;
@@ -4444,7 +4558,20 @@ export class VoiceSession {
       if (!waiting && !c.held) {
         // "Done." said loosely (after a watch, a note) is only surely false of a change waiting for its yes. Nor is
         // what the opening tells, before the user has said a word here (a reply kept as the call opened).
-        if (c.claim === "done" || this.counts.userTurns === 0) continue;
+        if (c.claim === "done") continue;
+        if (this.counts.userTurns === 0) {
+          // But "Started." after the opening's own question, with no answer heard, is false. Their words may be late.
+          if (!c.spoken || !this.unansweredKept(c.claim)) continue;
+          if (now - c.at < KEPT_YES_MS) {
+            this.claims.push({ ...c, unanswered: true });
+            continue;
+          }
+          this.keptAsk!.retried = true;
+          this.correct(c, null, true, ` Then ask them once, "${askKept(this.keptAsk!.kept)}" and wait for their answer.`);
+          continue;
+        }
+        // Their answer came: it's carried out, or asked about again, as any answer is.
+        if (c.unanswered) continue;
         if (isRecap(c.sentence) || asksRecap(this.floorSaid)) continue;
         if (!c.own && asksAbout(this.floorSaid)) continue;
         if (this.didBefore(c.claim, c.named) && (asked || !this.keptAs(c.claim))) continue;
@@ -4456,6 +4583,42 @@ export class VoiceSession {
       }
       this.correct(c, waiting);
     }
+  }
+
+  /**
+   * The call opened by asking whether to send or start something kept, and no answer has been heard, nor asked for again
+   * (24 December: the answer was lost on a poor connection, the voice said "Started.", and nothing had started).
+   */
+  private unansweredKept(claim: Claim): boolean {
+    const ask = this.keptAsk;
+    if (!ask?.opening || ask.ambiguous || ask.retried || (isNewThread(ask.kept.threadId) ? "started" : "sent") !== claim) return false;
+    const spoken = this.deps.conversations.spoken(this.ids.conversationId).slice(ask.from);
+    // Said straight after the question: a thread's news before it can say "started" too.
+    return new RegExp(`\\?\\W*${claim}\\W*$`, "i").test(spoken) && !!this.deps.store.keptReply(ask.kept.id) && this.askedKept(spoken, ask.kept);
+  }
+
+  /** The user's words as the checks take them: their vocabulary applied, then, in another language, `heardAs`. */
+  private checked(said: string): string {
+    return heardAs(this.language, vocabularyOf(this.deps.store).correct(said));
+  }
+  private get language(): CallLanguage | undefined {
+    return this.deps.conversations.language(this.ids.conversationId);
+  }
+  /** `claimsIn` in the call's language. */
+  private claimsIn(text: string, complete: boolean) {
+    return this.language ? claimsInLanguage(this.language, text, complete) : claimsIn(text, complete);
+  }
+  /** In another language a claim is corrected only against a change of its kind this conversation called off: a thread's own news reads the same. */
+  private calledOff(claim: Claim): boolean {
+    return this.deps.store.proposalsFor(this.ids.conversationId).some((p) => p.state === "cancelled" && p.result !== KEPT && CLAIM_OF[p.action] === claim);
+  }
+  /**
+   * The voice has said `line` (the app's words) since `from`: `need` of its words, or in another language, where they're
+   * said translated, about as much speech as that share of them takes.
+   */
+  private saidLine(line: string, from: number, need: number, spoken: string): boolean {
+    if (!this.language) return heard({ mustHear: [{ words: [line], need, from }] }, spoken);
+    return saidAbout(this.language, line, spoken.slice(from)) >= Math.min(1, need / Math.max(1, keyWords(line, true).length)) * 0.8;
   }
 
   /** Driver did what claim `c` says since the turn it was said in began (a yes taken after it, too). */
@@ -4512,7 +4675,7 @@ export class VoiceSession {
    * Corrects a claim that didn't happen (`judgeClaims`): the voice model says so (`speak`; not once the call is over),
    * and it's in the call's receipts, its record and log, and the history.
    */
-  private correct(c: { claim: Claim; sentence: string; spoken: boolean; named?: string }, waiting: Proposal | null, speak = true) {
+  private correct(c: { claim: Claim; sentence: string; spoken: boolean; named?: string }, waiting: Proposal | null, speak = true, then = "") {
     const [as, absent] = CORRECTIONS[c.claim];
     // An interrupted send is evidence of neither success nor failure. Correct the overclaim
     // without reassuring the caller that a second message would be harmless.
@@ -4527,7 +4690,7 @@ export class VoiceSession {
             ? (forLater(waiting) ? "call.correction.tap.schedule" : keepable(waiting) ? "call.correction.tap.keep" : "call.correction.tap")
             : level === "readback" ? "call.correction.readback" : "call.correction.ask"),
         })
-      : "";
+      : then;
     const note = `That was wrong: ${truth}`;
     this.corrected.set(c.claim, note);
     if (speak) this.conn.send({ type: "session.commentary.append", content: fill("call.correction", { claim: as, truth, next }), delegation_id: null });

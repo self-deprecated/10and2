@@ -2,7 +2,7 @@
 
 The connector for [10 & 2](https://10and2.app), the iPhone and Android app that lets you talk to your coding agents on the drive.
 
-Install it on the Mac, Windows, or Linux computer where your coding agents work: Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi or T3 Code. It can also follow your Lovable projects and v0 (Vercel) chats, reached by signing in. Then the voice in the app can tell you what they did and what's waiting on you, and follow up when you say yes.
+Install it on the Mac, Windows, or Linux computer where your coding agents work: Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, Antigravity, VS Code, OpenCode, Pi or T3 Code. It can also follow your Lovable projects and v0 (Vercel) chats, reached by signing in. Then the voice in the app can tell you what they did and what's waiting on you, and follow up when you say yes.
 
 ```sh
 npm install -g 10and2
@@ -21,14 +21,14 @@ Keep this computer awake while you drive: closing a laptop's lid sleeps it, and 
 10and2 whoami        # which 10 & 2 account it's signed in to
 10and2 agents        # choose again which agents to connect, and what 10 & 2 may do
 10and2 project add   # register a brand-new project folder so it shows up on your phone (also: list, remove)
-10and2 features      # turn opt-in features on or off (e.g. linked documents)
+10and2 features      # list agent calls, linked documents and local checks
 10and2 lovable login # follow your Lovable projects (or: 10and2 v0 login)
 10and2 revoke        # disconnect this computer
 10and2 uninstall     # remove everything 10and2 added: its service, hooks, extensions, Lovable/v0 sign-ins, settings and key
 10and2 help          # everything else
 ```
 
-New work in T3 Code, Claude Code, Codex, Gemini CLI, Copilot CLI and Cursor can start on a coding model you name (in T3 Code, on the provider you name too), or the one you choose in the app's Settings → New threads → Coding model; otherwise, and in Pi, OpenCode, Lovable and v0, on the agent's own default. Starting from a brand-new empty `git` or `jj` folder? Run `10and2 project add` inside it so it appears under New thread right away (before any session has run there).
+New work in T3 Code, Claude Code, Codex, Gemini CLI, Copilot CLI, Cursor, Antigravity and VS Code can start on a coding model you name (in T3 Code, on the provider you name too), or the one you choose in the app's Settings → New threads → Coding model; otherwise, and in Pi, OpenCode, Lovable and v0, on the agent's own default. Starting from a brand-new empty `git` or `jj` folder? Run `10and2 project add` inside it so it appears under New thread right away (before any session has run there).
 
 On a Mac, if your projects are in Documents, Desktop, Downloads or iCloud Drive, macOS asks whether “node” may open them once 10and2 runs at login: choose Allow, or turn it on later in System Settings, Privacy & Security, Files & Folders. `10and2 status` says when it's still off.
 
@@ -41,7 +41,7 @@ Without a terminal (a script, Nix), every agent found is connected with everythi
 - **Node:** `node --version` should say 22.13 or newer. The Node Ubuntu and Debian ship is older. Install a current Node for yourself with [nvm](https://github.com/nvm-sh/nvm) (`nvm install 24`), fnm, Volta or Homebrew; none of them needs sudo.
 - **`npm install -g` fails with EACCES:** your npm installs into a folder only root can write, usually because Node came from the system. Don't use sudo: everything 10and2 does afterwards would need it too. Use a Node from nvm (above), or point npm at a folder of your own: `npm config set prefix ~/.local`, with `~/.local/bin` on your PATH.
 - **PowerShell:** Windows' default script policy blocks the `10and2.ps1` npm installs, so PowerShell says running scripts is disabled. Type `10and2.cmd` instead, or allow your own scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. Command Prompt and Git Bash aren't affected.
-- **pnpm, Volta, fnm:** `pnpm add -g 10and2` and `volta install 10and2` work too, and the login service keeps working through their upgrades. With npx it can run, but not start at login.
+- **pnpm, Volta, fnm:** `pnpm add -g 10and2` and `volta install 10and2` work too, and the login service keeps working through their upgrades. A temporary copy from npx can't start at login. For a terminal-only connection, use `npx 10and2 setup --no-autostart`, then keep `npx 10and2 run` open.
 - **Behind a company proxy:** set `HTTPS_PROXY` (and `NO_PROXY`) before setup; the login service is given them. Node 24.14 or newer uses them by itself; Node 22.21 to 24.13 only with `NODE_USE_ENV_PROXY=1` set as well, which setup says. A proxy address with a password in it isn't written into the login service.
 - **TLS inspection:** 10and2 trusts the certificates your computer trusts (the Keychain, Windows' certificate store, or Linux's bundle in `/etc/ssl/certs`) besides Node's own, with Node 22.19 or newer. On an older Node, point `NODE_EXTRA_CA_CERTS` at your company's root certificate.
 - **Where your agents keep their files:** setup reads `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `T3CODE_HOME` and the `XDG_*` folders from your terminal, and the login service is given the same, so run setup (or `10and2 autostart on`, after changing them) from a terminal that has them.
@@ -52,9 +52,28 @@ Run `npm install -g 10and2` again, then `10and2 status`. Your computer stays pai
 
 ## Starting at login
 
+If you approved this computer but it stayed offline, install the connector permanently, then run `10and2 setup` again. It can start the login service using the existing pairing. Run `10and2 status` to confirm that the computer is connected.
+
+On a managed computer, use the installer and settings your organization supplies. Setup checks the required credential store before opening the approval page. While connected, `10and2 status` shows the projects and actions allowed by both your local choices and your organization. Installing a system-wide managed login service turns off the personal connector's startup and keeps its settings and pairing. A managed configuration scoped to one job with `TENANDTWO_MANAGED_CONFIG` leaves the personal login service in place.
+
 On a Mac it's a LaunchAgent; on Windows, an entry in the apps it starts at sign-in (Task Manager's Startup apps), with its log in `%USERPROFILE%\.local\state\10and2\10and2.log`; on Linux, a systemd user service. Logged in over SSH (a server, a VM), setup turns on systemd's lingering for your account so it keeps running after you log out and starts at boot; where that needs an administrator, it says to run `sudo loginctl enable-linger $USER`. `10and2 autostart off` turns it off again.
 
 Without systemd (a container, WSL without systemd, Alpine), nothing starts it for you: keep `10and2 run` going some other way, for example in a tmux session, as your init system's service, or with a crontab line such as `@reboot 10and2 run --wait-for-credential >> ~/.local/state/10and2/10and2.log 2>&1` (give cron your PATH, so it finds `node` and your agents).
+
+## Agent calls
+
+`10and2 features calls` shows whether agents on this computer can request a call with `10and2 ask "..." --call` or `10and2 done "..." --call`. The local setting defaults to on. **Allow agents from your computer** on your phone defaults to off.
+
+```sh
+10and2 features calls off    # stop call requests, keeping any existing limits
+10and2 features calls on     # allow updates, questions and call requests here
+10and2 features reach notify # allow only updates
+10and2 features reach off    # stop all agent messages here
+```
+
+`calls on` is shorthand for `reach call`. Turning calls off lowers `call` to `ask` and leaves `ask`, `notify` and `off` alone. Your organization can restrict these settings. The login service restarts after a change. If you run the connector in a terminal, restart `10and2 run` yourself.
+
+On your phone, open **Settings → Calls → Ring Me Back** to allow agents and choose which computers can ring you. A request still needs a matching rule or watch. For questions, check that the unanswered-question rule under **Your rules** says **Can call you**. A request with `--call` can ring before the time in that rule.
 
 ## Checking for missed updates
 
@@ -67,6 +86,19 @@ The connector checks this computer for missed updates every **30 seconds** by de
 ```
 
 Use a positive whole number of seconds. The command restarts the connector if it's running as a login service. If you run it in a terminal, stop it and start `10and2 run` again. `10and2 status` shows the interval in use.
+
+## Which threads 10 & 2 sees
+
+10 & 2 sees every open T3 Code thread, however old, and settled ones for **14 days** after anything last happened in them. A message, a reply, opening a thread in T3 Code or settling it all count, so an old thread comes back as soon as you use it.
+
+```sh
+10and2 features settled          # show how far back settled threads go
+10and2 features settled 60       # 60 days
+10and2 features settled all      # every settled thread
+10and2 features settled default  # go back to 14 days
+```
+
+`10and2 status` says how many older ones are left out, as does the app under Settings → Computers. Sessions of the other agents go back 14 days, settled or not, so a longer time here doesn't add any of theirs.
 
 ## Claude Code
 
@@ -96,7 +128,17 @@ What you tell it reaches a Copilot session open in a terminal as if you'd typed 
 
 ## Cursor
 
-10 & 2 works with Cursor's CLI agent (`cursor-agent`): it reads your chats, continues one that's closed within what this computer allows, and starts new work in the project or a worktree inside it. A chat open in a terminal can't be sent to yet: say it there. Nothing to install. The editor's agent isn't reachable yet. Needs cursor-agent 2026.11.19 or newer.
+Chats in the Cursor editor are read, and sent to once they've finished, through 10and2's Cursor hook, which setup offers to add (`10and2 cursor install` adds it later, `10and2 cursor uninstall` removes it). It goes beside your own hooks in `~/.cursor/hooks.json`, and keeps a private log of those chats in `~/.cursor/10and2`, each for a month after its last message. 10 & 2 knows a chat from the next thing you say in it, and can send to your 6 latest for 8 hours after each finishes. One that's working takes nothing until it's done, and what Cursor asks you partway isn't seen.
+
+10 & 2 also works with Cursor's CLI agent (`cursor-agent`): it reads your chats, continues one that's closed within what this computer allows, and starts new work in the project or a worktree inside it. A chat open in a terminal can't be sent to yet: say it there. Needs cursor-agent 2026.11.19 or newer.
+
+## Antigravity
+
+10 & 2 works with Google's Antigravity CLI (`agy`): it reads your conversations, continues one you've closed, and starts new work in the project or a worktree inside it, within what this computer allows. It never grants a permission, so give new work full access for it to run things. If Antigravity itself is set to run every command without asking, work allowed less than full access isn't started. One that's open anywhere is read, not sent to. Conversations in the Antigravity app or editor aren't reachable. Needs Antigravity CLI 1.6.3 or newer.
+
+## VS Code
+
+10 & 2 works with GitHub Copilot's sessions in VS Code while it's open: it reads them, sends what you say as if you'd typed it there, during a turn when it's busy, answers Copilot's questions, stops it, and starts new work in the project or a worktree. Nothing to install. It never grants a permission: answer those in VS Code. Claude and Codex sessions in VS Code aren't listed under VS Code. Needs VS Code 1.148 or newer, signed in to GitHub Copilot.
 
 ## Lovable and v0
 

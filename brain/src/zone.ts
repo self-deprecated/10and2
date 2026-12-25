@@ -24,12 +24,20 @@ const DAY = 24 * HOUR;
  */
 export function validZone(zone: unknown): string | null {
   if (typeof zone !== "string" || !zone || zone.length > 64 || /^[+-]/.test(zone)) return null;
+  const known = valid.get(zone);
+  if (known) return known;
   try {
-    return new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone;
+    const name = new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone;
+    if (valid.size >= VALID_MAX) valid.clear();
+    valid.set(zone, name);
+    return name;
   } catch {
     return null;
   }
 }
+/** The real zones asked about, by the name asked: a formatter is slow to make. Emptied past 64, as `formats` is below. */
+const VALID_MAX = 64;
+const valid = new Map<string, string>();
 
 // Formatters are kept per use and zone, since making one is slow. The zone comes from requests, and every account's
 // brain in an isolate shares this module, so the cache is emptied past 64: a request naming new zones costs a rebuild,

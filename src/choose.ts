@@ -2,7 +2,7 @@
 // (docs/launch/mockups/connector-setup). What's chosen becomes the policy's `actions`, `steer`, `answer`,
 // `maxRuntimeMode` and `agents`; this file turns one into the other, and parses the flags for doing it without a terminal.
 import type { ActionKind } from "./contract.ts";
-import { AGENTS, DOCUMENT_MODES, GUARD_MAX, isBuilder, RULES, RUNTIME_MODES, type Agent, type DocumentAccess, type Rules, type RuntimeMode } from "./policy.ts";
+import { AGENTS, allows, answers, DOCUMENT_MODES, GUARD_MAX, isBuilder, RULES, RUNTIME_MODES, steers, type Agent, type DocumentAccess, type Policy, type Rules, type RuntimeMode } from "./policy.ts";
 import { describeFound, NAMES, ORDER, type Found } from "./agents.ts";
 import { ask, checklist, cmd, type Row } from "./ui.ts";
 import { versionAtLeast } from "./claude/registry.ts";
@@ -124,6 +124,24 @@ export function capsFor(c: Choice, a: Agent): Cap[] {
   return CAPS.filter((cap) => c.caps[cap] && !(c.off[a] ?? []).includes(cap) && (cap !== "steer" && cap !== "answer" || c.caps.follow_up && !(c.off[a] ?? []).includes("follow_up")));
 }
 
+/** An organization can allow just part of "tidy", including individual undo actions. */
+export function effectiveCaps(policy: Policy, agent: Agent): string[] {
+  if (!policy[agent]) return [];
+  const can = (kind: ActionKind) => allows(policy, kind, agent);
+  const labels: string[] = [];
+  if (can("follow_up")) labels.push(CAP_SHORT.follow_up);
+  if (steers(policy, agent)) labels.push(CAP_SHORT.steer);
+  if (answers(policy, agent)) labels.push(CAP_SHORT.answer);
+  if (can("start_work")) labels.push(CAP_SHORT.start_work);
+  if (!isBuilder(agent) && can("stop")) labels.push("stop");
+  if (can("settle")) labels.push("settle");
+  if (can("unsettle")) labels.push("undo settle");
+  if (can("snooze")) labels.push("snooze");
+  if (can("unsnooze")) labels.push("undo snooze");
+  if (can("archive")) labels.push("archive");
+  return labels;
+}
+
 const list = (xs: string[]) => xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`;
 /** Setup's closing words: who Driver can reach, what it may do, and what's narrower for one agent. */
 export function summary(c: Choice, found: Found[]): string[] {
@@ -175,6 +193,24 @@ export function applyFlags(c: Choice, flags: Map<string, string>, found: Found[]
     else for (const a of names(v)) out.off[a] = [...new Set([...(out.off[a] ?? []), cap])];
   }
   return out;
+}
+
+/**
+ * `--choice=<JSON>`: a whole choice, as 10 & 2 for Mac's window has it. Unlike the flags above it can widen as well as
+ * narrow, since it's what a person ticked. Anything it doesn't say stays as `c` has it, and an agent that isn't here
+ * can't be switched on.
+ */
+export function applyGiven(c: Choice, json: string, found: Found[]): Choice {
+  let given: any;
+  try { given = JSON.parse(json); } catch { throw new Error("--choice takes JSON."); }
+  const flag = (v: unknown, was: boolean) => typeof v === "boolean" ? v : was;
+  return {
+    on: Object.fromEntries(AGENTS.map((a) => [a, flag(given?.on?.[a], c.on[a]) && (c.on[a] || !!found.find((f) => f.agent === a)?.installed)])) as Record<Agent, boolean>,
+    caps: Object.fromEntries(CAPS.map((cap) => [cap, flag(given?.caps?.[cap], c.caps[cap])])) as Record<Cap, boolean>,
+    ceiling: RUNTIME_MODES.includes(given?.ceiling) ? given.ceiling : c.ceiling,
+    off: c.off,
+    rules: c.rules,
+  };
 }
 
 /** The two screens (agents, then what Driver may do), with → on an agent for its own narrowing. */
@@ -250,7 +286,7 @@ export const WAIT_WORDS = {
 export function waitIntro(on: Readonly<Record<Agent, boolean>>): string {
   const others = [
     ...(on.codex ? ["Codex"] : []), ...(on.opencode ? ["OpenCode"] : []), ...(on.pi ? ["Pi"] : []), ...(on.gemini ? ["Gemini CLI"] : []), ...(on.copilot ? ["Copilot CLI"] : []),
-    ...(on.cursor ? ["Cursor"] : []), ...(on.t3 ? ["T3 Code's other threads"] : []),
+    ...(on.cursor ? ["Cursor"] : []), ...(on.antigravity ? ["Antigravity"] : []), ...(on.vscode ? ["VS Code"] : []), ...(on.t3 ? ["T3 Code's other threads"] : []),
   ];
   if (!others.length) return WAIT_WORDS.intro;
   const named = others.length === 1 ? others[0] : `${others.slice(0, -1).join(", ")} and ${others.at(-1)}`;
@@ -344,9 +380,9 @@ export const DOCS_WORDS = {
   heading: "Linked documents",
   intro: 'Coding agents often finish with "I wrote the plan to plan.md" or link a design doc.',
   pitch: 'Turn this on so 10 & 2 can offer to read those docs aloud and answer questions while you drive — e.g. "Read the plan" or "What does the rollout section say?".',
-  privacy: "Only markdown and text files linked by a reply are read, redacted before leaving this computer; code and .env files are never sent.",
+  privacy: "Only markdown and text files are read: the ones a reply links, and ones you ask for by name in that thread's project. Each is redacted before leaving this computer; code and .env files are never sent.",
   prompt: "Choose what 10 & 2 may read",
-  project: { label: "Read linked documents", detail: "markdown & text files inside visible projects and worktrees" },
+  project: { label: "Read linked documents", detail: "markdown & text files inside visible projects, worktrees and repositories" },
   plans: { label: "Include plan folders", detail: "~/.claude/plans, T3 artifacts, Copilot session plans" },
 } as const;
 

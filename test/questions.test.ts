@@ -3,6 +3,7 @@
 // the thread has moved on.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { MAX_QUESTION_ID } from "../src/contract.ts";
 import { actionOf, tools } from "../src/protocol.ts";
 import { Local } from "../src/local.ts";
 import { parsePolicy } from "../src/policy.ts";
@@ -20,9 +21,13 @@ test("a follow-up may carry the questionId it answers; the tool lists it, not re
   const tap = { kind: "follow_up" as const, itemId: "a", message: "Rebase", questionId: "r-1" };
   assert.deepEqual(actionOf(tap), tap);
   assert.deepEqual(actionOf({ kind: "follow_up", itemId: "a", message: "Rebase" }), { kind: "follow_up", itemId: "a", message: "Rebase" }, "none given, none added");
-  for (const questionId of ["", "x".repeat(201), 7, null]) assert.throws(() => actionOf({ ...tap, questionId }), /isn't supported/, String(questionId));
+  for (const questionId of ["", " ", "x".repeat(MAX_QUESTION_ID + 1), 7, null]) assert.throws(() => actionOf({ ...tap, questionId }), /isn't supported/, String(questionId));
+  for (const questionId of ["x".repeat(201), "t3:🔥".padEnd(MAX_QUESTION_ID, "a")]) {
+    assert.deepEqual(actionOf({ ...tap, questionId }), { ...tap, questionId });
+  }
   assert.throws(() => actionOf({ ...tap, requestId: "x" }), /Unknown action fields/);
   const schema = tools(["follow_up"]).find((t) => t.name === "follow_up")!.inputSchema as any;
+  assert.equal(schema.properties.questionId.maxLength, MAX_QUESTION_ID);
   assert.deepEqual([Object.keys(schema.properties), schema.required], [["itemId", "message", "questionId"], ["itemId", "message"]]);
 });
 

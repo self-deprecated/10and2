@@ -50,7 +50,7 @@ export type Outcome = "finished" | "failed" | "question" | "never started" | "ti
  * Stage 3.8: `deadline`, the instant a deadline falls (with `only: "trouble"`, so 3.6's code reads it as a trouble watch
  * of that length); `checkIn`, the instant a check-in falls. Each is fixed when made: a flight moves the clock, not it.
  */
-/** Ping-Pong (`loop` archetype) playback preference persisted on a wait so Hold → Auto-Play survives restarts. */
+/** Walkie-Talkie (`loop` archetype) playback preference persisted on a wait so Hold → Auto-Play survives restarts. */
 export type LoopMode = {
   playback: "read" | "point_by_point" | "talk";
   longFallback?: "read" | "point_by_point" | "talk";
@@ -78,7 +78,7 @@ export type Mode = {
    * code ignores it (it rings, having no hold-backs).
    */
   anyway?: true;
-  /** Ping-Pong single-thread loop: auto-play clean finishes/questions in Read or Point by Point, fall back to Talk on errors. */
+  /** Walkie-Talkie single-thread loop: auto-play clean finishes/questions in Read or Point by Point, fall back to Talk on errors. */
   loop?: LoopMode;
   /** Option A (docs/launch/agent-cli.md §4): wait strictly for an explicit `10and2 done` signal (failures/questions/expiry still break through). */
   declaredDone?: true;

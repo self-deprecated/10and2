@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Action, Report, WorkItem } from "../src/contract.ts";
+import { MAX_QUESTION_ID, type Action, type Report, type WorkItem } from "../src/contract.ts";
 import { Ledger } from "../src/ledger.ts";
 import { Local } from "../src/local.ts";
 import { parsePolicy } from "../src/policy.ts";
@@ -69,6 +69,22 @@ test("a send fires once at its time, never before, through the Ledger under its 
   assert.equal(h.code, undefined, "on time: no reason it was late");
   assert.deepEqual(h.after, { lastRunAt: null, questionId: null }, "the target at firing, a chain's baseline");
   assert.ok(changes.includes(AT), "an outcome tells the link to notify");
+});
+
+test("a long question ID survives scheduling and must still match in full at delivery", async (t) => {
+  const prefix = "t3:".padEnd(210, "x");
+  const questionId = prefix + "a";
+  const plan = send({ guard: { ...send().guard, questionId }, action: { ...send().action, questionId } });
+  for (const live of [questionId, prefix + "b", null]) {
+    const x = setup(t, { items: [item("a", { pendingQuestion: !!live, questionId: live, questionKind: "input" })] });
+    held(x.set([plan]));
+    await x.run(AT);
+    assert.equal(x.one()!.state, live === questionId ? "sent" : "not_sent");
+    assert.deepEqual(x.fake.executed.map((e) => e.action), live === questionId ? [{ ...plan.action, replyPrompt: { kind: "input", id: questionId } }] : []);
+  }
+  for (const bad of [" ", "x".repeat(MAX_QUESTION_ID + 1)]) {
+    assert.equal(parseSchedule(send({ guard: { ...send().guard, questionId: bad } })).refusal?.code, "invalid");
+  }
 });
 
 test("a scheduled message cannot answer a new question during the work system's final check", async (t) => {
@@ -708,6 +724,30 @@ test("the next heartbeat arms a deadline between two beats and fires exactly onc
     await advance(1);
     assert.equal(one()?.firedAt, iso(AT));
     await advance(TICK_MS);
+    assert.equal(fake.executed.length, 1);
+  } finally { s.stop(); t.mock.timers.reset(); }
+});
+
+test("a deadline crossed during a look fires without waiting for the next heartbeat", async (t) => {
+  const { s, fake, env, set } = setup(t);
+  env.now = AT - 300;
+  held(set([send()]));
+  const drain = () => new Promise<void>((done) => setImmediate(done));
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  s.start();
+  try {
+    await drain();
+    // A timer can wake just before the deadline. Cross it between the row check and rearming.
+    env.now = AT - 1;
+    t.mock.timers.tick(300);
+    env.now = AT;
+    await drain();
+    assert.equal(fake.executed.length, 0);
+    t.mock.timers.tick(1);
+    await drain();
+    assert.equal(fake.executed.length, 1);
+    t.mock.timers.tick(TICK_MS);
+    await drain();
     assert.equal(fake.executed.length, 1);
   } finally { s.stop(); t.mock.timers.reset(); }
 });

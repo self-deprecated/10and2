@@ -312,8 +312,9 @@ export class Speech {
     // `crossEngineCache` is false, as for voice samples, which must reflect the engine reading now).
     if (this.opts.crossEngineCache !== false && !this.making.has(this.key(engine, this.reads(engine, voice), text))) {
       const other = engine === prefer.engine ? base : prefer.engine;
-      for (const e of [engine, other]) {
-        const kept = await this.readCached(e, voice, text);
+      // Asked for together, taken in order: a hit in the session's voice doesn't wait for the other's miss.
+      for (const looking of [engine, other].map((e) => this.readCached(e, voice, text))) {
+        const kept = await looking;
         if (kept) return kept;
       }
     }
@@ -385,16 +386,10 @@ export class Speech {
     return `speech/${this.key(engine, this.reads(engine, voice), text)}.aac`;
   }
 
-  /** Checks the current bitrate cache path first, falling back to legacy 64 kbps audio so kept files aren't re-billed. */
+  /** The audio kept for `text` in `voice` by `engine`, or null; a failed read counts as nothing kept. */
   private async readCached(engine: string, voice: string, text: string): Promise<Buffer | null> {
-    const reads = this.reads(engine, voice);
-    const primary = this.key(engine, reads, text);
-    const legacy = this.legacyKey(engine, reads, text);
-    for (const key of primary === legacy ? [primary] : [primary, legacy]) {
-      const kept = await this.files.read(`speech/${key}.aac`).catch(() => null);
-      if (kept) return Buffer.from(kept);
-    }
-    return null;
+    const kept = await this.files.read(this.path(engine, voice, text)).catch(() => null);
+    return kept && Buffer.from(kept);
   }
 
   /** `text` in `voice` by `engine`, kept or made; the same asked for twice at once is made once. */

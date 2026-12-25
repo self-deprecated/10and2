@@ -7,7 +7,7 @@ import { docMessageId, latestParts, masked, prepareDocument, prepareReply, range
 import type { Speech } from "./speech.ts";
 import { briefedMark, headTail, isWorkingNoReply, offlineOf, reportOf, type Briefing, type BriefCard } from "../briefing.ts";
 import { offlineAgo, offlineRefusal } from "../offline.ts";
-import { nameKey, pick, pickAction, sayKey, spokenTitle, withGroup, type Named } from "../handles.ts";
+import { nameKey, olderNote, pick, pickAction, sayKey, spokenTitle, withGroup, type Named } from "../handles.ts";
 import { START_GRACE_MS } from "../waits.ts";
 import type { WatchRequest } from "./watch-consent.ts";
 import { dictatedParts, isNewThread, newThreadName, newThreadTarget } from "../drafts.ts";
@@ -29,6 +29,7 @@ import { cantSeeTests, checkFacts, green, greenAfterChange, ONE_THREAD_TESTS, pa
 import { notifyAfterStar, notifyOf, type ThreadNotify } from "../follow.ts";
 import type { Waits } from "../waits.ts";
 import { holdsAfter, type EndReason } from "./endReason.ts";
+import { asWritten } from "./language.ts";
 import { fill } from "./sections.ts";
 import { dictateBatch, keptStartSaid } from "./dictate-batch.ts";
 import { runDeck } from "./deck.ts";
@@ -192,7 +193,7 @@ export const TOOLS = [
   },
   {
     name: "details",
-    description: "For one thread's group, always call details by its spoken handle. Use thread_group only, even when the project and a group share a name. Also gives live status and the agent's latest report for a thread whose reply the <reports> block doesn't give, one still working (for its progress), when the user asks you to look again, with full true when they ask something specific about a reply that its excerpt (cut at \" … \") doesn't answer, or with doc set to a linked document's name or id when they ask about or want a summary of a linked document (plan.md, design doc). Also gives lastSent, what this conversation last sent the thread (their reply, or the prompt it started with, as they dictated or said it), for when they ask what they sent.",
+    description: "For one thread's group, always call details by its spoken handle. Use thread_group only, even when the project and a group share a name. Also gives live status and the agent's latest report for a thread whose reply the <reports> block doesn't give, one still working (for its progress), when the user asks you to look again, with full true when they ask something specific about a reply that its excerpt (cut at \" … \") doesn't answer, or with doc set when they ask about or want a summary of a document: one the thread links, or any other file in its workspace, by the name they give it (plan.md, design doc, the mechanics file). Also gives lastSent, what this conversation last sent the thread (their reply, or the prompt it started with, as they dictated or said it), for when they ask what they sent.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -200,7 +201,7 @@ export const TOOLS = [
       properties: {
         handle: { type: "string" },
         full: { type: "boolean", description: "The whole reply (up to about 8,000 characters) rather than an excerpt of its start and end" },
-        doc: { type: ["string", "null"], description: "The name or id of a linked document on this thread to read for answering questions or summarizing; null for the thread's reply" },
+        doc: { type: ["string", "null"], description: "The name or id of a document this thread links or has in its workspace, to read for answering questions or summarizing; null for the thread's reply" },
       },
     },
   },
@@ -420,7 +421,7 @@ export const TOOLS = [
   {
     name: "read_aloud",
     description:
-      "Hang up at once and have the phone read a thread's reply (or a linked document, when `doc` is set) out in full, word for word, in a cheaper voice; the user can talk to the app again during or after it. Use only when the user asks to hear a reply or linked document in full or read out; a question about what a thread or document said is answered (using details), not read out. Nothing said after it is heard. which: latest (its newest reply, and with it any earlier ones the user hasn't heard, oldest first), last (its last `count` replies, oldest first: \"the last three\" is 3; when the user asks for only the newest one, 1), previous (the one before), back (that many replies back, in `back`), about (the reply to the user's message about `about`). doc: a linked document's name or id (e.g. \"plan.md\") when the user asks to hear that document read aloud; else null.",
+      "Hang up at once and have the phone read a thread's reply (or a document it links or has in its workspace, when `doc` is set) out in full, word for word, in a cheaper voice; the user can talk to the app again during or after it. Use only when the user asks to hear a reply or linked document in full or read out; a question about what a thread or document said is answered (using details), not read out. Nothing said after it is heard. which: latest (its newest reply, and with it any earlier ones the user hasn't heard, oldest first), last (its last `count` replies, oldest first: \"the last three\" is 3; when the user asks for only the newest one, 1), previous (the one before), back (that many replies back, in `back`), about (the reply to the user's message about `about`). doc: a document's name or id (e.g. \"plan.md\", or as the user calls it, \"mechanics\") when they ask to hear that document or file read aloud, whether or not the reply mentions it; else null.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -431,7 +432,7 @@ export const TOOLS = [
         back: { type: ["integer", "null"] },
         count: { type: ["integer", "null"] },
         about: { type: ["string", "null"] },
-        doc: { type: ["string", "null"], description: "A linked document's name or id on this thread to read aloud; null for a reply" },
+        doc: { type: ["string", "null"], description: "The name or id of a document this thread links or has in its workspace, to read aloud; null for a reply" },
       },
     },
   },
@@ -474,14 +475,14 @@ export const TOOLS = [
   {
     name: "ping_pong",
     description:
-      "Start a hands-free Ping-Pong loop on one thread (Dictate → Hold while the coding agent works → auto-play reply in Read or Point by Point → Dictate). If the thread is already working or waiting on a message just sent, starts in Hold for its reply; if it already replied, starts by reading the reply; otherwise starts in Dictate. Use when the user asks for ping-pong, walkie-talkie, or to pair back and forth on one thread.",
+      "Start a hands-free Walkie-Talkie loop on one thread (Dictate → Hold while the coding agent works → auto-play reply in Read or Point by Point → Dictate). If the thread is already working or waiting on a message just sent, starts in Hold for its reply; if it already replied, starts by reading the reply; otherwise starts in Dictate. Use when the user asks for walkie-talkie, ping-pong (its old name), or to pair back and forth on one thread.",
     parameters: {
       type: "object",
       additionalProperties: false,
       required: ["handle", "skill", "start"],
       properties: {
         handle: { type: ["string", "null"], description: "The thread to pair on (or null to use the active rundown's current thread or the thread just messaged)" },
-        skill: { type: ["string", "null"], description: "Optional enabled loop skill name or id (from <skills>); null for Ping-Pong" },
+        skill: { type: ["string", "null"], description: "Optional enabled loop skill name or id (from <skills>); null for Walkie-Talkie" },
         start: {
           type: ["string", "null"],
           enum: ["auto", "dictate", "hold", "read", null],
@@ -878,9 +879,14 @@ export function replyWalkOf(deps: Pick<ToolDeps, "store">, now = Date.now()): { 
   };
 }
 
-/** Records every open thread's current name for the conversation, so each keeps meaning its thread after a rename. */
+/**
+ * Records every open thread's current name for the conversation, so each keeps meaning its thread after a rename. In one
+ * transaction: the call waits for this, and on Node each commit waits for the disk.
+ */
 export function recordNames(deps: Pick<ToolDeps, "briefing" | "store">, conversationId: string) {
-  for (const n of namedItems(deps.briefing)) deps.store.alias(conversationId, nameKey(n.handle), n.id);
+  deps.store.db.transaction(() => {
+    for (const n of namedItems(deps.briefing)) deps.store.alias(conversationId, nameKey(n.handle), n.id);
+  });
 }
 
 /** A new project request can reuse numbers only if an old prefix match or a move hasn't included another project. */
@@ -1019,13 +1025,13 @@ function find(spoken: string, deps: ToolDeps, conversationId: string, settledToo
   }
   if (r.kind === "ambiguous") return { error: `"${spoken}" could mean ${r.options.map((o, i, all) => withGroup(o.handle, o.group, i < all.length - 1)).join(" or ")}. Ask the user which one.` };
   if (r.kind === "settled") return { error: `${withGroup(r.item.handle, r.item.group, true)} is settled, so the app leaves it alone. Say so, and ask whether they meant another thread.` };
-  return { error: `No thread matches "${spoken}". Ask the user which one.` };
+  return { error: `No thread matches "${spoken}". Ask the user which one.${olderNote(deps.adapter)}` };
 }
 
-/** A Ping-Pong loop whose skill plays replies back as Decisions, by its thread: when it began (ms), for `details`' offer. */
+/** A Walkie-Talkie loop whose skill plays replies back as Decisions, by its thread: when it began (ms), for `details`' offer. */
 export const pingPongDecisionsKey = (itemId: string) => `ping_pong_decisions:${itemId}`;
 /**
- * A Ping-Pong loop's reply played back as Decisions (its skill's playback): when it began, and the paragraphs a reply
+ * A Walkie-Talkie loop's reply played back as Decisions (its skill's playback): when it began, and the paragraphs a reply
  * needs past which it's Decisions (0 when every reply is; else the skill's long-reply fallback's length). Null when none.
  */
 function pingPongDecisions(store: Pick<ToolDeps["store"], "get">, itemId: string, now: number): { at: number; over: number } | null {
@@ -1298,6 +1304,32 @@ export function pickDoc(docs: DocSummary[], query: string): { doc: DocSummary } 
   return { none: true };
 }
 
+/**
+ * The document `query` names on a thread: one its latest reply links, else whatever its computer finds by that name among
+ * its other replies' links and its workspace (`Adapter.findDocuments`). An error says what's so: on 24 December the voice
+ * said a file the reply linked wasn't there (it was in another folder), and the user couldn't tell why.
+ */
+async function threadDoc(deps: Pick<ToolDeps, "adapter">, itemId: string, handle: string, query: string): Promise<{ doc: DocSummary } | { error: string }> {
+  const rep = await deps.adapter.report(itemId).catch(() => null);
+  const docs = rep?.docs ?? [];
+  const names = (of: { name: string }[]) => of.map((d) => d.name).join(", ");
+  const which = (of: DocSummary[]) => ({ error: `More than one document on ${handle} matches "${query}": ${names(of)}. Ask which one they mean.` });
+  const linked = pickDoc(docs, query);
+  if ("doc" in linked) return linked;
+  if ("ambiguous" in linked) return which(linked.ambiguous);
+  const found = (await deps.adapter.findDocuments?.(itemId, query).catch(() => null)) ?? null;
+  if (found?.length === 1) return { doc: found[0]! };
+  if (found?.length) {
+    const picked = pickDoc(found, query);
+    return "doc" in picked ? picked : which(found.slice(0, 4));
+  }
+  if (docs.length) return { error: `${handle} has no document matching "${query}". Available: ${names(docs)}. Ask which one they mean.` };
+  if (found) return { error: `No document called "${query}" is linked by ${handle}'s replies or in its workspace. Say so, and ask what else it may be called.` };
+  const said = [...new Set([...(rep?.text ?? "").matchAll(/[\w.-]+\.(?:md|markdown|mdx|txt|rst|adoc|org)\b/gi)].map((m) => m[0]))].slice(0, 4);
+  if (!said.length) return { error: `${handle} has no linked documents available on this computer. Say so.` };
+  return { error: `${handle}'s reply names ${said.join(", ")}, but its computer didn't share ${said.length === 1 ? "it" : "them"}: reading documents is turned off there, or 10 & 2 on that computer needs an update to find files outside the thread's project folder. Say that in a sentence. Never say there's no such file.` };
+}
+
 /** A thread's live status and last reply, as `details` and an early `wait_for` give it: in full, or its start and end. */
 async function describe(item: WorkItem, handle: string, deps: ToolDeps, now: number, full = false, onReport?: (rep: Report | null) => void) {
   // Its computer offline (stage 3.7; Fable, topic 12): nothing is asked of it (a silent link would only time out); its
@@ -1476,7 +1508,7 @@ const BEFORE_THE_USER: Readonly<Record<string, string>> = {
   dictate: "nothing is dictated.",
   todo: "nothing changed on their list.",
   dictate_batch: "nothing was started or saved: they stay kept, in Drafts on their phone.",
-  ping_pong: "Ping-Pong wasn't started.",
+  ping_pong: "Walkie-Talkie wasn't started.",
   walk_reply: "nothing is stepped through.",
   rundown: "nothing is stepped through.",
   deck: "no card is stepped through, picked or committed.",
@@ -1746,14 +1778,14 @@ export async function runTool(
       // Settled threads, newest first: on 5 November "check the settled threads" got "I can't see settled threads here".
       if (args.filter === "settled") {
         const settled = namedItems(deps.briefing, true).filter((n) => members ? members.has(n.id) : inProject(n.group)).sort((a, b) => (a.item.updatedAt < b.item.updatedAt ? 1 : -1));
-        if (!members && project && !settled.length) return { error: `No settled thread is in a project called "${args.project}". Ask the user which project they mean.` };
+        if (!members && project && !settled.length) return { error: `No settled thread is in a project called "${args.project}". Ask the user which project they mean.${olderNote(deps.adapter)}` };
         const shown = settled.slice(0, LIST_SHOWN);
         for (const n of shown) deps.store.alias(ctx.conversationId, nameKey(n.handle), n.id);
         return {
           ...selection, count: settled.length,
           threads: shown.map((n) => ({ handle: n.handle, group: n.group, updated: ago(n.item.updatedAt, now) })),
           ...(settled.length > shown.length ? { more: settled.length - shown.length } : {}),
-          instruction: "These threads are settled. details tells what one said; the app doesn't change settled threads.",
+          instruction: `These threads are settled. details tells what one said; the app doesn't change settled threads.${olderNote(deps.adapter)}`,
         };
       }
       // A starred thread with no card yet, as one Driver just started is until its first summary: on 14 November "list
@@ -2627,12 +2659,8 @@ export async function runTool(
         return { handle: found.handle, project: item.group, ...membershipFields(deps.adapter, current) };
       }
       if (docQuery) {
-        const rep = await deps.adapter.report(item.id).catch(() => null);
-        const docs = rep?.docs ?? [];
-        if (!docs.length) return { error: `${found.handle} has no linked documents available on this computer. Say so.` };
-        const picked = pickDoc(docs, docQuery);
-        if ("none" in picked) return { error: `${found.handle} has no document matching "${docQuery}". Available: ${docs.map((d) => d.name).join(", ")}. Ask which one they mean.` };
-        if ("ambiguous" in picked) return { error: `More than one document on ${found.handle} matches "${docQuery}": ${picked.ambiguous.map((d) => d.name).join(", ")}. Ask which one they mean.` };
+        const picked = await threadDoc(deps, item.id, found.handle, docQuery);
+        if ("error" in picked) return picked;
         const fetched = await deps.adapter.readDocument?.(item.id, picked.doc.id).catch(() => null);
         if (!fetched) return { error: `Couldn't read ${picked.doc.name} on this computer right now. Say so.` };
         return {
@@ -2651,7 +2679,7 @@ export async function runTool(
       // the report `describe` already read (and last seen when offline), so `details` never double-fetches or hits an offline computer.
       const rep: Report | null = item.status !== "running" ? (fetchedRep ?? deps.briefing.report(item.id) ?? null) : null;
       const multi = rep?.text ? detectMultiDecisions(rep.text, rep as { choices?: string[] | null }) : null;
-      // A Ping-Pong skill that plays replies back as Decisions: its reply is offered as Decisions first.
+      // A Walkie-Talkie skill that plays replies back as Decisions: its reply is offered as Decisions first.
       // Only while its effective playback for this reply is Decisions: any reply, or (a long-reply fallback) a long one.
       const loop = rep?.text ? pingPongDecisions(deps.store, item.id, now) : null;
       const fromLoop = !!loop && (loop.over === 0 || rep!.text.split(/\n\s*\n/).filter((x) => x.trim()).length > loop.over);
@@ -2662,7 +2690,7 @@ export async function runTool(
         return {
           ...told, decisions: count,
           offer: fromLoop
-            ? "Their Ping-Pong skill plays this thread's replies back as Decisions: after answering, offer Decisions on it first (deck go start with this thread's name), or Point by Point, or the full read."
+            ? "Their Walkie-Talkie skill plays this thread's replies back as Decisions: after answering, offer Decisions on it first (deck go start with this thread's name), or Point by Point, or the full read."
             : `Its reply has ${count} ${count === 1 ? "choice" : "choices"} to make: after answering, offer once "Want Decisions, Point by Point, or the full read?" (Decisions is deck go start with this thread's name).`,
         };
       }
@@ -3438,7 +3466,7 @@ export async function runTool(
             project = resolved?.canonical ?? null;
           }
         }
-        const quote = lastUser.trim() ? lastUser.trim() : null;
+        const quote = asWritten(lastUser).trim() || null;
         const added = deps.store.addTodo({
           title, note, kind,
           threadId: linked.threadId, threadName: linked.threadName, project,
@@ -3592,12 +3620,8 @@ export async function runTool(
       about(found);
       const docQuery = typeof args.doc === "string" ? args.doc.trim() : "";
       if (docQuery) {
-        const rep = await deps.adapter.report(found.item.id).catch(() => null);
-        const docs = rep?.docs ?? [];
-        if (!docs.length) return { error: `${found.handle} has no linked documents available on this computer. Say so.` };
-        const picked = pickDoc(docs, docQuery);
-        if ("none" in picked) return { error: `${found.handle} has no document matching "${docQuery}". Available: ${docs.map((d) => d.name).join(", ")}. Ask which one they mean.` };
-        if ("ambiguous" in picked) return { error: `More than one document on ${found.handle} matches "${docQuery}": ${picked.ambiguous.map((d) => d.name).join(", ")}. Ask which one they mean.` };
+        const picked = await threadDoc(deps, found.item.id, found.handle, docQuery);
+        if ("error" in picked) return picked;
         if (!deps.adapter.readDocument) return { error: "This computer's connector doesn't support reading linked documents yet. Say so." };
         if (deps.waits.generation !== generation) return { error: "The user stopped the call; nothing will be read." };
         const reply = { itemId: found.item.id, messageId: docMessageId(picked.doc.id) };
@@ -3757,7 +3781,7 @@ export async function runTool(
       const found = find(spoken, deps, ctx.conversationId);
       if ("error" in found) return found;
       if (!(deps.adapter.actionsFor?.(found.item.id) ?? deps.adapter.actions).includes("follow_up")) {
-        return { error: "Your computer only lets 10 & 2 listen in on that thread, so Ping-Pong can't send replies there." };
+        return { error: deps.adapter.orgRefusalFor?.(found.item.id, "follow_up") ?? "Your computer only lets 10 & 2 listen in on that thread, so Walkie-Talkie can't send replies there." };
       }
       const skills = effectiveSkills(deps.store);
       const defaultLoop = (skills.find((s) => s.id === "builtin.ping-pong") ?? skills.find((s) => s.archetype === "loop")) as LoopSkill | undefined;
@@ -3843,7 +3867,7 @@ export async function runTool(
           });
           intoLoop();
           ctx.requestEnd({ kind: "reading", handle: found.handle });
-          return { reading: true, loop: true, handle: found.handle, skill: skill?.name ?? "Ping-Pong", instruction: "Reply with nothing at all: the app has hung up, and the phone is reading it." };
+          return { reading: true, loop: true, handle: found.handle, skill: skill?.name ?? "Walkie-Talkie", instruction: "Reply with nothing at all: the app has hung up, and the phone is reading it." };
         }
         if (effective === "read" && latestMessageId) {
           const reply = { itemId: item.id, messageId: latestMessageId };
@@ -3857,7 +3881,7 @@ export async function runTool(
             .catch((e) => log(`reading: couldn't prepare ${found.item.id}'s reply ahead (${errorText(e)})`));
           intoLoop();
           ctx.requestEnd({ kind: "reading", handle: found.handle });
-          return { reading: true, loop: true, handle: found.handle, skill: skill?.name ?? "Ping-Pong", instruction: "Reply with nothing at all: the app has hung up, and the phone is reading it." };
+          return { reading: true, loop: true, handle: found.handle, skill: skill?.name ?? "Walkie-Talkie", instruction: "Reply with nothing at all: the app has hung up, and the phone is reading it." };
         }
         if (effective === "read" && chunks.length) {
           const made = prepareReplyWalkReading(
@@ -3882,7 +3906,7 @@ export async function runTool(
           });
           intoLoop();
           ctx.requestEnd({ kind: "reading", handle: found.handle });
-          return { reading: true, loop: true, handle: found.handle, skill: skill?.name ?? "Ping-Pong", instruction: "Reply with nothing at all: the app has hung up, and the phone is reading it." };
+          return { reading: true, loop: true, handle: found.handle, skill: skill?.name ?? "Walkie-Talkie", instruction: "Reply with nothing at all: the app has hung up, and the phone is reading it." };
         }
         return null;
       };
@@ -3908,13 +3932,13 @@ export async function runTool(
         deps.store.saveHandoff(ctx.conversationId, { handle: found.handle, hold: true, loop: loopHandoff }, now);
           intoLoop();
           ctx.requestEnd({ kind: "paused", handOff: true });
-        return { holding: true, waiting: true, loop: true, handle: found.handle, skill: skill?.name ?? "Ping-Pong", instruction: HOLDING };
+        return { holding: true, waiting: true, loop: true, handle: found.handle, skill: skill?.name ?? "Walkie-Talkie", instruction: HOLDING };
       };
 
       if (startArg === "read") {
         const readResult = await enterRead();
         if (readResult) return readResult;
-        return { error: `${found.handle} has no finished reply to read yet. Ask if they want to hold for its reply or dictate a message to start Ping-Pong.` };
+        return { error: `${found.handle} has no finished reply to read yet. Ask if they want to hold for its reply or dictate a message to start Walkie-Talkie.` };
       }
 
       if (startArg === "hold") {
@@ -3923,7 +3947,7 @@ export async function runTool(
           if (readResult) return readResult;
         }
         if (!working && !awaitingSentReply) {
-          return { error: `${found.handle} isn't running right now. Ask if they want to dictate a message first to start Ping-Pong.` };
+          return { error: `${found.handle} isn't running right now. Ask if they want to dictate a message first to start Walkie-Talkie.` };
         }
         return enterHold();
       }
@@ -3944,7 +3968,7 @@ export async function runTool(
       });
           intoLoop();
           ctx.requestEnd({ kind: "dictating", handle: found.handle });
-      return { dictating: true, loop: true, handle: found.handle, skill: skill?.name ?? "Ping-Pong", instruction: DICTATING };
+      return { dictating: true, loop: true, handle: found.handle, skill: skill?.name ?? "Walkie-Talkie", instruction: DICTATING };
     }
     case "quiet": {
       // Quiet for a while by voice (stage 3.4; Fable, topic 10): fixed lines, said word for word, no yes.

@@ -2,7 +2,8 @@
 // (fixtures/acp/agent.mjs) continuing and starting sessions through the detached runner, and what a launch sets.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { inspect } from "node:util";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -70,6 +71,61 @@ test("a Gemini session file: its edits, rewinds and patches applied; Gemini's ow
     messages: [{ id: "a", timestamp: at(1), type: "user", content: "Hello" }, { id: "b", timestamp: at(2), type: "gemini", content: "Hi." }] }));
   const o = new GeminiSession(old); o.read();
   assert.equal(o.projection.replies[0]?.text, "Hi.");
+  removeDir(dir);
+});
+
+test("a Gemini session keeps what's said and that a tool ran, never what the tools returned", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemini-kept-")), path = join(dir, "session-2026-11-21T10-00-abcdef12.jsonl");
+  const CANARY = "tool-output-canary", result = [{ functionResponse: { id: "c1", name: "read_file", response: { output: CANARY } } }];
+  const calls = [{ id: "c1", name: "replace", args: { new_string: CANARY }, result, resultDisplay: { originalContent: CANARY, newContent: CANARY } }];
+  const holds = (s: GeminiSession) => inspect(s, { depth: Infinity, maxStringLength: Infinity, maxArrayLength: Infinity }).includes(CANARY);
+  const head = { sessionId: "abcdef12-0000-4000-8000-000000000000", projectHash: "h", startTime: at(0), lastUpdated: at(0), kind: "main" };
+  const messages = [
+    { id: "u1", timestamp: at(1), type: "user", content: [{ inlineData: { data: CANARY } }, { text: "Fix the build" }] },
+    { id: "g1", timestamp: at(2), type: "gemini", content: "Looking.", thoughts: [{ description: CANARY }], toolCalls: calls },
+  ];
+  writeFileSync(path, lines(head, ...messages, { $set: { messages, memoryScratchpad: { workflowSummary: CANARY } } }));
+  const s = new GeminiSession(path); s.read();
+  assert.equal(s.projection.progress, "Looking.");
+  assert.ok(!holds(s));
+  // Masking a result, and changing the words, leave it mid-turn: its tool still ran.
+  appendFileSync(path, lines({ $patch: { id: "g1", toolCalls: [{ id: "c1", result }] } }, { $patch: { updates: [{ id: "g1", content: [{ text: "Still looking." }, { functionCall: { args: CANARY } }] }] } }));
+  s.read();
+  assert.deepEqual([s.projection.status, s.projection.unanswered, s.projection.progress, s.projection.replies], ["idle", true, "Still looking.", []]);
+  assert.ok(!holds(s));
+  // Written again without a call, half a line at a time: the reply counts once its line is whole.
+  const line = lines({ id: "g1", timestamp: at(3), type: "gemini", content: "Fixed it.", toolCalls: [] });
+  appendFileSync(path, line.slice(0, 40)); s.read();
+  assert.equal(s.projection.status, "idle");
+  appendFileSync(path, line.slice(40)); s.read();
+  assert.deepEqual([s.projection.status, s.projection.replies[0]?.text], ["completed", "Fixed it."]);
+  // An error fails a turn whose tool ran.
+  appendFileSync(path, lines({ id: "g2", timestamp: at(4), type: "gemini", content: "", toolCalls: calls }, { id: "e1", timestamp: at(5), type: "error", content: "Quota exceeded" })); s.read();
+  assert.equal(s.projection.status, "failed");
+  assert.ok(!holds(s));
+  // Releases before JSON lines.
+  const old = join(dir, "session-2026-01-01T00-00-abcdef12.json");
+  writeFileSync(old, JSON.stringify({ ...head, summary: "The build", messages }));
+  const o = new GeminiSession(old); o.read();
+  assert.deepEqual([o.summary, o.userCount, o.projection.progress, o.projection.unanswered], ["The build", 1, "Looking.", true]);
+  assert.ok(!holds(o));
+  removeDir(dir);
+});
+
+test("a Gemini session too old to list is let go, and read whole again once it's written to", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemini-old-")), chats = join(dir, "tmp", "project", "chats"), path = join(chats, "session-2026-11-21T10-00-abcdef12.jsonl");
+  mkdirSync(chats, { recursive: true }); writeFileSync(join(dir, "tmp", "project", ".project_root"), dir);
+  writeFileSync(path, lines({ sessionId: "abcdef12-0000-4000-8000-000000000000", projectHash: "h", startTime: at(0), kind: "main" },
+    { id: "u1", timestamp: at(1), type: "user", content: "Hello" }, { id: "g1", timestamp: at(2), type: "gemini", content: "Hi." }));
+  const source = new GeminiSource({ dir, processes: () => [] }), held = () => source["readers"].size, since = Date.now() - 60_000;
+  const wrote = (ms: number) => utimesSync(path, ms / 1000, ms / 1000);
+  assert.equal(source.sessions(since, new Set()).length, 1); assert.equal(held(), 1);
+  wrote(since - 60_000);
+  assert.equal(source.sessions(since, new Set(["abcdef12-0000-4000-8000-000000000000"])).length, 1, "one 10 & 2 runs is read whatever its age");
+  assert.deepEqual(source.sessions(since, new Set()), []); assert.equal(held(), 0);
+  appendFileSync(path, lines({ id: "u2", timestamp: at(3), type: "user", content: "And now?" })); wrote(Date.now());
+  const [found] = source.sessions(since, new Set());
+  assert.deepEqual([found?.userCount, found?.projection.replies[0]?.text, found?.projection.unanswered], [2, "Hi.", true]);
   removeDir(dir);
 });
 

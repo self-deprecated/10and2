@@ -138,6 +138,56 @@ export class Stuck {
   }
 }
 
+/** A due time nearer than this keeps its timer where the host has an alarm too (`DueTimer.leave`): a grace, the test call. */
+export const NEAR_MS = 15_000;
+
+/**
+ * The one timer for what's due next (docs/launch/engine.md §7), the engine's and the Ringer's: it moves when the due time
+ * does, and goes when nothing is due. A pending timer keeps the cloud's object in memory, and billed, so there a far-off
+ * time is left to the alarm once the alarm is really set for it (`leave`). On Lattice there's no alarm: the timer stays.
+ */
+export class DueTimer {
+  private timer: Timer | null = null;
+  /** The due time `timer` is for (Infinity for none). */
+  at = Infinity;
+  private readonly clock: Clock;
+  private readonly run: () => void;
+
+  constructor(clock: Clock, run: () => void) {
+    this.clock = clock;
+    this.run = run;
+  }
+
+  /** What's due next, or null for nothing. A time already past keeps the timer on its way: looks in a row can't put it off. */
+  aim(at: number | null) {
+    const now = this.clock.now();
+    if (at !== null && (at === this.at || (at <= now && this.at <= at))) return;
+    this.stop();
+    if (at === null) return;
+    this.at = at;
+    this.timer = this.clock.setTimeout(() => {
+      this.timer = null;
+      this.at = Infinity;
+      this.run();
+    }, Math.max(0, at - now) + 50);
+    this.timer.unref();
+  }
+
+  /** The host's alarm is set for `alarm` (null for none): a timer no sooner than that, and not near, goes. */
+  leave(alarm: number | null) {
+    if (alarm !== null && alarm <= this.at && this.at - this.clock.now() > NEAR_MS) this.stop();
+  }
+
+  stop() {
+    if (this.timer) this.clock.clear(this.timer);
+    this.timer = null;
+    this.at = Infinity;
+  }
+}
+
+/** A host's alarm, set again for what's due now: when it comes, or null when it couldn't be set (or the host has none). */
+export type Arm = () => Promise<number | null> | undefined;
+
 /** How long ago, for the ear: "just now", "12 minutes ago", "3 hours ago", "2 days ago". */
 /** This machine as it's said: its host name, capitalized ("Lattice"). */
 export function spokenHost(): string {

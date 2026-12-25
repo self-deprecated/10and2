@@ -1,5 +1,5 @@
 // Modes that nest: a per-account stack of mode frames (docs/launch/mode-stack.md). The Lobby is the empty stack; a
-// Rundown, Point by Point, Decisions (or Thread Triage), Focus on one thread, Dictate, Ping-Pong and Brain Dump are
+// Rundown, Point by Point, Decisions (or Thread Triage), Focus on one thread, Dictate, Walkie-Talkie and Brain Dump are
 // levels above it. A frame points at its walk (walk.ts, decisions.ts), never copies its cursor, so leaving and coming
 // back keeps your place. A mode is a skill's archetype, named by the
 // skill that opened it: a custom thread-walk skill is a "rundown" frame shown by its own name.
@@ -272,7 +272,7 @@ export function haltDeckCommits(store: ModeStore & Pick<Store, "proposal" | "put
 }
 
 /**
- * A session opens: a dictation that's over is left (whatever comes back, the call is on again), so is a Ping-Pong loop
+ * A session opens: a dictation that's over is left (whatever comes back, the call is on again), so is a Walkie-Talkie loop
  * (the call is on again: its loop has ended) and a Brain Dump still being dictated; a Brain Dump's threads back in the
  * call (`batchId`, the `gishgallop` opening) are its level, on top of where the user was. A brand-new call parks what's
  * open, so it's offered rather than carried on unasked (Jordan, 28 November). Every other opening (a reconnect, a
@@ -328,7 +328,7 @@ export function levelsOf(store: ModeStore & Pick<Store, "get">, stack: ModeStack
       return { kind: f.kind, text: skillName(f.skillId, fallback), ...(raw ? { n: Math.max(raw.at + 1, 0), of: raw.cards.length, ...(raw.source.kind === "reply" ? { handle: raw.source.handle } : {}) } : {}) };
     }
     if (f.kind === "focus") return { kind: f.kind, text: f.handle ?? "One thread", ...(f.handle ? { handle: f.handle } : {}) };
-    if (f.kind === "ping_pong") return { kind: f.kind, text: skillName(f.skillId, "Ping-Pong"), ...(f.handle ? { handle: f.handle } : {}) };
+    if (f.kind === "ping_pong") return { kind: f.kind, text: skillName(f.skillId, "Walkie-Talkie"), ...(f.handle ? { handle: f.handle } : {}) };
     if (f.kind === "brain_dump") {
       const b = f.batchId ? store.dictateBatch(f.batchId) : null;
       // How many it was split into, and which one is next: those started or saved are decided.

@@ -17,6 +17,9 @@ import { proof, proves, randomHex, replaceFile } from "./util.ts";
 /** Set for the supervisor itself: the copy that's already hidden supervises instead of starting itself again. */
 export const HIDDEN = "TENANDTWO_LOGIN_SERVICE";
 
+/** The supervisor and the connector it launches must belong to the same installation. */
+export const loginArgs = (job: Job) => ["login-service", job.name, ...(job.name === "connector" ? [`--service-name=${job.installation}`] : [])];
+
 /**
  * The restart policy's times, in ms: the first wait, the longest, how long a run counts as settled, and the stop's grace;
  * and how long to wait between tries for its control pipe's name.
@@ -67,8 +70,8 @@ export function rotate(log: string, max = 5 * 1024 * 1024) {
  * PATH setup saw.
  */
 type Saved = { token: string; secret: string; path: string };
-export const loginFile = (job: Job, env: NodeJS.ProcessEnv = process.env) => join(stateDirectory(env), `login-${job.name}.json`);
-export const logFile = (job: Job, env: NodeJS.ProcessEnv = process.env) => join(stateDirectory(env), job.logName);
+export const loginFile = (job: Job, env: NodeJS.ProcessEnv = process.env) => join(stateDirectory(env, job.installation), `login-${job.name}.json`);
+export const logFile = (job: Job, env: NodeJS.ProcessEnv = process.env) => join(stateDirectory(env, job.installation), job.logName);
 
 export function readLogin(file: string): Partial<Saved> {
   const hex = (s: unknown) => typeof s === "string" && /^[0-9a-f]{32}$/.test(s) ? s : undefined;
@@ -298,7 +301,7 @@ export async function supervise(o: Supervision): Promise<void> {
 export async function loginService(job: Job, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const self = [process.execPath, ...process.execArgv, process.argv[1]!];
   if (env[HIDDEN] !== "1") {
-    spawnCommand(self[0]!, [...self.slice(1), "login-service", job.name], { detached: true, stdio: "ignore", cwd: homedir(), env: { ...env, [HIDDEN]: "1" } })
+    spawnCommand(self[0]!, [...self.slice(1), ...loginArgs(job)], { detached: true, stdio: "ignore", cwd: homedir(), env: { ...env, [HIDDEN]: "1" } })
       .on("error", () => {}).unref();
     return;
   }

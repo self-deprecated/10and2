@@ -1,5 +1,6 @@
 // Spoken handles: the names the voice agent uses instead of IDs. A handle is the thread's own title, said aloud,
 // because that's what the user sees in T3; titles can repeat, so uniqueness and resolution are done in code.
+import type { Adapter } from "./adapter.ts";
 
 // A spoken handle can also include a project or machine with these symbols. Read them the same way everywhere.
 const spelledOut = (s: string) => s.replace(/→|->|=>/g, " to ").replaceAll("&", " and ")
@@ -116,7 +117,8 @@ export function speechTokens(s: string): string[] {
     else if (/^[,，、]$/.test(part)) out.push(COMMA);
     else out.push(...heardWords(part));
   }
-  return out;
+  // A thread in no project is said "with no project", as the voice is told to, or "in No project": one and the same.
+  return out.map((w, i) => (w === "in" && /^(?:no|unknown)$/.test(out[i + 1] ?? "") && out[i + 2] === "project" ? "with" : w));
 }
 
 /**
@@ -247,6 +249,50 @@ export function keyWords(s: string, one = false): string[] {
   return [...new Set(wordsOf(s, one).map(stem))];
 }
 
+/**
+ * A name's words and how it sounds, kept: a call checks what the voice says against every thread's name, settled ones
+ * too. On 24 December, with 1,325 of them, one sentence naming 11 threads was compared by parsing each name again each
+ * time, for over 30 s: Cloudflare reset the brain mid-call.
+ */
+const parsedNames = new Map<string, { words: string[]; key: string }>();
+const MAX_PARSED = 10_000;
+function parsedName(name: string) {
+  let p = parsedNames.get(name);
+  if (!p) {
+    if (parsedNames.size >= MAX_PARSED) parsedNames.clear();
+    parsedNames.set(name, (p = { words: keyWords(name, true), key: sayKey(name) }));
+  }
+  return p;
+}
+
+/** What was said, parsed once for all the names it's checked against. `named`: the words of each name it says, or null. */
+export type Heard = { said: string; words: Set<string>; key: string; named: Map<string, Set<string> | null> };
+export const heardIn = (said: string): Heard => ({ said, words: new Set(keyWords(said, true)), key: ` ${sayKey(said)} `, named: new Map() });
+const parsed = (said: string | Heard) => (typeof said === "string" ? heardIn(said) : said);
+
+/** The words of `name` that were heard, when that's enough of them to name it (`mentions`); else null. */
+function wordsHeard(heard: Heard, name: string): Set<string> | null {
+  let found = heard.named.get(name);
+  if (found === undefined) {
+    const { words, key } = parsedName(name);
+    const said = words.filter((w) => heard.words.has(w));
+    const need = words.length <= 3 ? words.length : Math.ceil((words.length * 2) / 3);
+    const names = words.length ? said.length >= need : !!key && heard.key.includes(` ${key} `);
+    heard.named.set(name, (found = names ? new Set(said) : null));
+  }
+  return found;
+}
+
+/** `mentionsThread`. `others` may be only the names it says: no other matters. */
+function namesBest(heard: Heard, name: string, others: string[]): boolean {
+  const mine = wordsHeard(heard, name);
+  if (!mine) return false;
+  const { key } = parsedName(name);
+  return !others.some((o) => {
+    const theirs = wordsHeard(heard, o);
+    return !!theirs && theirs.size > mine.size && parsedName(o).key !== key && [...mine].every((w) => theirs.has(w));
+  });
+}
 
 /**
  * Whether `said` names this thread rather than another whose name better explains the same words:
@@ -254,15 +300,14 @@ export function keyWords(s: string, one = false): string[] {
  * "Debug flag 15:51 UTC" mentions "Debug flag 15:51 UTC", not "Debug flag 15:19 UTC".
  * When in doubt it says no, which only keeps a reply as news.
  */
-export function mentionsThread(said: string, name: string, others: string[]): boolean {
-  if (!mentions(said, name)) return false;
-  const heard = new Set(keyWords(said, true));
-  const mine = keyWords(name, true).filter((w) => heard.has(w));
-  return !others.some((o) => {
-    if (sayKey(o) === sayKey(name) || !mentions(said, o)) return false;
-    const theirs = new Set(keyWords(o, true).filter((w) => heard.has(w)));
-    return theirs.size > mine.length && mine.every((w) => theirs.has(w));
-  });
+export function mentionsThread(said: string | Heard, name: string, others: string[]): boolean {
+  return namesBest(parsed(said), name, others);
+}
+
+/** `said` without "in <project>", which says where something is: it names no thread called by the project's words. */
+export function withoutPlace(said: string, group: string): string {
+  const place = norm(group.split(",")[0] ?? "");
+  return place ? ` ${norm(said)} `.split(` in ${place} `).join(" ") : said;
 }
 
 /** Words that move a conversation along rather than say anything about a thread: "okay, next up, let's look at …". */
@@ -282,13 +327,17 @@ const STEERING = new Set(
 const REPORTS_QUESTION = /\b(?:asks|asking|asked|wants to know|is wondering|waiting (?:on|for)|needs (?:a |your )?(?:decision|ok|okay|answer|input))\b/i;
 const STEERING_QUESTION = /^(?:(?:i|we)(?:(?:'|\u2019)(?:m|re|ve|d|ll)|\s+(?:am|was|were|want|wanna|wonder|have|need|think))|(?:should|shall|would|could|can|do|did|will|want)\s+(?:i|we|you|me))\b/i;
 
-export function tellsAbout(said: string, name: string, group: string, others: string[]): boolean {
+export function tellsAbout(sentence: string | Heard, name: string, group: string, others: string[]): boolean {
+  const heard = parsed(sentence);
+  const { said } = heard;
   const trimmed = said.trim();
-  if ((trimmed.endsWith("?") && (STEERING_QUESTION.test(trimmed) || !REPORTS_QUESTION.test(trimmed))) || !mentionsThread(said, name, others)) return false;
+  if ((trimmed.endsWith("?") && (STEERING_QUESTION.test(trimmed) || !REPORTS_QUESTION.test(trimmed)))) return false;
+  if (!wordsHeard(heard, name)) return false;
+  const spoken = others.filter((o) => wordsHeard(heard, o));
+  if (!namesBest(heard, name, spoken)) return false;
   const project = new Set(keyWords(group, true));
   // A thread named only by its project's words isn't said by "in <project>", which goes with another thread's name.
-  const place = norm(group.split(",")[0] ?? "");
-  if (place && keyWords(name, true).every((w) => project.has(w)) && !mentionsThread(` ${norm(said)} `.split(` in ${place} `).join(" "), name, others)) return false;
+  if (keyWords(name, true).every((w) => project.has(w)) && !mentionsThread(withoutPlace(said, group), name, others)) return false;
   const tokens = digits(norm(said).split(" ").filter(Boolean), true).filter(significant).map(stem);
   // Where a name is said: the start of the run of words that has most of it, so "Fix login redirect … Update login
   // screen" finds each name where it is, not at the first "login".
@@ -308,21 +357,14 @@ export function tellsAbout(said: string, name: string, group: string, others: st
   // A name whose every word is the project's isn't another thread said: on 25 November a thread named only by its
   // project's word cut every "…, in <project> on Lattice, …" short, and no rundown slot was heard. One that has a word
   // of its own is ("Onboarding Copy" after "Driver Onboarding", in driver), though this thread's name has that word too.
-  const named = others.filter((o) => sayKey(o) !== sayKey(name) && !keyWords(o, true).every((w) => project.has(w)) && mentionsThread(said, o, others));
+  const named = spoken.filter((o) => parsedName(o).key !== parsedName(name).key && !parsedName(o).words.every((w) => project.has(w)) && namesBest(heard, o, spoken));
   const about = tokens.slice(named.length ? from : 0, Math.min(tokens.length, ...named.map(at).filter((i) => i > from)));
   return new Set(about.filter((t) => !known.has(t) && !STEERING.has(t))).size >= 2;
 }
 
 /** Whether `said` names `name` the way the briefing's names are heard: most of its words (all, for up to three). */
-export function mentions(said: string, name: string): boolean {
-  const words = keyWords(name, true);
-  if (!words.length) {
-    const key = sayKey(name);
-    return !!key && (" " + sayKey(said) + " ").includes(" " + key + " ");
-  }
-  const heard = new Set(keyWords(said, true));
-  const need = words.length <= 3 ? words.length : Math.ceil((words.length * 2) / 3);
-  return words.filter((w) => heard.has(w)).length >= need;
+export function mentions(said: string | Heard, name: string): boolean {
+  return !!wordsHeard(parsed(said), name);
 }
 
 export type Named = { id: string; handle: string; group: string; title: string };
@@ -359,8 +401,9 @@ export function uniqueHandles(items: Named[]): Map<string, string> {
   return out;
 }
 
-/** Where a thread is, as said after its name: "in driver", "in expo, on Quartz", "with no project". */
-export const inGroup = (group: string) => (/^(no|unknown) project$/i.test(group.trim()) ? `with ${group.trim().toLowerCase()}` : `in ${group}`);
+/** Where a thread is, as said after its name: "in driver", "in expo, on Quartz", "with no project, on Lattice". */
+export const inGroup = (group: string) =>
+  /^(?:no|unknown) project(?:$|, on )/i.test(group.trim()) ? group.trim().replace(/^\w+ project/i, (none) => `with ${none.toLowerCase()}`) : `in ${group}`;
 
 /**
  * A thread as Driver says it: its name and its project, "Agent Reel, in sd". A name made unique by its project
@@ -384,6 +427,18 @@ const exactly = (spoken: string, items: Named[]) => {
   const key = nameKey(spoken);
   return items.filter((it) => nameKey(it.handle) === key || nameKey(it.title) === key);
 };
+
+/**
+ * What to add when a name matches nothing and a computer leaves out settled threads (docs/launch/connector-threads.md):
+ * it may be one of those, and how it comes back. Empty when none is left out.
+ */
+export function olderNote(adapter: Partial<Pick<Adapter, "connectionStatus">>): string {
+  const left = (adapter.connectionStatus?.() ?? []).filter((c) => c.threads && c.threads.left > 0);
+  if (!left.length) return "";
+  const days = new Set(left.map((c) => c.threads!.days));
+  const [n] = days.size === 1 ? days : [];
+  return ` Settled threads with nothing new ${n ? `in the last ${n === 1 ? "day" : `${n} days`}` : "for a while"} aren't listed here. If it could be one of those, say so, and that a message to it in its own app brings it back.`;
+}
 
 /**
  * Which thread the user means, in this order: the thread a name already meant earlier in the conversation (`aliasId`),

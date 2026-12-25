@@ -440,3 +440,11 @@ test("ceilingRefusal explains what happened and tells the user how to raise the 
   assert.match(agentMsg, /permission ceiling: auto/);
   assert.match(agentMsg, /agents\.codex\.maxRuntimeMode/);
 });
+
+test("settledDays is a whole number of days or \"all\", 14 unless set", () => {
+  const policy = (settledDays?: unknown) => parsePolicy(JSON.stringify({ brain: "ws://127.0.0.1:9/connector", settledDays }));
+  assert.equal(policy().settledDays, 14);
+  assert.equal(policy(1).settledDays, 1);
+  assert.equal(policy("all").settledDays, "all");
+  for (const bad of [0, -1, 1.5, 3651, "14", null, true]) assert.throws(() => policy(bad), /settledDays must be/);
+});

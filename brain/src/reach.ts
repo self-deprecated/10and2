@@ -52,7 +52,7 @@ export const GRACE_MS = 6_000;
  * meanwhile never reaches the phone. A ring keeps its 6 s.
  */
 export const APPROVAL_MS = 60_000;
-/** Untold news is kept this long; a question only while it's still open (`NEWS_MS`, §3 Deliveries). */
+/** Default life of untold news (§3 Deliveries). Business follows wait for a call. Questions must still be open. */
 export const NEWS_MS = 24 * 3600_000;
 /** A ring Apple accepted is missed unless its call-back is established within this (iOS rings 45 s, then connecting). */
 export const MISSED_MS = 75_000;
@@ -102,6 +102,13 @@ export type Duty = {
   judged?: "needs_you" | "judge" | "yes" | "unchecked";
   night?: boolean;
   allow?: true;
+  /**
+   * Its rule tells that the thread replied, and nothing more: heard, the reply leaves it nothing to tell (`repliedOnly`).
+   * Set where a rule fires on a reply as such, never where it fires on what became of it (a failure, its tests, a check
+   * still to be made). Absent is kept, so a new kind of news is told twice at worst, until someone decides. Older code
+   * ignores it, and what it queued is kept.
+   */
+  replied?: true;
 };
 
 /**
@@ -296,13 +303,46 @@ export type ReachOut = {
    * minutes its notification waits for it from the first try (engine.ts `MAKE_MS`). Older code ignores it.
    */
   making?: number;
-  /** Stage 3.4: when the app opened on its thread (a question's escalation, example 11, is called off by it). */
+  /**
+   * Stage 3.4: when the app opened on its thread: a question's escalation (example 11) is called off by it. On a reply,
+   * only while its call rang: answered, the call still tells it; missed, it's told (engine.ts `missedRings`).
+   */
   opened?: number;
   /** Stage 3.5: a judged line's yes, its check's reason (the card's ask, or the clause's why), for its notification. */
   reason?: string | null;
   /** Ring origin persisted at delivery: standing-rule or CLI agent rings connect only on answer and isolate agent pause. */
   ringOrigin?: "user" | "rule" | "agent";
 };
+
+/** Which kinds of news hearing a reply can leave with nothing to tell. A new kind doesn't compile until it's decided. */
+const REPLIED_KIND: Record<ReachOut["kind"], boolean> = {
+  reply: true,
+  question: false, // Asked, not said: it goes when it's answered.
+  offline: false, // A computer's.
+  brief: false, // Several threads'.
+  later: false, // What became of a send or a start.
+  held: false, // A command waiting for the user.
+};
+/** Which of a reply's news's fields say no more than whose reply it is; each other one, when it's there, says something the reply's words don't. */
+const REPLIED_NEWS: Record<keyof News, boolean> = {
+  itemId: true, handle: true, machine: true, seen: true,
+  question: false,
+  status: false, // Failed or stopped: its last message can read "All done.".
+  tests: false, // What its tests did, from the computer.
+  still: false, // A watch that ran out.
+  check: false, // A check-in: how each thread stood.
+  brief: false, offline: false, later: false, held: false,
+  idle: false, // A project with nothing running.
+};
+
+/**
+ * Whether `r` says nothing more than that its thread replied, so that hearing the reply tells it. Anything else is kept
+ * by default, and so is one with a duty that says more (two rules can share a reply: one on replies, one on failures)
+ * and one whose own reading found its tests failed.
+ */
+export function repliedOnly(r: ReachOut): boolean {
+  return REPLIED_KIND[r.kind] === true && (Object.keys(r.news) as (keyof News)[]).every((k) => r.news[k] === undefined || REPLIED_NEWS[k] === true) && !r.tests && r.duties.length > 0 && r.duties.every((d) => d.replied === true);
+}
 
 /**
  * Whether a reply ends with a question, by code alone (relay's check, never a model's): its last non-empty line, trimmed,
@@ -383,7 +423,7 @@ export type Situation = {
   holding: readonly string[];
   /**
    * The modes' firewall with no live call (modes.ts; docs/launch/mode-stack.md): a phone holds inside a mode (a
-   * Ping-Pong loop, a reading or a hold from a rundown) and this is about a thread outside it, not let through. It waits.
+   * Walkie-Talkie loop, a reading or a hold from a rundown) and this is about a thread outside it, not let through. It waits.
    */
   walled?: boolean;
   /** A ring can go: this brain can push, a phone registered for rings (Call me back on), and the level rings for it. */

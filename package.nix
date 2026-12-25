@@ -29,7 +29,9 @@ in
       ln -s $sourceRoot/brain brain
     '';
     nodejs = nodejs_24;
-    npmDepsHash = "sha256-8yD9vLixWShv/vHfEqv14aMtfwPso1mWJ45v++1Sv38=";
+    # npm caches the local Switchyard tarball during the offline install.
+    makeCacheWritable = true;
+    npmDepsHash = "sha256-FmilubtFUl/wWHQINtcqPzrzHTu9y1Rus+q7COlayZQ=";
     # The same bundled files npm publishes (`npm run build`): no TypeScript or node_modules at runtime.
     installPhase = ''
       runHook preInstall

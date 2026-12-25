@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Runner } from "../src/credential.ts";
 import { Ledger, ledgerHeld } from "../src/ledger.ts";
-import { BRAIN, CONNECTOR, connectorRunning, RUN_KEY, runEntry, Service, STARTUP_APPROVED } from "../src/service.ts";
+import { BRAIN, CONNECTOR, connectorJob, connectorRunning, RUN_KEY, runEntry, Service, STARTUP_APPROVED } from "../src/service.ts";
 import { ask, backoff, controlPipe, HIDDEN, loginFile, mergePath, readLogin, restartsAfter, rotate, saveLogin, supervise, withPath } from "../src/supervisor.ts";
 import { randomHex, replaceFile } from "../src/util.ts";
 import { assertPrivate, ipcPath, NODE, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
@@ -326,8 +326,8 @@ test("on Windows, autostart adds a Run entry that runs 10and2 from the PATH thro
   assert.equal(service.unavailable(l), null);
   const s = await service.install(l);
   assert.deepEqual(w.asked.slice(0, 3), ["control stop", "reg add 10and2", "start"]);
-  assert.equal(w.values.get("10and2"), '"C:\\Windows\\System32\\cmd.exe" /d /c 10and2 login-service connector');
-  assert.deepEqual(w.started[0]!.command, [...l.program, "login-service", "connector"]);
+  assert.equal(w.values.get("10and2"), '"C:\\Windows\\System32\\cmd.exe" /d /c 10and2 login-service connector --service-name=10and2');
+  assert.deepEqual(w.started[0]!.command, [...l.program, "login-service", "connector", "--service-name=10and2"]);
   assert.equal(w.started[0]!.env[HIDDEN], "1", "started as the supervisor itself, with no window to close");
   assert.deepEqual(s, { installed: true, running: true, where: `${RUN_KEY}\\10and2`, logs: join(dir, "state", "10and2", "10and2.log") });
   const saved = readLogin(loginFile(CONNECTOR, w.env));
@@ -367,6 +367,51 @@ test("on Windows, your own brain gets its own Run entry and supervisor", async (
   assert.ok([...w.pipes][0]!.startsWith("\\\\.\\pipe\\10and2-brain-"));
 });
 
+test("the Windows managed login replaces only the personal startup entry and uses its own supervisor", async (t) => {
+  const dir = temp(t), w = fakeWindows(dir);
+  const config = join(dir, "managed.json");
+  writeFileSync(config, JSON.stringify({ brain: "https://work.example.test" }));
+  const job = connectorJob({ TENANDTWO_MANAGED_CONFIG: config });
+  const l = { program: ["C:\\node.exe", "C:\\10and2.js"], path: w.npm };
+  await w.service().install(l);
+  const personal = readLogin(loginFile(CONNECTOR, w.env));
+  w.asked.length = 0;
+  const state = await w.service(job).install(l);
+  assert.ok(state.running);
+  assert.match(state.note ?? "", /personal connector no longer starts/);
+  assert.ok(w.asked.indexOf("reg delete 10and2") < w.asked.indexOf("reg add 10and2-business"));
+  assert.ok(!w.values.has("10and2"));
+  assert.match(w.values.get("10and2-business")!, /login-service connector --service-name=10and2-business$/);
+  assert.deepEqual(readLogin(loginFile(CONNECTOR, w.env)), personal);
+  assert.notEqual(readLogin(loginFile(job, w.env)).token, personal.token);
+});
+
+test("the Mac managed login unloads the old personal LaunchAgent before starting its own", async (t) => {
+  const home = temp(t);
+  const config = join(home, "managed.json");
+  writeFileSync(config, JSON.stringify({ brain: "https://work.example.test" }));
+  const job = connectorJob({ TENANDTWO_MANAGED_CONFIG: config });
+  const loaded = new Set<string>();
+  const runner: Runner = async (_cmd, [command, target, file]) => {
+    if (command === "bootout") loaded.delete(target.split("/").at(-1)!);
+    if (command === "print") return loaded.has(target.split("/").at(-1)!) ? "state = running" : null;
+    if (command === "bootstrap") {
+      if (file.includes(job.label)) assert.ok(!loaded.has(CONNECTOR.label));
+      loaded.add(file.includes(job.label) ? job.label : CONNECTOR.label);
+    }
+    return "";
+  };
+  const install = (active = CONNECTOR) => new Service({ home, env: {}, platform: "darwin", runner, job: active, sleep: async () => {} })
+    .install({ program: ["/usr/local/bin/10and2"], path: "/usr/local/bin" });
+  const old = await install();
+  assert.ok(loaded.has(CONNECTOR.label));
+  const current = await install(job);
+  assert.ok(current.running);
+  assert.deepEqual([...loaded], [job.label]);
+  assert.ok(!existsSync(old.where));
+  assert.match(read(current.where), /--service-name=10and2-business/);
+});
+
 test("on Windows, starting at login is refused, before anything is written, when 10and2 is on the PATH only for now (npx) or not at all", async (t) => {
   const dir = temp(t);
   const w = fakeWindows(dir);
@@ -397,9 +442,9 @@ test("on Windows, a TENANDTWO_COMMAND with spaces is one word to cmd.exe", (t) =
   const own = join(dir, "Jane Doe", "10and2.cmd");
   mkdirSync(join(dir, "Jane Doe"));
   writeFileSync(own, "@ECHO off\r\n");
-  assert.equal(runEntry(CONNECTOR, { SystemRoot: "D:\\Win", TENANDTWO_COMMAND: own }), `"D:\\Win\\System32\\cmd.exe" /d /s /c ""${own}" login-service connector"`);
+  assert.equal(runEntry(CONNECTOR, { SystemRoot: "D:\\Win", TENANDTWO_COMMAND: own }), `"D:\\Win\\System32\\cmd.exe" /d /s /c ""${own}" login-service connector --service-name=10and2"`);
   assert.equal(w.service(CONNECTOR, { TENANDTWO_COMMAND: own }).unavailable({ program: ["", ""], path: "" }), null);
-  assert.equal(runEntry(CONNECTOR, { TENANDTWO_COMMAND: "10and2-dev" }), '"C:\\Windows\\System32\\cmd.exe" /d /c 10and2-dev login-service connector');
+  assert.equal(runEntry(CONNECTOR, { TENANDTWO_COMMAND: "10and2-dev" }), '"C:\\Windows\\System32\\cmd.exe" /d /c 10and2-dev login-service connector --service-name=10and2');
 });
 
 test("on Windows, autostart from a terminal run as administrator adds the Run entry but starts nothing now, and leaves one running as it is", async (t) => {
@@ -413,7 +458,7 @@ test("on Windows, autostart from a terminal run as administrator adds the Run en
     w.asked.length = 0;
     const s = await w.service().install(l);
     assert.deepEqual(s, { installed: true, running: false, where: `${RUN_KEY}\\10and2`, logs, elevated: true });
-    assert.equal(w.values.get("10and2"), '"C:\\Windows\\System32\\cmd.exe" /d /c 10and2 login-service connector');
+    assert.equal(w.values.get("10and2"), '"C:\\Windows\\System32\\cmd.exe" /d /c 10and2 login-service connector --service-name=10and2');
     assert.deepEqual(w.started, [], "not started as a child of an administrator's terminal");
     assert.ok(!w.asked.includes("control stop"));
   }

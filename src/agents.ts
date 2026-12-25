@@ -19,12 +19,14 @@ import { copilotDir } from "./copilot/source.ts";
 import { processes } from "./acp/processes.ts";
 import { cursorConfigDir, cursorDataDir } from "./cursor/paths.ts";
 import { openChats } from "./cursor/open.ts";
+import { antigravityDir } from "./antigravity/source.ts";
+import { userDataDirs } from "./vscode/host.ts";
 
 export type Found = { agent: Agent; name: string; installed: boolean; version: string | null; sessions: number | null; open: number | null; hint?: string };
 
-export const NAMES: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
+export const NAMES: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", gemini: "Gemini CLI", copilot: "Copilot CLI", cursor: "Cursor", antigravity: "Antigravity", vscode: "VS Code", t3: "T3 Code", lovable: "Lovable", v0: "v0" };
 /** The order they're shown in. */
-export const ORDER: readonly Agent[] = ["claude", "codex", "pi", "opencode", "gemini", "copilot", "cursor", "t3", "lovable", "v0"];
+export const ORDER: readonly Agent[] = ["claude", "codex", "pi", "opencode", "gemini", "copilot", "cursor", "antigravity", "vscode", "t3", "lovable", "v0"];
 const RECENT_MS = 14 * 86_400_000;
 
 /** How long a command that hasn't answered may go on before it's stopped: a first run may be installing itself. */
@@ -110,9 +112,10 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
   const cursorDir = cursorConfigDir(env);
   const cursorChats = join(cursorDir, "chats");
   const cursorIdePresent = hasCursorDir(env);
+  const userHome = env.HOME || env.USERPROFILE || home, antigravity = join(antigravityDir(userHome), "conversations");
   const gemini = geminiDir(env), copilot = copilotDir(env);
-  const commands: [Agent, string][] = [["claude", "claude"], ["codex", "codex"], ["pi", "pi"], ["opencode", "opencode"], ["t3", t3Cli], ["gemini", "gemini"], ["copilot", "copilot"], ["cursor", "cursor-agent"]];
-  const [claude, codex, pi, opencode, t3, geminiV, copilotV, cursor] = await Promise.all(commands.map(([agent, bin]) => only && !only(agent) ? null : onPath(bin, env, answerMs, leave)));
+  const commands: [Agent, string][] = [["claude", "claude"], ["codex", "codex"], ["pi", "pi"], ["opencode", "opencode"], ["t3", t3Cli], ["gemini", "gemini"], ["copilot", "copilot"], ["cursor", "cursor-agent"], ["antigravity", "agy"]];
+  const [claude, codex, pi, opencode, t3, geminiV, copilotV, cursor, agy] = await Promise.all(commands.map(([agent, bin]) => only && !only(agent) ? null : onPath(bin, env, answerMs, leave)));
   const cursorMissingCli = (!only || only("cursor")) && cursor === null && cursorIdePresent;
   const found: Found[] = [
     { agent: "claude", name: NAMES.claude, installed: claude !== null || existsSync(join(claudeDir, "projects")), version: claude || null,
@@ -131,6 +134,9 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
       sessions: recentFiles(join(gemini, "tmp"), /^session-.*\.jsonl?$/, 2), open: (only && !only("gemini")) || (geminiV === null && !existsSync(join(gemini, "tmp"))) ? null : processes(isGemini).length },
     { agent: "copilot", name: NAMES.copilot, installed: copilotV !== null || existsSync(join(copilot, "session-state")), version: copilotV || null,
       sessions: recentFiles(join(copilot, "session-state"), /^events\.jsonl$/, 1), open: openCopilots(join(copilot, "session-state")) },
+    { agent: "antigravity", name: NAMES.antigravity, installed: agy !== null || existsSync(antigravity), version: agy || null, sessions: recentFiles(antigravity, /\.db$/, 0), open: null },
+    // VS Code has no command to ask on most computers: its own data folder says it's used. What it has open, it says itself.
+    { agent: "vscode", name: NAMES.vscode, installed: userDataDirs(env, process.platform, userHome).some((d) => existsSync(d)), version: null, sessions: null, open: null },
     // A `t3` that failed without a version still counts where T3 has run. Never without one: the connector reaches T3
     // through it, and stops when it can't.
     { agent: "t3", name: NAMES.t3, installed: t3 !== null || (existsSync(join(t3Home(env), "userdata")) && which(t3Cli, env) !== null), version: t3 || null, sessions: null, open: null },
@@ -157,7 +163,7 @@ function hasCursorDir(env: NodeJS.ProcessEnv = process.env): boolean {
 export function cursorCliWarning(env: NodeJS.ProcessEnv = process.env, enabled = false): string | null {
   if (which("cursor-agent", env)) return null;
   if (!enabled && !hasCursorDir(env)) return null;
-  return "Cursor was detected on this computer, but the `cursor-agent` CLI isn't on PATH. 10 & 2 connects to Cursor's CLI agent, not the editor directly. Install it from https://cursor.com/cli, sign in with `cursor-agent login`, and verify with `cursor-agent --version`.";
+  return "Cursor was detected on this computer, but the `cursor-agent` CLI isn't on PATH. 10 & 2 starts new work in Cursor through its CLI agent. Install it from https://cursor.com/cli, sign in with `cursor-agent login`, and verify with `cursor-agent --version`.";
 }
 
 /** "2.1.321 · 14 sessions · 2 open now", or "not found". */

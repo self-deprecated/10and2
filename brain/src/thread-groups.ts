@@ -23,7 +23,7 @@ const folded = (s: string) => s.normalize("NFKC").toLowerCase().trim().replace(/
 const spoken = (s: string) => folded(s).replace(/ [·/–—-] /gu, " ");
 
 /** The caller chooses open or settled threads. Never learn a name from a hidden project or a helper. */
-export function threadGroups(items: WorkItem[], handles: Map<string, string>): ListedGroup[] {
+export function threadGroups(items: WorkItem[], handles: ReadonlyMap<string, string>): ListedGroup[] {
   const byId = new Map<string, WorkItem[]>();
   for (const i of items) {
     if (i.parentId !== null || !i.threadGroup) continue;

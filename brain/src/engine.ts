@@ -1,7 +1,8 @@
 // The engine (docs/launch/engine.md): when something happens, do something. Stage 2a builds its first standing rule,
 // following (the threads you follow tell you when an agent there asks something), and the reach policy's first steps
 // (reach.ts) for it and for today's call-backs: each fact becomes a reach-out, kept in the store until it's heard or
-// expires, and each attempt on a channel a delivery, at most one per (fact, channel). The call-back waits (waits.ts)
+// expires, and each attempt on a channel a delivery, at most one per (fact, channel), but for a missed call's
+// notification, which takes the place of one its news had before it rang. The call-back waits (waits.ts)
 // and the Ringer (ring.ts) stay; a wait that's over adds its duty to its facts' reach-outs, and its ring is one channel.
 //
 // Stage 3.1 adds following's replies, batched (the first at its grace, then the others in its window together, then a
@@ -66,11 +67,11 @@ import { Observations } from "./observations.ts";
 import { privacyOf } from "./privacy.ts";
 import { RUN_ENDS_MS } from "./reads.ts";
 import { cantSeeTests, green, passOver, passReplied, red, testsFirst, testsOf, testsTitle, tooOldForTests } from "./receipts.ts";
-import { answeredOf, askShown, awayNoteOf, backNoteOf, briefNoteOf, holdEndNoteOf, idleNoteOf, judgedNoteOf, wroteIn, BATCH_GAP_MS, BATCH_WINDOW_MS, batched, callBackWords, collapseOf, CONNECTING_MS, dueNow, dueOf, endsAsking, GRACE_MS, heldAsk, KEPT_MS, MISSED_MS, missedNoteOf, NEWS_MS, noteOf, offlineMissedOf, offlineNoteOf, openingOf, reach, replyNoteOf, ruleCollapse, standingNow, waitingCaller, whyOf, WROTE_RULE, type AlertPhone, type Delivery, type Duty, type News, type Note, type NoteSend, type ReachOut, type Situation, type Standing } from "./reach.ts";
+import { repliedOnly, answeredOf, askShown, awayNoteOf, backNoteOf, briefNoteOf, holdEndNoteOf, idleNoteOf, judgedNoteOf, wroteIn, BATCH_GAP_MS, BATCH_WINDOW_MS, batched, callBackWords, collapseOf, CONNECTING_MS, dueNow, dueOf, endsAsking, GRACE_MS, heldAsk, KEPT_MS, MISSED_MS, missedNoteOf, NEWS_MS, noteOf, offlineMissedOf, offlineNoteOf, openingOf, reach, replyNoteOf, ruleCollapse, standingNow, waitingCaller, whyOf, WROTE_RULE, type AlertPhone, type Delivery, type Duty, type News, type Note, type NoteSend, type ReachOut, type Situation, type Standing } from "./reach.ts";
 import { callerOf, phoneZoneIn, ringingNews, rings, type RingChannel, type Ringer } from "./ring.ts";
 import { AWAY_PREFIX, AWAY_SAID, awayRule, everyRule, FOLLOWING, FOLLOWING_SAID, followRule, headOf, ROLLBACK_MARK, validAway, validEvery, validFollow, type AwayRule, type EveryRule, type FollowRule, type Joined } from "./rules.ts";
 import type { Seen, Store } from "./store.ts";
-import { backoffAfter, describe, mapLimit, realClock, Stuck, type Clock, type Timer } from "./util.ts";
+import { backoffAfter, describe, DueTimer, mapLimit, realClock, Stuck, type Arm, type Clock, type Timer } from "./util.ts";
 import { notBeforeAt, REREAD_MS, REREAD_STEP_MS, settle, stillWorking, watchedLong, type Mode, type Wait, type Waits } from "./waits.ts";
 import { AWAY_STILL_ON, commuteModeReadback, lengthReadback, mainOf, NO_REPEATS, NO_ZONE, notBeforeReadback, NOTHING_TO_STOP, notWatching, sayRow, secondReadback, smallHoursReadback, SOONER, statementOf, STILL_FOLLOWED, STOP_FAILED, STOPPED_ALL, stoppedWatching, stopWholeQuestion, TIME_PASSED, timeReadback, timeWatchingOf, watchingAnswer, watchingOf, type Ask, type SpokenRow, type Verb } from "./watch-lines.ts";
 import { cardOf, formOf, keptLine, setLine, SHEET, SIRI_NOTES_OFF, siriLine, type Card, type Form, type How, type Reach, type Shown, type Spec, type Then, type When } from "./watch-card.ts";
@@ -83,7 +84,7 @@ import {
 import { anything, countsOf, happenedOf, toldOrder, type Opening } from "./brief-lines.ts";
 import { approveNoteOf } from "./faceid.ts";
 import { OFFLINE_MS, offlineAgo, offlineAt, offlineCaller, offlineFor, offlineNote, offlineOpening, offlineSince } from "./offline.ts";
-import { accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
+import { ACCOUNT_THREADS, accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
 import { LATER_PREFIX, laterRules, type Later } from "./later.ts";
 import { AUTO_PREFIX, AUTOS_MAX, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
 import { DEFAULT_PROFILES } from "./config.ts";
@@ -145,6 +146,8 @@ export type EngineDeps = {
   ringer?: Ringer;
   /** The alert sender (cloud/src/apns.ts); without one, notifications can't go and their news is kept. */
   notify?: NoteSend;
+  /** Business offers to tell followed news on the next call, even on a phone that never registers for push. */
+  followOnCall?: boolean;
   /** The account's level's limits (levels.ts; cloud/src/plan.ts `limitsOf`), read each time; Lattice's are Long Haul's. */
   limits?: () => Limits;
   /** A thread's name, as the briefing gives it. */
@@ -360,8 +363,7 @@ export class Engine implements RingChannel {
   private looking: Promise<void> | null = null;
   private again = false;
   private ticking: Promise<boolean> | null = null;
-  private timer: Timer | null = null;
-  private timerAt = Infinity;
+  private readonly timer: DueTimer;
   /** After a tick that threw: the backoff, and its timer isn't set before `retryAt` (§7, "No hot loops"). */
   private retry = 0;
   private retryAt = 0;
@@ -393,12 +395,13 @@ export class Engine implements RingChannel {
   constructor(d: EngineDeps) {
     this.d = d;
     this.clock = d.clock ?? realClock;
+    this.timer = new DueTimer(this.clock, () => void this.tick());
     this.track = d.track ?? (() => {});
     this.observations = new Observations(d.store);
     this.stuck = new Stuck("engine", d.log, d.store, this.clock.now());
     this.recover();
-    this.heardBefore();
     if (d.ringer) d.ringer.channel = this;
+    d.store.onSeen = (itemId, seen) => this.replyHeard(itemId, seen);
     // A call-back called off (the user's Stop, staying on, Stop in Watching, a thread unstarred out of it): what its
     // rule queued goes, so a later Call back from another notification never tells it.
     d.waits.calledOff = (w, itemId) => this.d.store.db.transaction(() => this.dropQueued(headOf(w).id, itemId));
@@ -467,12 +470,11 @@ export class Engine implements RingChannel {
   }
 
   /**
-   * Following's rule follows the phone record: made when the phone says Notifications are on with an alert token; ended
-   * when that stops (a DELETE of the alert token, Notifications off, another install replacing the record). Returns
-   * whether it's on.
+   * Except on a host that offers following by call, the rule follows the phone record: made when a phone says
+   * Notifications are on with an alert token, ended when that stops. Returns whether it's on.
    */
   follow(): boolean {
-    const wants = !!this.alertPhone();
+    const wants = this.d.followOnCall || !!this.alertPhone();
     const had = this.d.store.ruleRows().some((r) => r.id === FOLLOWING);
     if (wants && !had) {
       // Its threads join at its making (`joining`): from the view as last seen, else at its first look (a brain just
@@ -574,10 +576,21 @@ export class Engine implements RingChannel {
     this.soon();
   }
 
-  /** The view as it is now: each thread's open question gets its fact's key, followed threads fire, answered questions go. */
-  private see(items: WorkItem[], now: number) {
+  /**
+   * The view as it is now: each thread's open question gets its fact's key, followed threads fire, answered questions go;
+   * and, but for a first look (`viewedOnce`), the computers they're on.
+   */
+  private see(items: WorkItem[], now: number, computers = true) {
     this.items = new Map(items.map((i) => [i.id, i]));
     this.viewed = true;
+    this.observations.look(() => {
+      this.watch(items, now);
+      if (computers) this.watchOffline(now);
+    });
+  }
+
+  /** A look's steps, over one read of the threads' observations (`Observations.look`): nothing here awaits. */
+  private watch(items: WorkItem[], now: number) {
     // A thread running again: its next run with no time is a new fact, not the last one's (observations.ts `run`).
     for (const i of items) if (i.status === "running") this.observations.run(i.id, 0, now, true);
     const keys = new Map(items.map((i) => [i.id, this.observations.question(i, now)]));
@@ -585,14 +598,13 @@ export class Engine implements RingChannel {
     const rule = this.following();
     if (rule) this.watchFollowed(rule, keys, now);
     this.watchWrote(keys, now);
-    this.tidyReplies();
+    this.tidyReplies(now);
     this.movedOn(keys, now);
     this.watchHeld(now);
     this.watchAway(keys, now);
     this.watchLines(keys, now);
     this.watchAutos(keys, now);
     this.seenByYou(now);
-    this.watchOffline(now);
   }
 
   /**
@@ -756,11 +768,16 @@ export class Engine implements RingChannel {
       // Its place in the batch is kept: the window the older reply opened isn't opened again.
       let from = now;
       for (const r of this.d.store.reachOuts()) {
-        if (r.state !== "untold" || r.kind !== "reply" || r.key === key || r.news.itemId !== item.id || !r.duties.every((d) => d.rule === FOLLOWING)) continue;
+        if (r.state !== "untold" || r.kind !== "reply" || r.key === key || r.news.itemId !== item.id) continue;
+        if (!r.duties.every((d) => d.rule === FOLLOWING)) {
+          // A separate callback keeps the old fact for its normal lifetime, but only the newest reply waits for the next call.
+          if (this.requestedOnCall(r)) this.d.store.saveReachOut({ ...r, duties: r.duties.filter((d) => d.rule !== FOLLOWING) });
+          continue;
+        }
         if (!this.d.store.deliveries(r.key).some((d) => QUIET.has(d.channel))) from = Math.min(from, r.duties[0].from);
         this.d.store.saveReachOut({ ...r, state: "dropped" });
       }
-      this.addDuty(key, "reply", news, { rule: FOLLOWING, via, ring: false, tell: false, urgency: "batched", from }, undefined, now);
+      this.addDuty(key, "reply", news, { rule: FOLLOWING, via, ring: false, tell: false, urgency: "batched", from, replied: true }, undefined, now);
     });
     this.d.log(`engine: ${item.id} replied; ${via === "follow" ? "you follow it" : "you set it to notify you"}`);
   }
@@ -775,21 +792,27 @@ export class Engine implements RingChannel {
   /**
    * Following's replies not yet told, as they stand now: one the user heard is told; one whose thread now asks a
    * question (its notification is the news), or is set to tell no replies, leaves the batch (following's part goes).
+   * Heard, only the batch's part goes where another rule's says more, and none while a call is out for it (`calling`).
    */
-  private tidyReplies() {
+  private tidyReplies(now: number) {
     const stars = this.d.store.stars();
     for (const r of this.d.store.reachOuts()) {
-      // A line's reply in the batch (stage 3.5), heard meanwhile, is told too.
-      if (r.state === "untold" && r.kind === "reply" && !r.news.idle && r.duties.some((d) => d.via === "rule" && d.urgency === "batched") && this.heard(r.news)) {
-        this.told(r.key);
-        continue;
-      }
-      if (r.state !== "untold" || r.kind !== "reply" || !r.duties.some((d) => d.rule === FOLLOWING)) continue;
+      if (r.state !== "untold" || r.kind !== "reply" || r.news.idle) continue;
+      // Following's, and a line's in the batch (stage 3.5): heard meanwhile, they're told.
+      const [batch, others] = [r.duties.filter((d) => d.rule === FOLLOWING || (d.via === "rule" && d.urgency === "batched")), r.duties.filter((d) => d.rule !== FOLLOWING && !(d.via === "rule" && d.urgency === "batched"))];
+      if (!batch.length) continue;
       if (this.heard(r.news)) {
-        this.told(r.key);
+        if (this.calling(r, now)) continue;
+        if (!others.length || repliedOnly({ ...r, duties: others })) this.told(r.key);
+        else for (const d of batch) this.dropQueued(d.rule, r.news.itemId, "reply", r.key);
         continue;
       }
-      if (!tellsReplies(this.notifyFor(r.news.itemId, stars)) || this.items.get(r.news.itemId)?.pendingQuestion) this.dropQueued(FOLLOWING, r.news.itemId, "reply", r.key);
+      if (!batch.some((d) => d.rule === FOLLOWING)) continue;
+      const item = this.items.get(r.news.itemId);
+      // An offline laptop may have no live view. A connected one that no longer lists the thread
+      // has nothing left to read, so its follow must not be announced on every later call.
+      const gone = this.d.followOnCall && !item && this.reachable(r.news.itemId);
+      if (gone || !tellsReplies(this.notifyFor(r.news.itemId, stars)) || item?.pendingQuestion) this.dropQueued(FOLLOWING, r.news.itemId, "reply", r.key);
     }
   }
 
@@ -1198,7 +1221,7 @@ export class Engine implements RingChannel {
           ...(r.tests ? { tests: r.tests } : {}),
         };
         const ring = head.ring && ringing.has(r.itemId);
-        this.addDuty(key, question ? "question" : "reply", news, { rule: head.id, via: "callback", ring, tell: tell && r.asked !== false, urgency: ring ? "urgent" : "normal", from, ...pause }, w.conversationId, now);
+        this.addDuty(key, question ? "question" : "reply", news, { rule: head.id, via: "callback", ring, tell: tell && r.asked !== false, urgency: ring ? "urgent" : "normal", from, ...pause, ...(r.outcome === "finished" && !r.midRun ? { replied: true as const } : {}) }, w.conversationId, now);
       }
       // A long watch, or one with a mode, that ran out with threads still working (Fable, topic 7): one fact for the
       // wait, told once; a call only when it was only for trouble, else a notification.
@@ -1492,6 +1515,10 @@ export class Engine implements RingChannel {
     const rings = new Map<string, ReachOut[]>();
     for (const { d, r } of this.missedDue()) {
       if (d.missedAt! > now) continue;
+      if (r.kind === "reply" && r.opened !== undefined) {
+        this.told(r.key);
+        continue;
+      }
       const rule = r.duties.find((x) => x.ring || x.calls)?.rule ?? r.key;
       rings.set(rule, [...(rings.get(rule) ?? []), r]);
     }
@@ -1521,9 +1548,10 @@ export class Engine implements RingChannel {
     // the account has now (another install may have taken the record).
     rs = rs.flatMap((r) => (this.d.store.reachOut(r.key)?.state === "untold" && !this.missedDealt(r.key) ? [r] : []));
     if (!rs.length) return;
+    // Written again over one from before the ring (example 11's first notification), so `missedDealt` sees this one.
     const phone = this.alertPhone();
     if (!phone || !this.d.notify) {
-      for (const r of rs) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+      for (const r of rs) this.d.store.redeliver({ key: r.key, channel: "kept", state: "accepted", at: now });
       this.d.log(`engine: a call-back wasn't answered; ${rs.map((r) => r.news.itemId).join(", ")}'s news is kept for the next call`);
       return;
     }
@@ -1531,9 +1559,11 @@ export class Engine implements RingChannel {
     const w = this.waitOf(rule);
     const privacy = privacyOf(this.d.store);
     const note = missedNoteOf(rs, rule, { ...privacy, answers: this.limits().answerFromNotification, ...(w?.ready ? { caller: callerOf(w, privacy.names) } : {}) });
+    // Those whose news is on the phone already: this one refused, that's still so, for "Already answered." to replace.
+    const shown = rs.flatMap((r) => this.d.store.deliveries(r.key).filter((d) => d.channel === "notification" && (d.state === "accepted" || d.state === "unknown")));
     this.d.store.db.transaction(() => {
       for (const r of rs) {
-        this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now });
+        this.d.store.redeliver({ key: r.key, channel: "notification", state: "sending", at: now });
         // About several threads, under the call-back's collapse id: no notification of its own for "Already answered."
         const fresh = this.d.store.reachOut(r.key);
         if (fresh && note.collapseId !== collapseOf(fresh)) this.d.store.saveReachOut({ ...fresh, grouped: true });
@@ -1541,6 +1571,7 @@ export class Engine implements RingChannel {
     });
     for (const r of rs) this.flying.add(`notification\n${r.key}`);
     await this.sent(rs.map((r) => r.key), phone, note, now);
+    for (const d of shown) if (this.d.store.deliveries(d.key).some((x) => x.channel === "notification" && x.state === "refused")) this.d.store.updateDelivery(d);
   }
 
   // --- delivering ---
@@ -1558,7 +1589,7 @@ export class Engine implements RingChannel {
   }
 
   /**
-   * The modes' firewall with no live call: a phone holds (in a Ping-Pong loop, a reading or a hold) while a mode is open,
+   * The modes' firewall with no live call: a phone holds (in a Walkie-Talkie loop, a reading or a hold) while a mode is open,
    * and `r` is about a thread outside it that isn't let through. It waits, as in a call; once the user is back in one,
    * the call's own firewall has it. A stack left open after a call ended, with no phone holding, holds nothing.
    */
@@ -2042,9 +2073,11 @@ export class Engine implements RingChannel {
    */
   private allowing(r: ReachOut): ReachOut {
     let changed = false;
+    // Read once for all of them: each reading parses every rule you have.
+    let rules: LineRule[] | undefined;
     const duties = r.duties.map((d) => {
       if (d.via !== "rule" || !(d.calls || d.allow)) return d;
-      const rule = this.lineRules().find((x) => x.id === d.rule);
+      const rule = (rules ??= this.lineRules()).find((x) => x.id === d.rule);
       if (!rule?.read) return d;
       const want = this.asksOK(rule);
       if (!!d.allow === want) return d;
@@ -2300,7 +2333,7 @@ export class Engine implements RingChannel {
       changed = true;
       if (kind === "reply" && this.heard(news)) continue;
       const fact = asks ? keys.get(id)! : this.observations.run(id, runAt, now);
-      this.addDuty(fact, kind, news, { rule: `${WROTE_RULE}${id}`, via: "callback", pause: true, ring: false, tell: true, urgency: "urgent", from: now }, undefined, now);
+      this.addDuty(fact, kind, news, { rule: `${WROTE_RULE}${id}`, via: "callback", pause: true, ring: false, tell: true, urgency: "urgent", from: now, ...(asks ? {} : { replied: true as const }) }, undefined, now);
       this.d.log(`engine: ${id} ${asks ? "asks something" : "replied"} after a write from a notification; it's told once`);
     }
     if (changed) this.d.store.set(WROTE, JSON.stringify(all));
@@ -2317,7 +2350,7 @@ export class Engine implements RingChannel {
    * of `news`, its untold replies as the list was asked for (`untoldReplies`), each the list shows, its run ended by
    * `newest` (a run ends just after its last message: within the second reads.ts allows), or with no time of its own,
    * by any reply shown. A reply that came while the list was fetched, or that a list older than the engine's look
-   * doesn't have, stays news, and its call-back stays ready.
+   * doesn't have, stays news, and its call-back stays ready; so does one ringing now, which answering asks to hear.
    */
   opened(itemId: string, news: string[], newest: string | null) {
     // Its questions were in front of the user: example 11's escalation is called off for them (stage 3.4).
@@ -2328,10 +2361,42 @@ export class Engine implements RingChannel {
     for (const key of news) {
       const r = this.d.store.reachOut(key);
       if (!r || r.state !== "untold" || r.kind !== "reply" || r.news.itemId !== itemId || r.news.seen.runAt > shown + RUN_ENDS_MS) continue;
+      // Seen while its call rings: kept for the call if it's answered, told once it's missed (`missedRings`).
+      if (this.ringing(r.key, at)) {
+        this.d.store.saveReachOut({ ...r, opened: at });
+        continue;
+      }
       this.d.store.saveReachOut({ ...r, state: "told" });
       this.spent(r);
     }
     this.soon();
+  }
+
+  /**
+   * The user heard `itemId`'s reply (`Store.markSeen`: in a call, read to its end or answered, on any phone). News that
+   * says nothing but that it came is told, so nothing holding it (Quiet, the next call) tells it again. Everything else
+   * is kept (`repliedOnly`), and so is news of any other reply, and news its call is still out for or still to be made:
+   * answering is asking to hear it. Nor does a question heard tell it: that comes with the thread's last run, heard or not.
+   */
+  private replyHeard(itemId: string, seen: Seen) {
+    if (!seen.runAt || seen.question !== null) return;
+    const now = this.clock.now();
+    for (const r of this.d.store.reachOuts()) {
+      if (r.state !== "untold" || r.news.itemId !== itemId || !repliedOnly(r) || this.calling(r, now)) continue;
+      if (!r.news.seen.runAt || Math.abs(r.news.seen.runAt - seen.runAt) > RUN_ENDS_MS) continue;
+      const told: ReachOut = { ...r, state: "told" };
+      this.d.store.saveReachOut(told);
+      // What's in memory follows once the write this may be part of is kept: undone, its news is untold still.
+      queueMicrotask(() => {
+        this.spent(told);
+        this.soon();
+      });
+    }
+  }
+
+  /** `r`'s call is out (`ringing`), or still to be made: it may ring, and nothing has gone for it yet. */
+  private calling(r: ReachOut, now: number): boolean {
+    return this.ringing(r.key, now) || (r.duties.some((d) => d.ring || d.calls) && !this.d.store.deliveries(r.key).length);
   }
 
   /** A wait's facts, for its call-back to own. */
@@ -2384,6 +2449,11 @@ export class Engine implements RingChannel {
     return news.sort((a, b) => rank(a) - rank(b) || (rank(a) === 0 ? a.at - b.at : b.at - a.at));
   }
 
+  /** Only the updates the Business phone offered to tell on the next call can replace a short hello. */
+  requestedOnCall(r: ReachOut): boolean {
+    return !!this.d.followOnCall && (r.kind === "reply" || r.kind === "question") && r.duties.some((d) => d.rule === FOLLOWING);
+  }
+
   /** Why the app tells `r`, as its notification says it ("You follow it."): what "why are you telling me that?" gets. */
   whyOf(r: ReachOut): string {
     return whyOf(r.duties).split("\n")[0] ?? "";
@@ -2406,10 +2476,22 @@ export class Engine implements RingChannel {
     return result === "sent";
   }
 
+  /**
+   * A Business follow waits for the next call, even over a weekend. The usual checks for newer replies, answers
+   * and unfollows still apply, as does the host's data retention. Other duties on the same fact expire as usual.
+   */
+  private expires(r: ReachOut): boolean {
+    return r.state === "untold" && (!this.requestedOnCall(r) || r.duties.some((d) => d.rule !== FOLLOWING));
+  }
+
   /** Untold news kept past its time is dropped; reach-outs dealt with long ago are pruned. */
   private expire(now: number) {
     for (const r of this.d.store.reachOuts()) {
-      if (r.state !== "untold" || now <= r.keepUntil) continue;
+      if (now <= r.keepUntil || !this.expires(r)) continue;
+      if (this.requestedOnCall(r)) {
+        this.d.store.saveReachOut({ ...r, duties: r.duties.filter((d) => d.rule === FOLLOWING), conversationId: undefined, rangFor: undefined });
+        continue;
+      }
       this.d.store.saveReachOut({ ...r, state: "dropped" });
       this.d.log(`engine: ${r.news.itemId}'s news was kept ${NEWS_MS / 3600_000} h unheard; dropped`);
       this.track("news_dropped", { what: "reach_out" });
@@ -2431,25 +2513,6 @@ export class Engine implements RingChannel {
     }
   }
 
-  /**
-   * Untold news the heard tables say the user had (a call, a call-back or a reading marked it: `heard`, `stars.seen_*`),
-   * told, never told again. A roll-forward's check (§11, Rollback): stage 1, rolled back to, tells a call-back's news
-   * without knowing of reach-outs. A reply is heard by its run, a question by its id; one with neither can't be told apart.
-   */
-  private heardBefore() {
-    const stars = this.d.store.starsSeen();
-    for (const r of this.d.store.reachOuts()) {
-      if (r.state !== "untold") continue;
-      const seen = [...this.d.store.heardAll(r.news.itemId), ...(stars.has(r.news.itemId) ? [stars.get(r.news.itemId)!] : [])];
-      const id = r.news.seen.question;
-      const heard = r.kind === "question" ? id !== null && seen.some((s) => s.question === id) : r.news.seen.runAt > 0 && seen.some((s) => s.runAt >= r.news.seen.runAt);
-      if (!heard) continue;
-      this.d.store.saveReachOut({ ...r, state: "told" });
-      this.d.log(`engine: ${r.news.itemId}'s news was heard meanwhile; it isn't told again`);
-      this.spent(r);
-    }
-  }
-
   /** Ends a rule: its row goes, and what it queued and hasn't sent goes with it (its duty, and news only it had). */
   private end(ruleId: string) {
     this.d.store.db.transaction(() => {
@@ -2467,7 +2530,8 @@ export class Engine implements RingChannel {
       if (r.state !== "untold" || !r.duties.some((d) => d.rule === ruleId) || (itemId !== undefined && r.news.itemId !== itemId)) continue;
       if ((kind !== undefined && r.kind !== kind) || (key !== undefined && r.key !== key)) continue;
       const duties = r.duties.filter((d) => d.rule !== ruleId);
-      const sent = this.d.store.deliveries(r.key).some((d) => d.channel !== "kept" && QUIET.has(d.channel));
+      // On Business a call can accept a follow and end without saying it. Unfollowing still clears that untold update.
+      const sent = !this.requestedOnCall(r) && this.d.store.deliveries(r.key).some((d) => d.channel !== "kept" && QUIET.has(d.channel));
       this.d.store.saveReachOut(duties.length || sent ? { ...r, duties: duties.length ? duties : r.duties } : { ...r, state: "dropped" });
     }
   }
@@ -3719,6 +3783,8 @@ export class Engine implements RingChannel {
     const duty: Duty = {
       rule: rule.id, via: "rule", ring: false, tell: true, urgency: "urgent", from: judged ? now + JUDGE_AFTER_MS : now, said,
       ...(step.kind === "call" ? { calls: true as const, night: !!step.ringThroughQuiet } : {}), ...(judged ? { judged: judged.kind } : {}),
+      // At a time, or for a reply as such: never for a failure, a passing test run or a question.
+      ...(kind === "reply" && !judged && ["replies", "at", "every"].includes(rule.spec.when.kind) ? { replied: true as const } : {}),
     };
     this.addDuty(key, kind, this.newsOf(item, this.nameOf(item), kind), duty, undefined, now);
     this.d.log(`engine: ${item.id} ${kind === "question" ? "asks something" : judged ? "ended a turn; it's checked in a minute" : "replied"}; automation ${rule.id}`);
@@ -4594,11 +4660,11 @@ export class Engine implements RingChannel {
     if (!rs.length) return;
     const phone = this.alertPhone();
     if (!phone || !this.d.notify) {
-      for (const r of rs) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+      for (const r of rs) this.d.store.redeliver({ key: r.key, channel: "kept", state: "accepted", at: now });
       return;
     }
     for (const r of rs) {
-      this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now });
+      this.d.store.redeliver({ key: r.key, channel: "notification", state: "sending", at: now });
       this.flying.add(`notification\n${r.key}`);
     }
     await this.sent(rs.map((r) => r.key), phone, offlineMissedOf(rs, privacyOf(this.d.store)), now);
@@ -4740,7 +4806,7 @@ export class Engine implements RingChannel {
   private account(): Account {
     const stars = this.d.store.stars();
     const top = [...this.items.values()].filter((i) => i.parentId === null).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const threads = [...top.filter((i) => stars.has(i.id)), ...top.filter((i) => !stars.has(i.id))].map((i) => ({ title: this.nameOf(i), project: i.project ?? i.group }));
+    const threads = [...top.filter((i) => stars.has(i.id)), ...top.filter((i) => !stars.has(i.id))].slice(0, ACCOUNT_THREADS).map((i) => ({ title: this.nameOf(i), project: i.project ?? i.group }));
     let computers: string[] = [];
     try {
       computers = this.d.adapter.connectionStatus?.().map((c) => c.name) ?? [];
@@ -5389,12 +5455,16 @@ export class Engine implements RingChannel {
     return (this.readingNowP ??= this.readNew(now).finally(() => (this.readingNowP = null)));
   }
 
-  /** The threads looked at once, if nothing has yet (a brain just woken): your rules' projects and example 2 need them. */
+  /**
+   * The threads looked at once, if nothing has yet (a brain just started or woken): a rule made or a thread followed from
+   * now on joins them as they are, and is told what happens next. Not the computers: one that was silent may be linking
+   * again right now, and its offline check has its own time (`offlineTimes`).
+   */
   async viewedOnce() {
     if (this.viewed) return;
     const items = await this.d.adapter.list().catch(() => null);
     if (items && !this.viewed) {
-      this.see(items, this.clock.now());
+      this.see(items, this.clock.now(), false);
       this.soon();
     }
   }
@@ -5661,7 +5731,7 @@ export class Engine implements RingChannel {
       this.d.store.saveRule(rule.id, rule);
       const duty: Duty = {
         rule: rule.id, via: "rule", ring: false, tell: !f.batched, urgency: f.batched ? "batched" : "urgent", from: f.judged ? now + JUDGE_AFTER_MS : now, said: rule.made.said,
-        ...(calls ? { calls: true as const, night } : {}), ...(calling && !calls ? { allow: true as const } : {}), ...(f.red ? { red: true as const } : {}), ...(f.judged ? { judged: f.judged } : {}),
+        ...(calls ? { calls: true as const, night } : {}), ...(calling && !calls ? { allow: true as const } : {}), ...(f.red ? { red: true as const } : {}), ...(f.judged ? { judged: f.judged } : {}), ...(f.batched ? { replied: true as const } : {}),
       };
       this.addDuty(key, kind, this.newsOf(item!, handle, kind), duty, undefined, now);
       if (hold) this.addDuty(hold.key, "held", hold.news, duty, undefined, now);
@@ -6176,7 +6246,7 @@ export class Engine implements RingChannel {
   /** Every due time as things are now, those already past included, before any backoff. */
   private times(now: number): number[] {
     const times: number[] = [];
-    for (const r of this.d.store.reachOuts()) if (r.state === "untold") times.push(r.keepUntil + 1);
+    for (const r of this.d.store.reachOuts()) if (this.expires(r)) times.push(r.keepUntil + 1);
     const canRing = !!this.d.ringer?.canRing();
     const inCall = !!this.d.call?.();
     for (const r of this.pending()) {
@@ -6215,22 +6285,23 @@ export class Engine implements RingChannel {
     return times;
   }
 
-  private readonly dueListeners = new Set<() => void>();
+  private readonly dueListeners = new Set<Arm>();
 
-  /** Calls `l` whenever what's due may have changed (the cloud sets its alarm from `due`). */
-  onDue(l: () => void): () => void {
+  /** Calls `l` now, and whenever what's due may have changed (the cloud sets its alarm from `due`, and says for when). */
+  onDue(l: Arm): () => void {
     this.dueListeners.add(l);
+    this.soon();
     return () => this.dueListeners.delete(l);
   }
 
   /**
    * The one timer (§7): looks again when something falls due, while the brain is awake; the cloud's alarm covers a brain
-   * that sleeps. With what's due unreadable (the store failing), it tries again after the backoff, which a tick that
-   * can't read it either starts or doubles (`turn`).
+   * that sleeps, and a far-off time once it's set for it (`DueTimer.leave`). With what's due unreadable (the store
+   * failing), it tries again after the backoff, which a tick that can't read it either starts or doubles (`turn`).
    */
   private soon() {
     if (this.closed) return;
-    for (const l of [...this.dueListeners]) l();
+    const armed = [...this.dueListeners].map((l) => l());
     let at: number | null;
     try {
       at = this.due();
@@ -6238,15 +6309,10 @@ export class Engine implements RingChannel {
       this.d.log(`engine: couldn't tell what's due (${describe(e)})`);
       at = Math.max(this.clock.now(), this.retryAt);
     }
-    if (at === null || at >= this.timerAt) return;
-    if (this.timer) this.clock.clear(this.timer);
-    this.timerAt = at;
-    this.timer = this.clock.setTimeout(() => {
-      this.timer = null;
-      this.timerAt = Infinity;
-      void this.tick();
-    }, Math.max(0, at - this.clock.now()) + 50);
-    this.timer.unref();
+    this.timer.aim(at);
+    // Except while only this memory knows what's next (a backoff, a run's checks read again): asleep, it would start over.
+    const remembers = () => this.timer.at <= this.retryAt || [...this.autoReads.values()].some((r) => r.checks === undefined);
+    for (const alarm of armed) void alarm?.then((set) => remembers() || this.timer.leave(set));
   }
 
   /**
@@ -6255,8 +6321,7 @@ export class Engine implements RingChannel {
    */
   close() {
     this.closed = true;
-    if (this.timer) this.clock.clear(this.timer);
-    this.timer = null;
+    this.timer.stop();
   }
 
   /** Whether any hold-back (Quiet, Focus, Car, or Night line) currently blocks non-override rings. */

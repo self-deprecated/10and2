@@ -35,9 +35,11 @@ export const readToday = (n: number) => `Couldn't read ${n === 1 ? "1 rule" : `$
 export async function rulesRoute(engine: Engine | undefined, req: Request, path: string, body: () => Promise<unknown>): Promise<{ status: number; body: unknown } | null> {
   const read = async () => ((await body().catch(() => null)) ?? {}) as Record<string, unknown>;
   const none = { status: 404, body: { error: "not found" } };
+  // A rule's threads join it as they are now. A brain just started looks first: else its first look, at whatever happens
+  // next, takes that as what they had. (The cloud's has looked by now: brain.ts `open`.)
+  if (engine && path.startsWith("/api/rules/")) await engine.viewedOnce();
   if (req.method === "GET" && path === "/api/rules/file") {
     if (!engine) return none;
-    await engine.viewedOnce();
     return { status: 200, body: engine.rulesFile() };
   }
   if (req.method === "PUT" && path === "/api/rules/file") {

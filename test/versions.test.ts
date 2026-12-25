@@ -1,10 +1,12 @@
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { MINIMUM, shortfall, versionWarning } from "../src/versions.ts";
 import { AGENTS } from "../src/policy.ts";
 
 test("the versions the harness measured on are new enough for everything", () => {
-  const measured = { claude: "2.1.321", codex: "0.167.0", pi: "1.5.1", opencode: "1.19.5", gemini: "0.68.0", copilot: "1.0.112", t3: "0.1.8", cursor: "2026.11.19-f005e9d", lovable: null, v0: null } as const;
+  const measured = { claude: "2.1.321", codex: "0.167.0", pi: "1.5.1", opencode: "1.19.5", gemini: "0.68.0", copilot: "1.0.112", antigravity: "1.6.3", vscode: "1.148.0", t3: "0.1.8", cursor: "2026.11.19-f005e9d", lovable: null, v0: null } as const;
   for (const a of AGENTS) assert.equal(shortfall(a, measured[a]), null, a);
 });
 
@@ -33,4 +35,9 @@ test("a version with a suffix counts as its release; an unknown one warns of not
 
 test("every agent's floors are well-formed releases", () => {
   for (const a of AGENTS) for (const v of Object.values(MINIMUM[a])) assert.match(v!, /^\d+\.\d+\.\d+$/, a);
+});
+
+test("the extensions shipped here are Switchyard's own", () => {
+  const vendored = join(import.meta.dirname, "..", "node_modules", "@self-deprecated", "switchyard", "extensions"), here = join(import.meta.dirname, "..", "extensions");
+  for (const file of ["copilot/10and2.mjs", "cursor/10and2.mjs", "opencode/10and2.js", "pi/10and2.ts"]) assert.equal(readFileSync(join(here, file), "utf8"), readFileSync(join(vendored, file), "utf8"), file);
 });

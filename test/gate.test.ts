@@ -732,7 +732,7 @@ test("a script piped into a shell is read as the shell's: a heredoc fed to the c
 });
 
 test("the Commands that wait screen says Claude Code is the one that waits when another work system is on", () => {
-  const only = { claude: true, t3: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, lovable: false, v0: false };
+  const only = { claude: true, t3: false, codex: false, opencode: false, pi: false, gemini: false, copilot: false, cursor: false, antigravity: false, vscode: false, lovable: false, v0: false };
   assert.equal(waitIntro(only), WAIT_WORDS.intro, "Claude Code alone: as Fable wrote it");
   assert.equal(waitIntro({ ...only, codex: true }), "Claude Code waits when it runs one of these, until you let it run from your phone. Codex runs them without waiting. Everything else runs as before.");
   assert.equal(waitIntro({ ...only, codex: true, opencode: true, pi: true }), "Claude Code waits when it runs one of these, until you let it run from your phone. Codex, OpenCode and Pi run them without waiting. Everything else runs as before.");
@@ -790,6 +790,9 @@ test("T3 Code's Claude thread: its command is held as that thread's, answered fr
   const report = await local.report("t-claude");
   assert.deepEqual([report.question, report.choices, report.gate, report.text], ["wants to run git push --force origin main", null, held.gate, "Rebased onto main."]);
   assert.ok(!projections.includes("t-done") && !projections.includes("t-hidden"), "only running threads in projects 10 & 2 sees are looked at");
+  // An input answer already through Local mustn't deny a hold that arrived in the meantime.
+  assert.deepEqual(await t3a.execute({ kind: "follow_up", itemId: "t-claude", message: "Beta", questionId: "x".repeat(211) }, "old-input"), { ok: false, error: ANSWERED });
+  assert.equal((await thread()).questionId, held.questionId);
   // A spoken yes is refused and it stays held; Stop it from the phone denies it; the same answer again sends nothing.
   assert.deepEqual(await local.execute({ kind: "follow_up", itemId: "t-claude", message: "Go ahead" }, "voice"), { ok: false, error: TAP_TO_RUN });
   assert.deepEqual(await local.execute({ kind: "follow_up", itemId: "t-claude", message: "Let it run", questionId: held.questionId! }, "button"), { ok: false, error: TAP_TO_RUN });

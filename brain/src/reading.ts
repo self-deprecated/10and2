@@ -17,7 +17,7 @@ import { describe, limiter, mapLimit, redactWhole } from "./util.ts";
 /** How linked documents are handled with readings: offer (closing line), read right after the reply, or off. */
 export type DocumentsReading = "offer" | "after" | "off";
 /** `fast`: the rewrite goes through Fast mode (the user's choice); it changes how soon a reading is ready, not what it says. */
-export type ReadingStyle = { skipCode: boolean; adapted?: boolean; leadIn?: "none" | "prompt"; announce?: boolean; fast?: boolean; documents?: DocumentsReading };
+export type ReadingStyle = { skipCode: boolean; adapted?: boolean; leadIn?: "none" | "prompt"; announce?: boolean; fast?: boolean; documents?: DocumentsReading; separateReplies?: boolean };
 /**
  * Rewrites a reply, already made speakable and with credentials masked, for listening; or (`prompt`) condenses the
  * user's message that started it into a sentence or two.
@@ -46,8 +46,8 @@ export type Reading = {
   messageId: string;
   finishedAt: string;
   /**
-   * The thread's latest reply: only that one is marked read when it's been heard. A reading of several replies in a row
-   * (`together`) is the newest one's, and is latest when that one is.
+   * Whether this is the thread's latest reply. For older clients playing a combined reading the newest reply
+   * determines whether it is latest.
    */
   latest: boolean;
   /** The replies it reads, oldest first, when it's several in a row; its last is `messageId`. */
@@ -186,12 +186,11 @@ const PARTS_AT_ONCE = 4;
 const making = new WeakMap<Store, Map<string, Promise<Segment[] | null>>>();
 
 /**
- * A reading's id, by thread, reply (or several in a row, as their range: `rangeOf`) and style; one without a lead-in or
- * a title keeps the id it had before there were either.
+ * A reading's id, by thread, source and style. A document already has a content hash.
  */
-export const readingId = (itemId: string, messageId: string, style: ReadingStyle) =>
+export const readingId = (itemId: string, source: string | ReturnType<typeof keyOf>, style: ReadingStyle) =>
   createHash("sha256").update(JSON.stringify([
-    itemId, messageId, style.skipCode, style.adapted === true, ...(style.leadIn === "prompt" ? ["prompt"] : []), ...(style.announce ? ["announce"] : []),
+    itemId, source, style.skipCode, style.adapted === true, ...(style.leadIn === "prompt" ? ["prompt"] : []), ...(style.announce ? ["announce"] : []),
   ])).digest("hex").slice(0, 24);
 
 /**
@@ -268,7 +267,7 @@ export function condensed(source: string, short: string): boolean {
 
 /**
  * Whether the user has been away from a thread for `hours`: they haven't written in it, opened it in the system, or
- * heard one of its replies in full here (`readAt`) since then.
+ * heard or answered one of its replies here (`readAt`) since then.
  */
 export function cold(item: Pick<WorkItem, "wroteAt" | "visitedAt"> | undefined, readAt: number | null, hours: number, now = Date.now()): boolean {
   const last = Math.max(Date.parse(item?.wroteAt ?? "") || 0, Date.parse(item?.visitedAt ?? "") || 0, readAt ?? 0);
@@ -372,7 +371,7 @@ export const TOGETHER_MAX = 5;
 
 /**
  * A thread's replies the user hasn't heard (`replies` newest first, as the adapter gives them), oldest first: those
- * that finished after the last one they heard in full here (`readAt`, its reply's time) and after they last opened the
+ * that finished after the last one they heard or answered here (`readAt`, its reply's time) and after they last opened the
  * thread in the system, the rule `isNew` keeps for the latest. 14 November: an agent's long reply, then a short one when
  * the background task it left running finished; only the short one was read, and hearing it marked both heard.
  */
@@ -420,14 +419,14 @@ export function inRange(replies: PastReply[], key: string): PastReply[] {
  * The readings for `ids` (every reply new to the user when omitted), newest first: each thread's latest reply. One the
  * briefing hasn't caught up with yet is refreshed first, so a reading is always of the reply `POST /api/read` takes.
  * Threads whose reply can't be read now are left out. A thread with several replies the user hasn't heard has them all
- * read in a row, oldest first, in one reading of the latest, for "Read new replies" and its page alike.
+ * read in a row, oldest first. The reader asks for separate replies. Older phones and the thread page use one reading.
  */
 export async function prepare(deps: ReadingDeps, ids: string[] | null, asked: ReadingStyle): Promise<Reading[]> {
   const live = await deps.adapter.list().catch(() => undefined);
   const view = () => deps.briefing.view(live);
   const wanted = ids ? new Set(ids) : null;
   const cards = view().cards.filter((c) => c.reply && (wanted ? wanted.has(c.itemId) : c.unread));
-  const out: (Reading | null)[] = cards.map(() => null);
+  const out: Reading[][] = cards.map(() => []);
   // A few at a time: a rewrite takes seconds, and the phone waits for all of them.
   await mapLimit(cards, 4, async (first, i) => {
     let card = first;
@@ -444,39 +443,60 @@ export async function prepare(deps: ReadingDeps, ids: string[] | null, asked: Re
       const all = card.unread ? await deps.adapter.replies?.(card.itemId).catch(() => null) : null;
       const [readAt, visitedAt] = [deps.store.reads().get(card.itemId), live?.find((l) => l.id === card.itemId)?.visitedAt];
       const several = all?.[0]?.messageId === reply.messageId ? latestParts(all, readAt, visitedAt) : [];
-      const parts: Part[] = several.length > 1 ? several : [{ messageId: reply.messageId, text: rep.text }];
+      const parts: Part[] = several.length > 1 ? several : [{ messageId: reply.messageId, at: reply.at, text: rep.text }];
       const intro = several.length > 1 ? introFor(several, all!, readAt, visitedAt) : null;
       const { style, prompt } = await withLead(deps, card.itemId, asked, live, async () =>
         (all ?? (await deps.adapter.replies?.(card.itemId)))?.find((r) => r.messageId === parts[0].messageId)?.prompt);
       const docs = rep.docs?.length ? rep.docs : undefined;
       const primary = docs?.find((d) => d.offer === "primary");
       const offer = primary && style.documents !== "off" && style.documents !== "after" ? docOfferLine(primary) : null;
-      const id = readingId(card.itemId, keyOf(parts, intro, offer), style);
-      const segments = await segmentsOf(deps, id, { itemId: card.itemId, parts, intro, name: card.handle, group: card.group, offer }, style, prompt);
-      if (!segments) return;
-      out[i] = { id, itemId: card.itemId, name: card.handle, group: card.group, messageId: reply.messageId, finishedAt: reply.at, latest: true, ...idsOf(parts), ...(docs ? { docs } : {}), segments };
+      const source = { itemId: card.itemId, parts, intro, name: card.handle, group: card.group, offer };
+      out[i] = await prepareParts(deps, source, style, prompt, true, docs);
     } catch (e) {
       deps.log(`reading: couldn't read ${card.itemId} (${describe(e)})`);
     }
   });
-  return out.filter((r): r is Reading => r !== null);
+  return out.flat();
 }
 
 /** A reading's `messageIds`, when it's of several replies. */
 const idsOf = (parts: Pick<Part, "messageId">[]) => (parts.length > 1 ? { messageIds: parts.map((p) => p.messageId) } : {});
 
-/** One reply of a reading: its message and text, and whether the agent started its run itself. */
-type Part = Pick<PastReply, "messageId" | "text" | "byAgent">;
+/** One reply of a reading: its message, completion time, text and whether the agent started its run itself. */
+type Part = Pick<PastReply, "messageId" | "at" | "text" | "byAgent">;
 /**
  * The replies a reading is of, oldest first (one, but for several read in a row), their thread, and the thread's name and
  * project for its title.
  */
 type Source = { itemId: string; parts: Part[]; intro: string | null; name: string; group: string; offer?: string | null };
-/** What a reading's id is made from: its reply, or its range and what it starts with (which can change as they're heard). */
-const keyOf = (parts: Part[], intro: string | null, offer: string | null = null) => {
-  const base = parts.length > 1 ? `${rangeOf(parts)} ${intro ?? ""}` : parts[0].messageId;
-  return offer ? `${base} offer:${offer}` : base;
-};
+
+const transition = (part: Part) => part.byAgent ? "Then, after a background task finished:" : "Then the next reply:";
+
+/** Split before preparing audio. Each choice in the player then has its own cache id, paragraph numbers,
+ * quote target and hand-off back to the call. Only the first gets the thread title and the user's prompt. */
+async function prepareParts(deps: ReadingDeps, src: Source, style: ReadingStyle, prompt: string | null, latest: boolean, docs?: DocSummary[]): Promise<Reading[]> {
+  const { itemId, name, group } = src;
+  const groups = style.separateReplies ? src.parts.map((part) => [part]) : [src.parts];
+  const made = await Promise.all(groups.map(async (parts, i): Promise<Reading | null> => {
+    const last = i === groups.length - 1;
+    const reply = parts.at(-1)!;
+    const source = { ...src, parts, intro: i ? transition(reply) : src.intro, offer: last ? src.offer : null };
+    const how: ReadingStyle = i ? { ...style, announce: false, leadIn: "none" } : style;
+    const asked = i ? null : prompt;
+    const id = readingId(itemId, keyOf(source, how, asked), how);
+    const segments = await segmentsOf(deps, id, source, how, asked);
+    return segments && { id, itemId, name, group, messageId: reply.messageId, finishedAt: reply.at,
+      latest: last && latest, ...idsOf(parts), ...(last && docs ? { docs } : {}), segments };
+  }));
+  return made.filter((r): r is Reading => r !== null);
+}
+
+// A computer can revise a reply in place. Include the words in the digest so Check again sees that edit,
+// even mid-rewrite. Retain the old reading under its own id for any quotes or playing audio that refer to it.
+const keyOf = (src: Source, style: ReadingStyle, prompt: string | null) => [
+  src.parts.map((p, i) => [p.messageId, p.text, i > 0 && !!p.byAgent]),
+  src.intro, src.offer, prompt, style.announce ? titleOf(src.name, src.group) : null,
+];
 
 /**
  * A reading's segments: kept ones, or made from the reply (and `prompt`, its lead-in) and kept. Asked for again while
@@ -509,6 +529,8 @@ async function makeSegments(deps: ReadingDeps, id: string, src: Source, style: R
   const segments = togetherSegments(spokenParts.map((b) => b.text), src.parts, src.intro);
   const body = { text: spokenParts.map((b) => b.text).join("\n\n"), parts: spokenParts.reduce((n, b) => n + b.parts, 0), fallbacks: spokenParts.reduce((n, b) => n + b.fallbacks, 0) };
   if (!segments.length) return null;
+  // A count or transition spoken before an individual reply isn't a paragraph of the reply.
+  if (src.parts.length === 1 && src.intro) segments.unshift({ text: src.intro, paragraph: -1, lead: true });
   if (src.offer) {
     const nextPara = (segments.at(-1)?.paragraph ?? -1) + 1;
     segments.push({ text: src.offer, paragraph: nextPara });
@@ -538,7 +560,7 @@ function togetherSegments(texts: string[], parts: Part[], intro: string | null):
   const out: Segment[] = intro ? [{ text: intro, paragraph: 0 }] : [];
   said.forEach(({ segments, part }, k) => {
     const paragraph = out.length ? out.at(-1)!.paragraph + 1 : 0;
-    if (k > 0) out.push({ text: part.byAgent ? "Then, after a background task finished:" : "Then the next reply:", paragraph });
+    if (k > 0) out.push({ text: transition(part), paragraph });
     const at = paragraph + (k > 0 ? 1 : 0);
     for (const s of segments) out.push({ ...s, paragraph: s.paragraph + at });
   });
@@ -594,9 +616,10 @@ export async function prepareDocument(deps: ReadingDeps, itemId: string, docId: 
   const group = item?.group ?? "";
   const style: ReadingStyle = { ...asked, leadIn: "none" };
   const id = readingId(itemId, `doc:${doc.id}:${doc.contentHash}`, style);
+  const finishedAt = item?.updatedAt ?? new Date().toISOString();
   const segments = await segmentsOf(deps, id, {
     itemId,
-    parts: [{ messageId: docMessageId(doc.id), text: doc.text }],
+    parts: [{ messageId: docMessageId(doc.id), at: finishedAt, text: doc.text }],
     intro: null,
     name: `${handle}, ${doc.name}`,
     group,
@@ -607,7 +630,7 @@ export async function prepareDocument(deps: ReadingDeps, itemId: string, docId: 
     id,
     itemId,
     messageId: docMessageId(doc.id),
-    finishedAt: item?.updatedAt ?? new Date().toISOString(),
+    finishedAt,
     latest: false,
     name: `${handle} · ${doc.name}`,
     group,
@@ -622,11 +645,19 @@ export async function prepareDocument(deps: ReadingDeps, itemId: string, docId: 
  * reads that linked document instead (`prepareDocument`). A range's reading is of its newest reply, which hearing it marks read.
  */
 export async function prepareReply(deps: ReadingDeps, itemId: string, messageId: string, asked: ReadingStyle): Promise<Reading | null> {
+  // The voice hand-off warms the first reading. The phone joins the same preparation for all the replies.
+  return (await prepareReplies(deps, itemId, messageId, asked))[0] ?? null;
+}
+
+export async function prepareReplies(deps: ReadingDeps, itemId: string, messageId: string, asked: ReadingStyle): Promise<Reading[]> {
   const docId = docIdOf(messageId);
-  if (docId) return prepareDocument(deps, itemId, docId, asked);
+  if (docId) {
+    const doc = await prepareDocument(deps, itemId, docId, asked);
+    return doc ? [doc] : [];
+  }
   const replies = await deps.adapter.replies?.(itemId) ?? [];
   const parts = inRange(replies, messageId);
-  if (!parts.length) return null;
+  if (!parts.length) return [];
   const reply = parts.at(-1)!;
   const item = deps.briefing.allItems().find((i) => i.id === itemId);
   const name = deps.briefing.names().get(itemId) ?? item?.title ?? "that thread";
@@ -639,11 +670,9 @@ export async function prepareReply(deps: ReadingDeps, itemId: string, messageId:
   const docs = repDocs?.length ? repDocs : undefined;
   const primary = docs?.find((d) => d.offer === "primary");
   const offer = primary && style.documents !== "off" && style.documents !== "after" ? docOfferLine(primary) : null;
-  const id = readingId(itemId, keyOf(parts, intro, offer), style);
-  const segments = await segmentsOf(deps, id, { itemId, parts, intro, name, group, offer }, style, prompt);
-  if (!segments) return null;
+  const source = { itemId, parts, intro, name, group, offer };
   // Latest by the live list, not the briefing, which may not have caught up with a reply just in.
-  return { id, itemId, messageId: reply.messageId, finishedAt: reply.at, latest: isLatest, ...idsOf(parts), ...(docs ? { docs } : {}), name, group, segments };
+  return prepareParts(deps, source, style, prompt, isLatest, docs);
 }
 
 /**

@@ -1,8 +1,8 @@
 {
   "name": "10and2",
   "type": "module",
-  "version": "0.16.0",
-  "description": "The connector for 10 & 2: lets you talk to your coding agents (Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, OpenCode, Pi, T3 Code) and app builders (Lovable, v0 by Vercel) from the 10 & 2 app on iPhone and Android.",
+  "version": "0.17.0",
+  "description": "The connector for 10 & 2: lets you talk to your coding agents (Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, Antigravity, VS Code, OpenCode, Pi, T3 Code) and app builders (Lovable, v0 by Vercel) from the 10 & 2 app on iPhone and Android.",
   "keywords": [
     "10and2",
     "coding agents",
@@ -14,6 +14,8 @@
     "copilot cli",
     "gemini cli",
     "cursor",
+    "antigravity",
+    "vs code",
     "lovable",
     "v0",
     "vercel",
@@ -69,6 +71,7 @@
     "esbuild"
   ],
   "devDependencies": {
+    "@self-deprecated/switchyard": "file:src/vendor/self-deprecated-switchyard-0.2.2.tgz",
     "@types/node": "^26.6.4",
     "@types/ws": "^8.18.2",
     "esbuild": "^0.28.2",

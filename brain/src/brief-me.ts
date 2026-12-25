@@ -25,7 +25,7 @@ export const MADE_FRESH_MS = 12 * 3600_000;
 
 export type BriefMeDeps = SinceDeps & {
   adapter: Pick<Adapter, "report" | "list" | "timeZone">;
-  briefing: Pick<Briefing, "view" | "names" | "refresh" | "allItems">;
+  briefing: Pick<Briefing, "view" | "names" | "refresh" | "allItems" | "questionsUntold">;
   store: Pick<Store, "readingSegments" | "readingStyle" | "putReading" | "markBriefed" | "get" | "set" | "sessionsSince" | "reachOuts" | "saveHandoff">;
   engine?: { limits(): Limits };
   writeBriefing?: BriefingWriter;

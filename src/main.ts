@@ -8,42 +8,39 @@ import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "nod
 import { DatabaseSync } from "node:sqlite";
 import { Credentials, parseCredential, run as runCommand, runWithin, type Store } from "./credential.ts";
 import { hookLauncher } from "./command.ts";
-import { Ledger } from "./ledger.ts";
+import { Ledger, ledgerHeld } from "./ledger.ts";
 import { Link } from "./link.ts";
-import { Local } from "./local.ts";
+import { createAdapters } from "@self-deprecated/switchyard";
 import { Expired, linkUrl, originOf, pair } from "./pair.ts";
 import { checkReply } from "./setup-check.ts";
 import { managed, requireOrigin } from "./managed.ts";
-import { appName, configDirectory, databasePath, hookSocket, stateDirectory } from "./paths.ts";
+import { appName, configDirectory, databasePath, hookSocket, inMacApp, MAC_APP, stateDirectory } from "./paths.ts";
 import { addMachine, brainDb, brainEnvPath, brainOrigin, brainPort, DEFAULT_PORT, machines, readBrainEnv, removeMachine, validName, writeBrainEnv } from "./brain.ts";
-import { AGENTS, type Agent, BUILDERS, type BuilderAgent, DEFAULT_POLL_SECONDS, defaultPolicyPath, DOCUMENT_MODES, type DocumentAccess, expandPath, isBuilder, loadPolicy, MAX_POLL_SECONDS, orgGuardPath, parsePolicy, REACH_MODES, type ReachAccess, reachOf, readGuard, readSettings, rulesOf, validBase, validPollSeconds, visible } from "./policy.ts";
+import { AGENTS, type Agent, allows, answers, BUILDERS, type BuilderAgent, DEFAULT_POLL_SECONDS, DEFAULT_SETTLED_DAYS, defaultPolicyPath, DOCUMENT_MODES, type DocumentAccess, expandPath, isBuilder, loadPolicy, MAX_POLL_SECONDS, MAX_SETTLED_DAYS, orgGuardPath, parsePolicy, type Policy, REACH_MODES, type ReachAccess, reachOf, readGuard, readSettings, rulesOf, type SettledDays, validBase, validPollSeconds, validSettledDays, visible } from "./policy.ts";
 import { AGENT_INSTRUCTIONS, callSignalsIpc, parseDurationMs, parseSignalArgs, runMcpServer, Signals } from "./signals.ts";
 import type { HeldSummary } from "./gate.ts";
 import { cursorCliWarning, describeFound, detect, NAMES, ORDER, type Found } from "./agents.ts";
 import { folderOf } from "./work.ts";
 import { versionWarning } from "./versions.ts";
-import { applyChoice, applyFlags, capsFor, CAP_SHORT, CEILING_LABEL, chooseDocuments, chooseInteractively, chooseWaiting, choiceOf, DOCUMENTS_LABEL, openSessionsNote, RULES_LABEL, startingChoice, summary, WAIT_WORDS, waitKinds, type Choice } from "./choose.ts";
+import { applyChoice, applyFlags, applyGiven, capsFor, CAP_SHORT, CEILING_LABEL, chooseDocuments, chooseInteractively, chooseWaiting, choiceOf, DOCUMENTS_LABEL, effectiveCaps, openSessionsNote, RULES_LABEL, startingChoice, summary, WAIT_WORDS, waitKinds, type Choice } from "./choose.ts";
 import { VERSION } from "./protocol.ts";
 import { proxyAdvice, useSystemNetwork } from "./net.ts";
-import { BRAIN, checkout, connectorJob, connectorRunning, launchFor, Service, temporary, type ServiceState } from "./service.ts";
+import { BRAIN, checkout, connectorJob, connectorRunning, launchFor, NO_SYSTEMD, Service, temporary, type ServiceState } from "./service.ts";
 import { pidState } from "./claude/registry.ts";
 import { loginService, stopLikeSigterm } from "./supervisor.ts";
-import { T3Adapter } from "./t3/adapter.ts";
-import { ClaudeAdapter, hooksStatus, hooksUnavailable, installHooks, refreshGate, runHook, uninstallHooks } from "./claude/index.ts";
-import { CodexAdapter, defaultCodexHome } from "./codex/adapter.ts";
-import { PiAdapter } from "./pi/adapter.ts";
-import { CursorAdapter } from "./cursor/adapter.ts";
+import { hooksStatus, hooksUnavailable, installHooks, refreshGate, runHook, uninstallHooks } from "./claude/index.ts";
+import type { Older } from "./contract.ts";
 import { BuilderAdapter } from "./builders/adapter.ts";
 import { builderFor, SERVERS } from "./builders/index.ts";
 import { login as builderLogin, revoke as builderRevoke, TokenStore } from "./builders/oauth.ts";
 import { installPiExtension, piAgentDir, piExtensionStatus, uninstallPiExtension } from "./pi/extension.ts";
 import { runPiTurn } from "./pi/turn.ts";
-import { AcpAdapter } from "./acp/adapter.ts";
 import { runAcpTurn } from "./acp/turn.ts";
-import { GeminiSource } from "./gemini/source.ts";
-import { CopilotSource, copilotDir } from "./copilot/source.ts";
+import { copilotDir } from "./copilot/source.ts";
 import { copilotExtensionStatus, installCopilotExtension, uninstallCopilotExtension, updateCopilotExtension } from "./copilot/extension.ts";
-import { installOpenCodePlugin, OpenCodeAdapter, openCodePluginStatus, uninstallOpenCodePlugin } from "./opencode/index.ts";
+import { cursorDataDir } from "./cursor/paths.ts";
+import { cursorHookStatus, installCursorHook, uninstallCursorHook } from "./cursor/editor.ts";
+import { installOpenCodePlugin, openCodePluginStatus, uninstallOpenCodePlugin } from "./opencode/index.ts";
 import { describe, maskedEmail, replaceFile } from "./util.ts";
 import { openBrowser, opener } from "./browser.ts";
 import { cancelWaiting, deviceOf, Schedules } from "./schedules.ts";
@@ -53,27 +50,39 @@ import { accent, ago, ask, bad, bold, Cancelled, cmd, confirm, dim, keys, mark, 
 const DEFAULT_ORIGIN = "https://10and2.selfdep.com";
 /** Said once setup is done (and in the README): a computer asleep is offline. */
 const AWAKE = "Keep this computer awake while you drive: closing a laptop's lid sleeps it, and takes it offline.";
-/** The 10 & 2 service's own addresses (production and staging): any other is a brain of your own. */
+/** The hosted 10 & 2 service's own addresses (production and staging). */
 const SERVICE = [DEFAULT_ORIGIN, "https://10and2-stg.selfdep.com"];
 /** Someone running their own brain needs to know which key to make (Jordan, 5 Nov: the CLI may say OpenAI). */
 const OWN_KEY = "your OpenAI key"; // provider-name-ok: see above
 const localAgentsList = () => ORDER.filter((a) => !isBuilder(a)).map((a) => NAMES[a]).join(", ");
 const builderAgentsList = () => ORDER.filter((a) => isBuilder(a)).map((a) => NAMES[a]).join(", ");
+const REACH_TEXT: Record<ReachAccess, string> = {
+  off: "No agent messages",
+  notify: "Updates only",
+  ask: "Updates and questions",
+  call: "Updates, questions and call requests",
+};
+const callSetting = (reach: ReachAccess) => reach === "call" ? "on" : "off";
+const ringSettings = "On your phone, check Settings → Calls → Ring Me Back. A matching rule or watch is also required.";
+
 const usage = () => `${bold("10and2")} ${VERSION} ${dim("·")} connects this computer's coding agents (${localAgentsList()}) and app builders (${builderAgentsList()}) to 10 & 2
 
   ${cmd("10and2 setup")}     connect this computer (opens your browser to approve it)
   ${cmd("10and2 status")}    whether it's connected, and what 10 & 2 can see and do here
-  ${cmd("10and2 check")}     check that 10 & 2 can read one reply here (read only, no minutes)
+  ${cmd("10and2 check")}     check that 10 & 2 can read one reply here (hosted accounts only, read only, no minutes)
   ${cmd("10and2 whoami")}    which 10 & 2 account it's signed in to
   ${cmd("10and2 agents")}    choose which coding agents to connect, and what 10 & 2 may do
   ${cmd("10and2 project")}   register a new project folder so it shows up on your phone (add, list, remove)
-  ${cmd("10and2 features")}  turn opt-in features on or off (e.g. ${cmd("10and2 features documents on")})
+  ${cmd("10and2 features")}  list agent calls, linked documents and local checks
+  ${cmd("10and2 features calls [on|off]")}  show or change whether agents here may request a call
+  ${cmd("10and2 features reach [off|notify|ask|call]")}  choose what agents here may send
+  ${cmd("10and2 features documents [on|off|project|all]")}  choose which linked documents to read
   ${cmd("10and2 features poll [seconds|default]")}  show or set how often to check for missed updates (default ${DEFAULT_POLL_SECONDS} seconds)
   ${cmd("10and2 revoke")}    disconnect this computer
   ${cmd("10and2 uninstall")} remove everything 10and2 added to this computer
 
 For agents & scripts
-  ${cmd("10and2 ask \"<question>\"")}   ask the user (lock-screen buttons or voice)
+  ${cmd("10and2 ask \"<question>\"")}   ask the user (add --call to request a ring)
   ${cmd("10and2 tell \"<one line>\"")}  send a one-line update (never rings)
   ${cmd("10and2 done \"<one line>\"")}  declare multi-step work finished (--yours, --held, --read, --call)
   ${cmd("10and2 wait <id>")}          wait for an --async ask
@@ -87,6 +96,7 @@ More
   ${cmd("10and2 pi install|uninstall|status")}     10 & 2 reaches the Pi sessions you have open
   ${cmd("10and2 opencode install|uninstall|status")}  10 & 2 reaches the OpenCode sessions you have open
   ${cmd("10and2 copilot install|uninstall|status")}   10 & 2 reaches the Copilot CLI sessions you have open
+  ${cmd("10and2 cursor install|uninstall|status")}    10 & 2 reaches the chats in the Cursor editor
   ${cmd("10and2 lovable login|logout|status")}      10 & 2 reaches your Lovable projects (signs in through your browser)
   ${cmd("10and2 v0 login|logout|status")}           10 & 2 reaches your v0 chats (signs in through your browser)
   ${cmd("10and2 run")}                         run in this terminal instead of at login
@@ -129,11 +139,12 @@ const wantsHelp = command !== "hook" && (flags.has("help") || argv.includes("-h"
 const CHOOSING = ["agents", "off", "no-steer", "no-answer", "no-start", "no-follow-up", "no-tidy", "read-only", "later", "documents"];
 /** What each command takes after its name: at most how many words, and which flags. */
 const TAKES: Record<string, { words: number; flags: string[] }> = {
-  setup: { words: 0, flags: ["brain", "token", "name", "worktree-base", "yes", "no-autostart", ...CHOOSING] },
-  agents: { words: 0, flags: ["yes", "worktree-base", ...CHOOSING] },
+  setup: { words: 0, flags: ["brain", "token", "name", "worktree-base", "yes", "no-autostart", "events", "choice", ...CHOOSING] },
+  agents: { words: 0, flags: ["yes", "worktree-base", "events", "choice", ...CHOOSING] },
+  app: { words: 1, flags: [] },
   project: { words: 2, flags: [] },
   features: { words: 2, flags: ["yes"] },
-  run: { words: 0, flags: ["wait-for-credential", "fatal-exit"] },
+  run: { words: 0, flags: ["wait-for-credential", "fatal-exit", "service-name"] },
   status: { words: 0, flags: ["verbose"] },
   check: { words: 0, flags: [] },
   whoami: { words: 0, flags: [] },
@@ -144,11 +155,12 @@ const TAKES: Record<string, { words: number; flags: string[] }> = {
   pi: { words: 1, flags: [] },
   opencode: { words: 1, flags: [] },
   copilot: { words: 1, flags: [] },
+  cursor: { words: 1, flags: [] },
   lovable: { words: 1, flags: ["yes"] },
   v0: { words: 1, flags: ["yes"] },
   "pi-turn": { words: 0, flags: [] },
   "acp-turn": { words: 0, flags: [] },
-  "login-service": { words: 1, flags: ["managed-config"] },
+  "login-service": { words: 1, flags: ["managed-config", "service-name"] },
   brain: { words: 3, flags: ["port", "code", "name", "yes", "no-autostart", ...CHOOSING] },
   token: { words: 0, flags: [] },
 };
@@ -169,6 +181,14 @@ function unread(): string | null {
   return flag === undefined ? null : `${cmd(`10and2 ${command}`)} has no ${cmd(`--${flag}`)}. ${cmd("10and2 help")} lists what each command takes.`;
 }
 
+/**
+ * `--events`: 10 & 2 for Mac runs this (mac/Sources/Connector.swift). Standard output is then only events, one JSON
+ * object a line, and what a person would read at a terminal goes to standard error.
+ */
+const events = flags.has("events");
+if (events) console.log = console.error;
+const emit = (event: string, more: object = {}) => { if (events) process.stdout.write(JSON.stringify({ event, ...more }) + "\n"); };
+
 // Claude Code's hooks, Pi's turns and local agent CLI commands talk only to this computer, and start often.
 const SIGNAL_COMMANDS = new Set(["ask", "tell", "done", "wait", "cancel", "mcp", "instructions"]);
 if (!["hook", "pi-turn", ...SIGNAL_COMMANDS].includes(command ?? "")) useSystemNetwork();
@@ -178,6 +198,11 @@ try {
     process.env.TENANDTWO_MANAGED_CONFIG = Buffer.from(flags.get("managed-config")!, "base64url").toString();
   }
   const config = managed();
+  if ((command === "run" || command === "login-service") && flags.has("service-name") && flags.get("service-name") !== appName()) {
+    // Exit successfully so the service manager leaves the other installation alone.
+    console.log("The login service belongs to a different 10 & 2 installation. Run 10and2 setup for this installation.");
+    process.exit(0);
+  }
   if (config) {
     if (command === "brain" || (command === "login-service" && sub === "brain") || command === "token") throw new Error("Your organization requires pairing with its server.");
     if (process.env.TENANDTWO_TOKEN !== undefined) throw new Error("TENANDTWO_TOKEN is disabled by your organization.");
@@ -197,6 +222,7 @@ try {
   switch (wantsHelp ? "help" : command) {
     case "setup": await setup(); break;
     case "agents": await agentsCommand(); break;
+    case "app": await appState(); break; // 10 & 2 for Mac runs this
     case "project": await projectCommand(); break;
     case "features": await featuresCommand(); break;
     case "run": await runConnector(); break;
@@ -211,6 +237,7 @@ try {
     case "pi": piCommand(); break;
     case "opencode": await openCodeCommand(); break;
     case "copilot": copilotCommand(); break;
+    case "cursor": cursorCommand(); break;
     case "lovable": case "v0": await builderCommand(command as BuilderAgent); break;
     case "pi-turn": process.exitCode = await runPiTurn(); break; // the connector runs this; it must stay silent
     case "acp-turn": process.exitCode = await runAcpTurn(); break; // the connector runs this; it must stay silent
@@ -236,6 +263,7 @@ try {
   }
   }
 } catch (e) {
+  emit("error", { text: e instanceof Cancelled ? "Cancelled." : describe(e), ...(e instanceof Cancelled ? { cancelled: true } : {}) });
   if (e instanceof Cancelled) fail("Cancelled.", 130);
   else fail(`${mark.bad} ${describe(e)}`);
 }
@@ -279,7 +307,11 @@ async function setup() {
   const byToken = flags.has("token");
   if (byToken && !given) throw new Error(`${cmd("--token")} is for a brain you run yourself: give its address too, ${cmd("--brain=https://…")}.`);
   const origin = managed()?.brain ?? (given ? originOf(given.includes("://") ? given : `https://${given}`) : existing?.brain ? originOf(existing.brain) : DEFAULT_ORIGIN);
-  const creds = new Credentials();
+  if (!byToken && !flags.has("no-autostart") && temporary(launch())) {
+    const again = "10and2 setup" + (given && !managed() ? ` --brain=${origin}` : "");
+    throw new Error(`This temporary copy can't start at login. Install 10and2 with ${cmd("npm i -g 10and2")} or your organization's installer. Then run ${cmd(again)}.`);
+  }
+  const creds = new Credentials({ runner: managed() ? runWithin(30_000) : undefined });
   const had = await creds.load(origin);
   if (had && readStatus()?.fatal) {
     // Its key is still here, but 10 & 2 refused it (revoked on the website, or set up again elsewhere): forgetting it
@@ -291,6 +323,16 @@ async function setup() {
   }
   if (had) {
     say(`This computer already has a key for ${account(origin, had.secret)}.\n`);
+    const st = readStatus();
+    if (paired(origin, had.secret) && !flags.has("no-autostart")) {
+      if (!existing?.brain || originOf(existing.brain) !== origin) {
+        throw new Error(`The saved settings don't match this key. Restore ${defaultPolicyPath()} before starting this connection.`);
+      }
+      // Keep the pairing if installing its service failed. An old personal service can
+      // own a working managed link, so migrate it even if status currently says linked.
+      if (!running(st) || await new Service().needsMigration()) await startConnector(origin, had.secret, false);
+      else if (!st.linked) process.exitCode = 1;
+    }
     await status();
     say(`\n${cmd("10and2 agents")} changes agents and permissions; ${cmd("10and2 features")} toggles opt-in features; ${cmd("10and2 revoke")} disconnects it.`);
     return;
@@ -303,12 +345,31 @@ async function setup() {
   const policy = withDocuments(withWaiting(await policyFor(origin, existing, choice), await waitingFor(existing, choice, found)), await documentsFor(existing));
   const name = await machineName();
   if (byToken && !validName(name)) throw new Error(`Your brain can't call it "${name}": start with a letter or digit (${cmd("--name=")}).`);
+  await creds.preflight();
   say();
-  const credential = byToken ? randomBytes(32).toString("base64url") : await approve(origin, name);
+  const approval = byToken ? null : await approve(origin, name);
+  const credential = approval?.credential ?? randomBytes(32).toString("base64url");
   // Seconds on Windows, where it's encrypted through PowerShell.
   const saving = spinner("Saving its key");
-  const store = await creds.save(origin, credential).finally(() => saving.clear());
-  writePrivate(defaultPolicyPath(), JSON.stringify(policy, null, 2) + "\n");
+  let store: Store;
+  try {
+    store = await creds.save(origin, credential);
+    writePrivate(defaultPolicyPath(), JSON.stringify(policy, null, 2) + "\n");
+  } catch (e) {
+    saving.clear();
+    // The store can lock after the preflight. This approval has already created a device.
+    // Revoke only its new key, without touching another setup's service or pairing.
+    if (!byToken) {
+      const removed = await revokePairing(origin, credential).catch(() => null);
+      if (!removed?.ok) warn(`Couldn't confirm removal. Remove ${name} on your account page before trying again.`);
+    }
+    try {
+      if ((await creds.load(origin))?.secret === credential) await creds.delete(origin);
+    } catch { warn("Couldn't clear the new key. Check your credential store before trying again."); }
+    throw e;
+  }
+  saving.clear();
+  emit("approved");
   if (byToken) {
     ok(`Made its key ${dim(`· in ${store === "file" ? "a file only you can read" : where(store)}`)}`);
     say(`\n  On your brain's computer, run this so it accepts this one:`);
@@ -316,17 +377,28 @@ async function setup() {
   } else ok(`Approved ${dim(`· its key is in ${store === "file" ? "a file only you can read" : where(store)}`)}`);
   await offerHelpers(choice);
 
-  const login = await startAtLogin(new Service(), "Keep it connected, starting at login?", "10and2 autostart on");
+  await startConnector(origin, credential, byToken);
+  if (managed() || readStatus()?.effective) note(`Run ${cmd(temporary(launch()) ? "npx 10and2 status" : "10and2 status")} while connected to see what your organization allows.`);
+  else canDo(policy, choice, found);
+  if (approval && !temporary(launch())) offerCheck(origin, approval.page);
+  note(dim(AWAKE));
+}
+
+async function startConnector(origin: string, credential: string, byToken: boolean) {
+  const service = new Service();
+  const login = await startAtLogin(service, "Keep it connected, starting at login?", "10and2 autostart on");
   // From a terminal run as administrator, one already running isn't restarted with the new key: nothing to wait for.
   const started = login?.running === true && !login.elevated;
   // A brain of your own accepts this computer only once it's been added there.
   if (started && !byToken) await connected(origin, credential);
   else if (started) note(`It connects once your brain accepts it; ${cmd("10and2 status")} says when.`);
   // From a terminal run as administrator, startAtLogin has said when it starts, and how to start it sooner.
-  else if (!login?.elevated) note(`To connect: ${cmd("10and2 run")} in a terminal you keep open, or ${cmd("10and2 autostart on")}.`);
-  canDo(policy, choice, found);
-  if (!byToken) offerCheck();
-  note(dim(AWAKE));
+  else if (!login?.elevated) {
+    const l = launch();
+    if (temporary(l)) note(`Keep ${cmd("npx 10and2 run")} open in a terminal to connect.`);
+    else if (service.unavailable(l)) note(`Keep ${cmd("10and2 run")} open in a terminal to connect.`);
+    else note(`To connect, keep ${cmd("10and2 run")} open in a terminal or run ${cmd("10and2 autostart on")}.`);
+  }
 }
 
 /**
@@ -344,7 +416,8 @@ async function chooseAgents(again: string, existing: any | null): Promise<{ foun
     const builderLogins = BUILDERS.map((a) => cmd(`10and2 ${a} login`)).join(" or ");
     throw new Error(`No coding agent 10 & 2 works with is on this computer (${localText}), and neither Lovable nor v0 is signed in. Install a coding agent, or run ${builderLogins}, then run ${cmd(again)} again.`);
   }
-  let choice = applyFlags(startingChoice(existing, found), flags, found);
+  const starting = startingChoice(existing, found);
+  let choice = applyFlags(flags.has("choice") ? applyGiven(starting, flags.get("choice")!, found) : starting, flags, found);
   if (!flags.has("yes") && process.stdin.isTTY && process.stdout.isTTY) choice = await chooseInteractively(found, choice);
   else {
     // Git Bash's own window (mintty) gives a program pipes, not a terminal, so nothing can be asked there.
@@ -444,17 +517,18 @@ async function machineName() {
  */
 async function startAtLogin(service: Service, question: string, ...again: string[]): Promise<ServiceState | null> {
   if (flags.has("no-autostart") || !service.supported) return null;
-  // Run through npx on Windows, there's no 10and2 for Windows to start at login: not asked, and said why.
   const l = launch();
   const why = service.unavailable(l);
-  if (why) { note(why); return null; }
+  // On Linux without a service manager, pairing is complete and the user runs it
+  // in a terminal. A failed install on a supported machine still fails setup.
+  if (why) { warn(why); if (why !== NO_SYSTEMD) process.exitCode = 1; return null; }
   if (!flags.has("yes") && !await confirm(question, true)) return null;
   // Paired by now: a service that can't be set up is said, and setup goes on.
   let s: ServiceState;
-  try { s = await service.install(l); } catch (e) { warn(describe(e)); return null; }
+  try { s = await service.install(l); } catch (e) { warn(describe(e)); process.exitCode = 1; return null; }
   if (s.elevated) startsAtSignIn(s, ...again);
   else if (s.running) ok("Starts at login");
-  else warn(`Installed at ${s.where}, but it isn't running: see ${s.logs}`);
+  else { warn(`Installed at ${s.where}, but it isn't running: see ${s.logs}`); process.exitCode = 1; }
   if (s.note) note(s.note);
   return s;
 }
@@ -484,6 +558,7 @@ async function agentsCommand() {
   ok(`Saved ${dim(`· ${defaultPolicyPath()}`)}`);
   await offerHelpers(choice);
   say();
+  if (managed() || readStatus()?.effective) note(`These are your local choices. ${cmd("10and2 status")} shows what your organization allows.`);
   for (const line of summary(choice, found)) say(`  ${line}`);
   if (next.documents && next.documents !== "off") say(`  Linked documents: ${DOCUMENTS_LABEL[next.documents as DocumentAccess]}.`);
   const service = new Service();
@@ -585,6 +660,19 @@ function pollText(seconds = DEFAULT_POLL_SECONDS) {
   return `every ${plural(seconds, "second")}`;
 }
 
+function settledText(days: SettledDays = DEFAULT_SETTLED_DAYS) {
+  return days === "all" ? "however old" : `active in the last ${plural(days, "day")}`;
+}
+
+/** Show the saved choice separately when a running service has a different limit. */
+function agentCalls(saved: ReachAccess, running: { reach?: unknown; cliReady?: boolean; orgReachLimited?: boolean } | null, list = false) {
+  const active = REACH_MODES.find((mode) => mode === running?.reach) ?? saved;
+  const value = active !== "off" && running?.cliReady === false ? "unavailable" : callSetting(active);
+  if (list) note(`${"calls".padEnd(12)} ${value}  Agent calls from this computer (ask --call, done --call)`);
+  else note(`Agent calls  ${value} locally · ${cmd("10and2 features calls")}`);
+  if (active !== saved) note(`Running with reach ${active}${running?.orgReachLimited ? " under your organization's policy" : ""}. Saved here: ${saved}.`);
+}
+
 /** `10and2 features [list | <feature> [value]]` */
 async function featuresCommand() {
   const raw = readPolicyFile();
@@ -606,25 +694,60 @@ async function featuresCommand() {
     say(`Local checks for missed updates are set to run ${pollText(policy.pollSeconds)}${raw.pollSeconds === undefined ? " (default)" : ""}.`);
     return;
   }
-  const policy = parsePolicy(JSON.stringify(raw));
-  const showList = () => {
-    const mode = policy.documents ?? "off";
-    const reach = reachOf(policy);
-    say("Features");
-    note(`${"documents".padEnd(12)} ${mode === "off" ? dim("off") : `on (${DOCUMENTS_LABEL[mode]})`}  Read prose docs linked by agent replies (plans, design docs)`);
-    note(`${"reach".padEnd(12)} ${reach === "off" ? dim("off") : reach}  Lower-only local ceiling for agent CLI signals (off / notify / ask / call)`);
-    note(`${"poll".padEnd(12)} ${pollText(policy.pollSeconds)}  Check locally for missed updates`);
-    say(`\n  Enable with ${cmd("10and2 features documents on")} or ${cmd("10and2 features reach ask")}.`);
-    note(`Set the interval with ${cmd("10and2 features poll <seconds>")} or restore it with ${cmd("10and2 features poll default")}.`);
-  };
-  if (feat === "list") { showList(); return; }
-  if (feat === "reach") {
-    if (val === undefined) { showList(); return; }
-    if (!REACH_MODES.includes(val as ReachAccess)) throw new Error(`${cmd("10and2 features reach")} takes off, notify, ask or call.`);
-    return saveFeature({ ...raw, reach: val }, `Agent CLI reach ceiling: ${val}`);
+  // How far back settled threads go (docs/launch/connector-threads.md). Open threads don't depend on it.
+  if (feat === "settled") {
+    const next = { ...raw };
+    if (val === "default") delete next.settledDays;
+    else if (val !== undefined) {
+      const days = val === "all" ? val : /^\d+$/.test(val) ? Number(val) : NaN;
+      if (!validSettledDays(days)) throw new Error(`${cmd("10and2 features settled")} takes a whole number of days from 1 to ${MAX_SETTLED_DAYS}, all or default.`);
+      next.settledDays = days;
+    }
+    if (next.settledDays !== raw.settledDays) return saveFeature(next, `10 & 2 sees open threads, and settled ones ${settledText(next.settledDays)}`);
+    const policy = parsePolicy(JSON.stringify(raw));
+    say(`10 & 2 sees open threads, and settled ones ${settledText(policy.settledDays)}${raw.settledDays === undefined ? " (default)" : ""}.`);
+    note("A message, a reply or opening a thread in T3 Code counts as activity, so an old thread comes back when you use it.");
+    if (AGENTS.some((a) => a !== "t3" && policy[a])) note("Sessions outside T3 Code go back 14 days at most.");
+    return;
   }
-  if (feat !== undefined && feat !== "documents") {
-    throw new Error(`Unknown feature "${feat}". Available features: documents, reach, poll.`);
+  const policy = parsePolicy(JSON.stringify(raw));
+  const reach = reachOf(policy);
+  const showList = (all = true) => {
+    const st = readStatus();
+    const active = running(st) ? st : null;
+    say(all ? "Features" : "Agent calls");
+    agentCalls(reach, active, true);
+    note(`${"reach".padEnd(12)} ${reach}  ${REACH_TEXT[reach]} (saved on this computer)`);
+    if (all) {
+      const saved = policy.documents ?? "off";
+      const effective: Policy | undefined = active?.linked && active.brain === originOf(policy.brain) ? active.effective : undefined;
+      const mode = effective ? effective.documents ?? "off" : saved;
+      note(`${"documents".padEnd(12)} ${mode === "off" ? dim("off") : `on (${DOCUMENTS_LABEL[mode]})`}  Read prose docs linked by agent replies (plans, design docs)`);
+      if (mode !== saved) note(`Your organization limits document access. This computer has ${DOCUMENTS_LABEL[saved]} saved.`);
+      else if (!effective && (managed() || st?.effective)) note("These are local settings. Connect to your organization to check the permissions in use.");
+      note(`${"poll".padEnd(12)} ${pollText(policy.pollSeconds)}  Check locally for missed updates`);
+      note(`${"settled".padEnd(12)} ${settledText(policy.settledDays)}  Which settled threads 10 & 2 sees, besides open ones`);
+    }
+    say();
+    note(`Change agent calls here with ${cmd("10and2 features calls on")} or ${cmd("10and2 features calls off")}.`);
+    note(ringSettings);
+    note(`Choose what agents may send with ${cmd("10and2 features reach")} (off / notify / ask / call).`);
+    if (all) note(`Other settings: ${cmd("10and2 features documents on")} · ${cmd("10and2 features poll <seconds>")} · ${cmd("10and2 features settled <days>")}.`);
+  };
+  if (feat === undefined || feat === "list") { showList(); return; }
+  if (feat === "calls" || feat === "reach") {
+    if (val === undefined) { showList(false); return; }
+    if (feat === "calls" && val !== "on" && val !== "off") throw new Error(`${cmd("10and2 features calls")} takes on or off.`);
+    // Turning calls off must never enable questions or updates that were already blocked.
+    const next = feat === "calls" ? (val === "on" ? "call" : reach === "call" ? "ask" : reach) : REACH_MODES.find((mode) => mode === val);
+    if (!next) throw new Error(`${cmd("10and2 features reach")} takes off, notify, ask or call.`);
+    if (next === reach) { showList(false); return; }
+    await saveFeature({ ...raw, reach: next }, `Agent calls ${callSetting(next)} locally · ${REACH_TEXT[next]}`);
+    if (next === "call") note(ringSettings);
+    return;
+  }
+  if (feat !== "documents") {
+    throw new Error(`Unknown feature "${feat}". Available features: calls, reach, documents, poll, settled.`);
   }
   let nextMode: DocumentAccess;
   if (val !== undefined) {
@@ -667,6 +790,9 @@ async function offerHelpers(choice: Choice) {
   if (wants("opencode") && !(await openCodePluginStatus().catch(() => null))?.current) {
     helpers.push({ name: "OpenCode plugin", undo: "10and2 opencode uninstall", add: async () => { await installOpenCodePlugin(); } });
   }
+  if (wants("cursor") && existsSync(cursorDataDir()) && cursorHookStatus(cursorDataDir()) !== "installed") {
+    helpers.push({ name: "Cursor hook", undo: "10and2 cursor uninstall", add: async () => { installCursorHook(cursorDataDir()); } });
+  }
   await offerCopilotExtension(wants("copilot"));
   if (!helpers.length) return;
   const names = helpers.map((h) => h.name).join(" and ");
@@ -704,7 +830,7 @@ function defaultName() { return oneWord(hostname().replace(/\.(local|lan|home)$/
 function oneWord(name: string) { return name.normalize("NFKD").replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "computer"; }
 
 /** Shows the code, opens the browser and waits for the approval: Enter opens the page again; at a terminal, an expired code can be renewed. */
-async function approve(origin: string, name: string): Promise<string> {
+async function approve(origin: string, name: string) {
   for (;;) {
     const controller = new AbortController();
     let url = "";
@@ -714,7 +840,7 @@ async function approve(origin: string, name: string): Promise<string> {
     let wait: ReturnType<typeof spinner> | undefined;
     let waiting = "";
     try {
-      return await pair(origin, { name, platform: process.platform }, {
+      const credential = await pair(origin, { name, platform: process.platform }, {
         ...(managed() ? { fetch: (url, init) => fetch(url, { ...init, redirect: "error" }) } : {}),
         signal: controller.signal,
         show: (p) => {
@@ -722,12 +848,15 @@ async function approve(origin: string, name: string): Promise<string> {
           say(`  Approve ${bold(name)} in your browser, signed in to 10 & 2:`);
           say(`    ${accent(p.verificationUrl)}`);
           say(`    The page should show the code ${bold(p.userCode)}.\n`);
-          openBrowser(p.verificationUrl);
+          // 10 & 2 for Mac opens the page itself, and has a button that opens it again.
+          if (events) emit("approve", { url: p.verificationUrl, code: p.userCode, name });
+          else openBrowser(p.verificationUrl);
           waiting = `Waiting for you to approve it ${dim(!process.stdin.isTTY ? "" : opener(p.verificationUrl) ? "· Enter opens the page again · Ctrl-C cancels" : "· Ctrl-C cancels")}`;
           wait = spinner(waiting);
         },
-        unreachable: () => { wait?.clear(); warn("Can't reach 10 & 2. Still trying…"); wait = spinner(waiting); },
+        unreachable: () => { emit("unreachable"); wait?.clear(); warn("Can't reach 10 & 2. Still trying…"); wait = spinner(waiting); },
       });
+      return { credential, page: url };
     } catch (e) {
       wait?.clear();
       if (controller.signal.aborted) throw new Cancelled();
@@ -752,17 +881,27 @@ async function connected(origin: string, secret?: string) {
   while (Date.now() - started < 30_000) {
     await new Promise((r) => setTimeout(r, 250));
     const st = readStatus();
-    if (st?.linked && Date.parse(st.since ?? "") >= started - 5000 && st.threads !== undefined) { spin.ok(`Connected ${dim("·")} ${sizeText(st)}`); return; }
-    if (st?.fatal) { spin.bad(`Couldn't connect: ${st.error}`); return; }
+    if (st?.linked && st.brain === origin && st.threads !== undefined && running(st)) { emit("connected", { threads: st.threads, projects: st.projects }); spin.ok(`Connected ${dim("·")} ${sizeText(st)}`); return; }
+    if (st?.fatal) { spin.bad(`Couldn't connect: ${st.error}`); process.exitCode = 1; return; }
   }
   spin.warn(`Still connecting. ${cmd("10and2 status")} shows how it's going.`);
+  process.exitCode = 1;
 }
 
 function readStatus(): any {
   try { return JSON.parse(readFileSync(statusFile(), "utf8")); } catch { return null; }
 }
 
-function offerCheck() {
+/** Managed jobs own the ledger before publishing any status. A recycled PID isn't a live connection. */
+function running(st: { pid?: number } | null): boolean {
+  return !!st?.pid && connectorRunning(st.pid) && (!managed() || process.platform === "win32" || ledgerHeld() === true);
+}
+
+function offerCheck(origin: string, page?: string) {
+  // Business has no /connector/check, including when paired directly with --brain.
+  // The hosted service's local development site and Worker run on separate ports.
+  // pair() only accepts an approval page on a different origin on loopback.
+  if (managed() || !(SERVICE.includes(origin) || page && new URL(page).origin !== origin)) return;
   note(`Once online, run ${cmd("10and2 check")} to see if 10 & 2 can read one reply. It uses no minutes and leaves your threads unchanged.`);
 }
 
@@ -786,6 +925,7 @@ function words(list: string[]) { return list.length < 2 ? list.join("") : `${lis
 function seesText(p: any) {
   const on = choiceOf(p).on;
   const where = words(ORDER.filter((a) => on[a]).map((a) => NAMES[a]));
+  if (!where) return "no agents";
   const what = p.projects === "*" ? "every project" : Array.isArray(p.projects) && p.projects.length ? `only ${words(p.projects)}` : "no projects";
   return `${what} in ${where}`;
 }
@@ -823,8 +963,9 @@ async function runConnector() {
   // Windows' supervisor asks it to stop over IPC, where SIGTERM never arrives: shutdown() below runs for both.
   stopLikeSigterm();
   const fatalExit = Number(flags.get("fatal-exit") ?? 78);
-  let state = { pid: process.pid, version: VERSION, startedAt: new Date().toISOString(), brain: "", linked: false, since: null as string | null, error: null as string | null, fatal: false, threads: undefined as number | undefined, projects: undefined as number | undefined, privacy: [] as string[],
-    pollSeconds: DEFAULT_POLL_SECONDS,
+  let state = { pid: process.pid, version: VERSION, startedAt: new Date().toISOString(), brain: "", linked: false, since: null as string | null, error: null as string | null, fatal: false, threads: undefined as number | undefined, projects: undefined as number | undefined, older: undefined as Older | undefined, cut: false, privacy: [] as string[],
+    pollSeconds: DEFAULT_POLL_SECONDS, reach: undefined as ReachAccess | undefined, cliReady: false, orgReachLimited: false,
+    effective: undefined as (Policy & { waiting: number }) | undefined,
     schedules: [] as { at: string | null; said: string }[],
     // Commands that wait: what's held now, by work system, and how many were stopped at once (a session nobody shows).
     holds: {} as Record<string, HeldSummary[]>, unheld: 0, unheldAt: null as string | null,
@@ -836,7 +977,7 @@ async function runConnector() {
   const helpers = new AbortController();
   process.once("exit", () => helpers.abort());
   let stopping = false;
-  let shutdown: () => Promise<void> = async () => { record({ linked: false }); process.exit(0); };
+  let shutdown: () => Promise<void> = async () => { if (state.brain) record({ linked: false }); process.exit(0); };
   const handleSignal = () => {
     if (stopping) return;
     stopping = true;
@@ -844,6 +985,25 @@ async function runConnector() {
   };
   process.on("SIGTERM", handleSignal);
   process.on("SIGINT", handleSignal);
+  // An older login job may still be unpinned during an upgrade. Only the owner of the
+  // managed ledger can publish status, including while it waits on the keyring.
+  let owner: Ledger | undefined;
+  while (managed() && !owner) {
+    try { owner = new Ledger(); }
+    catch (e) {
+      if (!ledgerHeld()) throw e;
+      if (!flags.has("service-name")) {
+        log("connector: this installation is already running.");
+        process.exitCode = fatalExit;
+        return;
+      }
+      // The named login job must take over when a terminal copy closes. Wait in
+      // this process, leaving the owner's status alone even if this job is stopped.
+      log("connector: waiting for the running connector to stop.");
+      do { await new Promise((resolve) => setTimeout(resolve, 1000)); } while (ledgerHeld());
+    }
+  }
+  // The user may have changed the local settings while the login job was waiting.
   let policy;
   try {
     policy = loadPolicy();
@@ -886,45 +1046,17 @@ async function runConnector() {
   catch (e) { log(`connector: ${describe(e)}`); process.exitCode = fatalExit; return; }
   if (!token) { log(`connector: this machine isn't paired with ${origin}. Run \`10and2 setup\`.`); record({ error: "not paired" }); process.exitCode = fatalExit; return; }
 
-  const ledger = new Ledger();
+  const ledger = owner ?? new Ledger();
   let link: Link | undefined;
   const stop = (code: number) => { record({ linked: false }); link?.close(); process.exit(code); };
-  const t3 = policy.t3
-    ? new T3Adapter({
-      // Without T3_URL, where T3 says it is, at each connect (it moves off 3773 when that's taken).
-      ...(process.env.T3_URL ? { baseUrl: process.env.T3_URL } : {}), cli: [process.env.T3_CLI ?? "t3"], label: "10and2-connector", log,
-      visible: (root, check = visible) => check(policy, root), worktreeBase: policy.worktreeBase, policy,
-      // T3 Code alone stops: the other agents stay connected (status says T3's, and how to bring it back).
-      onRevoked: () => record({ t3Error: "T3 Code refused 10 & 2's session (revoked there?)" }),
-      onHolds: (held) => record({ holds: { ...state.holds, t3: held } }),
-    })
-    : null;
-  // Claude Code has no command ids, so a lost outcome is never sent again (the ledger reports it unknown).
-  const claude = policy.claude
-    ? new ClaudeAdapter({ policy, configDir: claudeDir(), db: join(stateDirectory(), "claude.db"), stateDir: join(stateDirectory(), "claude"),
-      // On Windows the adapter makes a new pipe at each start and names it where hookSocket() reads it.
-      hookSocketPath: process.platform === "win32" ? undefined : hookSocket()?.path, log,
-      // Commands that wait: a T3 Code thread run by Claude holds its own; one nobody shows is counted for status.
-      // T3 decides for its own threads, and stops one at once where it may not answer (never the Claude adapter's then).
-      claimGate: t3 ? (session, socket, command, matched) => t3.claimGate(session, socket, command, matched) : undefined,
-      onUnheld: () => record({ unheld: state.unheld + 1, unheldAt: new Date().toISOString() }),
-      onHolds: (held) => record({ holds: { ...state.holds, claude: held } }) })
-    : null;
   // A copy of 10and2's Pi extension from an older 10and2 is brought up to this one's: Pi loads it in each Pi started after.
   if (policy.pi) { try { if (piExtensionStatus(piAgentDir()).state === "outdated") { installPiExtension(piAgentDir()); log("pi: updated 10and2's Pi extension"); } } catch (e) { log(`pi: ${describe(e)}`); } }
   if (policy.copilot) { try { if (updateCopilotExtension(copilotDir())) log("copilot: updated 10and2's Copilot extension"); } catch (e) { log(`copilot: ${describe(e)}`); } }
+  if (policy.cursor) { try { if (cursorHookStatus(cursorDataDir()) === "outdated") { installCursorHook(cursorDataDir()); log("cursor: updated 10and2's Cursor hook"); } } catch (e) { log(`cursor: ${describe(e)}`); } }
   if (policy.opencode) { try { const s = await openCodePluginStatus(); if (s.installed && !s.current) { await installOpenCodePlugin(); log("opencode: updated 10and2's OpenCode plugin"); } } catch (e) { log(`opencode: ${describe(e)}`); } }
   // Commands that wait's entries, where installed, name this connector's own settings and socket (setup may have run
   // with another XDG_RUNTIME_DIR, XDG_STATE_HOME or HOME than the service has), as this 10and2 writes them.
   if (policy.claude) { try { if (await refreshGate(claudeDir())) log("claude: the hook that holds commands on your list now names this connector's socket and settings"); } catch (e) { log(`claude: ${describe(e)}`); } }
-  // Codex doesn't dedupe a message it's sent twice, so a lost outcome is never sent again.
-  const codex = policy.codex ? new CodexAdapter({ policy, codexHome: defaultCodexHome(), db: join(stateDirectory(), "codex.db"), stateDir: join(stateDirectory(), "codex"), log }) : null;
-  const opencode = policy.opencode ? new OpenCodeAdapter({ policy, db: join(stateDirectory(), "opencode.db"), stateDir: join(stateDirectory(), "opencode"), log }) : null;
-  const cursor = policy.cursor ? new CursorAdapter({ policy, db: join(stateDirectory(), "cursor.db"), stateDir: join(stateDirectory(), "cursor"), log }) : null;
-  const pi = policy.pi ? new PiAdapter({ policy, agentDir: piAgentDir(), db: join(stateDirectory(), "pi.db"), stateDir: join(stateDirectory(), "pi"), log }) : null;
-  // Gemini CLI and Copilot CLI, through their ACP mode: neither dedupes a prompt, so a lost outcome is never sent again.
-  const acp = (source: GeminiSource | CopilotSource) => new AcpAdapter({ policy, source, db: join(stateDirectory(), `${source.agent}.db`), stateDir: join(stateDirectory(), source.agent), log });
-  const gemini = policy.gemini ? acp(new GeminiSource()) : null;
   // Lovable and v0, through their own servers with this computer's sign-in: on in the policy and signed in.
   const builders: BuilderAdapter[] = [];
   for (const agent of BUILDERS) {
@@ -934,20 +1066,15 @@ async function runConnector() {
     if (!tokens) { log(`${agent}: not signed in; \`10and2 ${agent} login\` signs in`); continue; }
     builders.push(new BuilderAdapter({ policy, builder: builderFor(agent, tokens, VERSION, store), db: join(stateDirectory(), `${agent}.db`), log }));
   }
-  const copilot = policy.copilot ? acp(new CopilotSource()) : null;
-  const adapter = new Local([
-    ...(t3 ? [{ prefix: "", adapter: t3, retrySafe: true }] : []),
-    ...(claude ? [{ prefix: "claude", adapter: claude }] : []),
-    ...(codex ? [{ prefix: "codex", adapter: codex }] : []),
-    ...(pi ? [{ prefix: "pi", adapter: pi }] : []),
-    ...(opencode ? [{ prefix: "opencode", adapter: opencode }] : []),
-    ...(gemini ? [{ prefix: "gemini", adapter: gemini }] : []),
-    ...(copilot ? [{ prefix: "copilot", adapter: copilot }] : []),
-    ...(cursor ? [{ prefix: "cursor", adapter: cursor }] : []),
-    ...builders.map((b) => ({ prefix: b.name, adapter: b })),
-  ], policy, () => ledger.sends(), (key, found) => {
-    try { ledger.claim(key, found); } catch (e) { log(`ledger: couldn't keep a send's message (${describe(e)})`); }
-  }, () => ledger.sendsVersion);
+  const { adapter, t3, claude, start } = createAdapters({
+    directory: stateDirectory(), policy, ledger, log, entryScript: process.argv[1],
+    label: "10and2-connector", client: { name: "10and2", title: "10 & 2", version: VERSION },
+    hooks: { configDir: claudeDir(), path: process.platform === "win32" ? undefined : hookSocket()?.path },
+    onT3Error: (t3Error) => record({ t3Error }),
+    onHolds: (agent, held) => record({ holds: { ...state.holds, [agent]: held } }),
+    onUnheld: () => record({ unheld: state.unheld + 1, unheldAt: new Date().toISOString() }),
+    extra: builders.map((b) => ({ prefix: b.name, adapter: b })),
+  });
   let privacyAsking = false;
   // Sends and starts set up for later, held here and run at their time while the link says nothing was stopped since.
   const schedules = new Schedules({ ledger, local: adapter, policy, device: deviceOf(token, parseCredential(token)?.deviceId), gate: () => link?.fireable() ?? false, log });
@@ -991,10 +1118,12 @@ async function runConnector() {
   });
   const useSignals = reachOf(policy) !== "off";
   let signalsStarted = false;
+  const recordReach = () => record({ reach: adapter.reach, orgReachLimited: adapter.orgReachLimited, cliReady: signals.listening });
   const startSignals = async () => {
-    if (!useSignals || signalsStarted || adapter.reach === "off") return;
+    if (!useSignals || signalsStarted || adapter.reach === "off") return recordReach();
     signalsStarted = true;
     try { await signals.start(); } catch (e) { log(`signals: couldn't start CLI socket (${describe(e)})`); }
+    recordReach();
   };
   const pending = new Set(builders);
   const startBuilders = () => {
@@ -1007,6 +1136,10 @@ async function runConnector() {
   link = new Link({
     requireCeiling: !!managed(),
     onCeiling: ({ guard }) => {
+      // Local has already intersected the server's restrictions with this installation's
+      // settings. Keep the result in private local state, without command or check patterns.
+      const { guard: patterns, checks: _, ...access } = policy;
+      record({ effective: { ...access, waiting: waitKinds(patterns ?? []) } });
       if (guard?.length) {
         writePrivate(orgGuardPath(), JSON.stringify({ guard }));
         if (claude) void refreshGate(claudeDir(), undefined, undefined, true).then(async () => {
@@ -1023,7 +1156,7 @@ async function runConnector() {
     },
     onFatal: () => { record({ error: "this computer was disconnected (revoked on the website, or set up again elsewhere)", fatal: true }); stop(fatalExit); },
     onView: (n) => {
-      if (n.threads !== state.threads || n.projects !== state.projects) record(n);
+      if (n.threads !== state.threads || n.projects !== state.projects || n.older?.left !== state.older?.left || n.older?.days !== state.older?.days || !!n.cut !== state.cut) record({ ...n, cut: !!n.cut });
       // Once every work system has been read: which protected folders macOS keeps from this program. The first ask
       // makes macOS show its prompt, at login, while someone is at the Mac; later views ask again (at most every 30 s
       // per folder), so `status` stops saying it once it's allowed (privacy.ts).
@@ -1037,6 +1170,7 @@ async function runConnector() {
     onState: (s) => record({ linked: s.linked, ...(s.linked !== state.linked ? { since: new Date().toISOString() } : {}), ...(s.linked ? { error: null } : s.error ? { error: s.error } : {}) }),
   });
   link.start();
+  if (inMacApp()) { await restoreHelpers(log); watchApp(log, () => shutdown()); }
   schedules.start();
   log(`connector ${VERSION}: linking to ${origin}`);
   const proxy = proxyAdvice();
@@ -1047,22 +1181,15 @@ async function runConnector() {
     for (const f of found) { const w = policy[f.agent] && f.installed ? versionWarning(f.agent, f.name, f.version) : null; if (w) log(`${f.agent}: ${w}`); }
     if (policy.cursor) { const cw = cursorCliWarning(process.env, true); if (cw) log(`cursor: ${cw}`); }
   }, () => {});
-  // T3 Code that can't be reached stops only itself; every other agent stays connected.
-  void t3?.start().catch((e) => { log(`t3: ${describe(e)}; not restarting`); record({ t3Error: `T3 Code: ${describe(e)}` }); });
-  void claude?.start().then(() => log("claude: reading sessions"), (e) => log(`claude: ${describe(e)}`));
-  void codex?.start().then(() => log("codex: reading sessions"), (e) => log(`codex: ${describe(e)}`));
-  void opencode?.start().then(() => log("opencode: reading sessions"), (e) => log(`opencode: ${describe(e)}`));
-  void pi?.start().then(() => log("pi: reading sessions"), (e) => log(`pi: ${describe(e)}`));
-  for (const a of [gemini, copilot]) void a?.start().then(() => log(`${a.name}: reading sessions`), (e) => log(`${a.name}: ${describe(e)}`));
-  void cursor?.start().then(() => log("cursor: reading chats"), (e) => log(`cursor: ${describe(e)}`));
+  void start();
   if (!managed()) startBuilders();
   shutdown = async () => {
     link?.close();
     signals.close();
     schedules.stop();
     await adapter.close();
-    await ledger.close();
     record({ linked: false });
+    await ledger.close();
     process.exit(0);
   };
 }
@@ -1082,7 +1209,8 @@ async function status() {
   await repairService(service);
   const s = await service.state();
   const st = readStatus();
-  const alive = st?.pid ? connectorRunning(st.pid) : false;
+  const alive = running(st);
+  const manual = !s.installed && service.unavailable(launch()) === NO_SYSTEMD;
   const asked = await who;
   const email = asked && asked !== "refused" && "email" in asked ? asked.email : null;
   // Mostly hidden: status is what gets pasted and screenshotted; whoami says it in full.
@@ -1096,10 +1224,14 @@ async function status() {
     bad(`Disconnected from ${account(origin, key)}${st.error ? `: ${st.error}` : ""}`);
     say(`  To connect it again: ${cmd("10and2 revoke")}, then ${cmd("10and2 setup")}.`);
   }
-  else if (!alive) bad(`Not running. ${!s.installed ? `${cmd("10and2 autostart on")} keeps it running.` : isAbsolute(s.logs) && !existsSync(s.logs) ? "It starts at your next sign-in." : `It should start at login; see ${s.logs}`}${st?.error ? ` ${dim(`(last: ${st.error})`)}` : ""}`);
+  else if (!alive) {
+    const help = manual ? NO_SYSTEMD : !s.installed ? `${cmd("10and2 autostart on")} keeps it running.`
+      : isAbsolute(s.logs) && !existsSync(s.logs) ? "It starts at your next sign-in." : `It should start at login; see ${s.logs}`;
+    bad(`Not running. ${help}${st?.error ? ` ${dim(`(last: ${st.error})`)}` : ""}`);
+  }
   else if (st.linked) ok(`Connected to ${named} ${dim(`· ${Date.now() - Date.parse(st.since) < 10_000 ? "just now" : `for ${ago(st.since)}`}`)}${st.threads !== undefined ? ` ${dim("·")} ${sizeText(st)}` : ""}`);
   else warn(`Connecting to ${named}${st.error ? `: ${st.error}` : ""}`);
-  if (key && paired(origin, key) && !st?.fatal) offerCheck();
+  if (key && paired(origin, key) && !st?.fatal) offerCheck(origin);
   // What macOS keeps from the running connector (privacy.ts), as it last found.
   if (alive) for (const why of Array.isArray(st.privacy) ? st.privacy : []) warn(why);
   // T3 Code stopped on its own; the other agents are still connected.
@@ -1109,9 +1241,27 @@ async function status() {
   // Not running is said once, above; running (here, or in another terminal), whether it also starts at login.
   if ((cred || token) && alive) {
     if (s.installed) (s.running ? ok : warn)(s.running ? "Starts at login" : `Starts at login, but isn't running: see ${s.logs}`);
-    else note(dim(`Doesn't start at login (${cmd("10and2 autostart on")})`));
+    else note(dim(manual ? NO_SYSTEMD : `Doesn't start at login (${cmd("10and2 autostart on")})`));
   }
   say();
+  const details = (brain: string) => {
+    note(dim(`Settings ${defaultPolicyPath()}`));
+    if (!flags.has("verbose")) return;
+    const device = cred ? parseCredential(cred.secret) : null;
+    note(dim(!cred && !token ? "No key it can read" : `Key in ${cred ? where(cred.store) : "TENANDTWO_TOKEN"}${device ? `, device ${device.deviceId} of ${device.userId}` : ""}`));
+    note(dim(`Link ${brain}${st?.pid ? `, pid ${st.pid}, version ${st.version}` : ""}`));
+  };
+  const savedReach = reachOf(policy);
+  const effective = st?.effective;
+  if (managed() || effective) {
+    if (!alive || !st?.linked || st.brain !== origin || !effective) {
+      note(alive && st?.linked ? "Your organization's permissions aren't available yet. Check again after the connector restarts." : "Connect to your organization to see the permissions in use.");
+      details(policy.brain);
+      return;
+    }
+    note("Permissions in use after your organization's restrictions");
+    policy = effective as Policy;
+  }
   note(`Sees   ${seesText(policy)}`);
   for (const p of policy.unresolved ?? []) warn(`The project folder ${p} can't be found or read, so it's left out. Connect its drive, or take it out of "projects" in ${defaultPolicyPath()}.`);
   if (Array.isArray(policy.projects)) for (const p of policy.projects) if (!existsSync(p)) warn(`The project folder ${p} isn't there (moved, or its drive isn't connected), so there's nothing to see in it.`);
@@ -1119,40 +1269,45 @@ async function status() {
     note(`Projects     ${policy.registeredProjects.map((p) => basename(p)).join(", ")}`);
     for (const p of policy.registeredProjects) {
       if (!existsSync(p)) warn(`Registered project ${p} isn't there anymore. Run ${cmd(`10and2 project remove ${p}`)} to remove it.`);
-      else if (!visible(policy, p)) warn(`Registered project ${p} is outside "projects" in ${defaultPolicyPath()}, so 10 & 2 can't see it.`);
+      else if (!visible(policy, p)) warn(`Registered project ${p} is outside the allowed folders, so 10 & 2 can't see it.`);
     }
   }
   // Each agent, and what Driver may do with it after the spoken yes (choose.ts).
-  const choice = choiceOf(readPolicyFile());
+  const choice = choiceOf(effective ?? policyFile);
   for (const a of ORDER) {
-    if (!choice.on[a] && readPolicyFile()?.agents?.[a] === undefined) continue;
-    const caps = capsFor(choice, a).map((c) => CAP_SHORT[c]).join(" · ") || "read only";
+    if (!choice.on[a] && policyFile.agents?.[a] === undefined && !policyFile[a]) continue;
+    const caps = (effective ? effectiveCaps(policy, a) : capsFor(choice, a).map((c) => CAP_SHORT[c])).join(" · ") || "read only";
     note(`${NAMES[a].padEnd(12)} ${choice.on[a] ? `on    ${caps}` : dim("off")}`);
   }
   warnOld((await detect()).filter((f) => choice.on[f.agent]));
   const cursorWarn = cursorCliWarning(process.env, choice.on.cursor);
   if (cursorWarn) warn(cursorWarn);
-  if (policy.actions.includes("start_work")) {
+  const starts = ORDER.some((a) => policy[a] && allows(policy, "start_work", a));
+  if (starts) {
     note(`New work runs with at most ${CEILING_LABEL[policy.maxRuntimeMode]}`);
     if (policy.t3) note(`New T3 Code worktrees start from ${baseText(policy.worktreeBase)}`);
   }
   // What a send or start set up for later may do here, as far as the actions allow it too.
-  const rules = !policy.actions.includes("follow_up") ? "off" : rulesOf(policy) === "start" && !policy.actions.includes("start_work") ? "send" : rulesOf(policy);
-  note(`For later    ${RULES_LABEL[rules]}`);
+  const sends = ORDER.some((a) => policy[a] && allows(policy, "follow_up", a));
+  const laterStarts = rulesOf(policy) === "start" && starts;
+  note(`For later    ${laterStarts ? sends ? RULES_LABEL.start : "start threads" : sends && rulesOf(policy) !== "off" ? RULES_LABEL.send : RULES_LABEL.off}`);
   note(`Documents    ${DOCUMENTS_LABEL[policy.documents ?? "off"]}`);
+  agentCalls(savedReach, alive ? st : null);
   const currentPoll = alive && validPollSeconds(st.pollSeconds) ? st.pollSeconds : policy.pollSeconds;
   note(`Local checks ${pollText(currentPoll)} for missed updates`);
   if (currentPoll !== policy.pollSeconds) note(`After restart, checks will run ${pollText(policy.pollSeconds)}.`);
+  const older = alive ? st.older as Older | undefined : undefined;
+  note(`Settled      threads ${settledText(older ? older.days ?? "all" : policy.settledDays)}${older?.left ? ` ${dim("·")} ${plural(older.left, "older one")} left out` : ""}`);
+  if (alive && st.cut) warn("There are too many threads for one message, so 10 & 2 gets the open and most recent ones.");
   const later: { at: string | null; said: string }[] = Array.isArray(st?.schedules) ? st.schedules : [];
   if (later.length) note(`Holding ${later.length} for later: ${later.map(heldText).join("; ")}`);
   if (policy.claude) {
     const h = await hooksStatus(claudeDir()).catch(() => null);
-    if (!h?.installed) note(dim(hooksUnavailable(claudeDir()) ?? `${cmd("10and2 hooks install")} lets 10 & 2 answer Claude Code's questions, and makes updates instant`));
+    if (!h?.installed) note(dim(hooksUnavailable(claudeDir()) ?? `${cmd("10and2 hooks install")} ${answers(policy, "claude") ? "lets 10 & 2 answer Claude Code's questions, and " : ""}makes updates instant`));
     // Commands that wait (Fable's 4-H1): how many kinds are on, and what waits now.
-    const guard = policy.guard ?? [];
-    if (guard.length) {
+    const kinds = effective?.waiting ?? waitKinds(policy.guard ?? []);
+    if (kinds) {
       const holds: HeldSummary[] = alive && st?.holds && typeof st.holds === "object" ? Object.values(st.holds as Record<string, HeldSummary[]>).flat().filter((x) => x && typeof x.command === "string") : [];
-      const kinds = waitKinds(guard);
       note(`${WAIT_WORDS.heading}: ${kinds} ${kinds === 1 ? "kind" : "kinds"} on.${holds.length ? ` ${holds.length} waiting now: ${holds.map((x) => `${x.command}${x.thread ? ` (${x.thread})` : ""}`).join(", ")}.` : ""}`);
       if (!h?.gate) note(dim(`They don't wait yet: ${cmd("10and2 hooks install")} adds the hook that holds them.`));
       if (alive && st?.unheld) warn(`${st.unheld} ${st.unheld === 1 ? "command on your list was" : "commands on your list were"} stopped at once since it started (last ${ago(st.unheldAt)} ago): ${st.unheld === 1 ? "its session isn't" : "their sessions aren't"} one 10 & 2 shows (a headless claude -p, another app), so ${st.unheld === 1 ? "it" : "they"} couldn't wait for you`);
@@ -1168,12 +1323,7 @@ async function status() {
       } catch { /* an older or empty database */ } finally { conn.close(); }
     }
   }
-  note(dim(`Settings ${defaultPolicyPath()}`));
-  if (flags.has("verbose")) {
-    const device = cred ? parseCredential(cred.secret) : null;
-    note(dim(!cred && !token ? "No key it can read" : `Key in ${cred ? where(cred.store) : "TENANDTWO_TOKEN"}${device ? `, device ${device.deviceId} of ${device.userId}` : ""}`));
-    note(dim(`Link ${policy.brain}${st?.pid ? `, pid ${st.pid}, version ${st.version}` : ""}`));
-  }
+  details(policy.brain);
 }
 
 /**
@@ -1191,6 +1341,33 @@ async function whoIs(origin: string, secret: string, ms: number): Promise<{ emai
     if (!body || typeof body !== "object") return null;
     return { email: typeof body.email === "string" ? body.email : null, machine: typeof body.machine === "string" ? body.machine : null };
   } catch { return null; }
+}
+
+/**
+ * `10and2 app [agents]`: what 10 & 2 for Mac shows (mac/Sources/Connector.swift reads it), as one JSON object. `agents`
+ * adds what's on this computer and the choice setup would start from, which takes seconds: each agent is asked its version.
+ */
+async function appState() {
+  if (sub !== undefined && sub !== "agents") throw new Error(`${cmd("10and2 app")} takes agents, or nothing.`);
+  const raw = readPolicyFile();
+  const origin = raw?.brain ? originOf(raw.brain) : managed()?.brain ?? DEFAULT_ORIGIN;
+  const cred = await new Credentials().load(origin).catch(() => null);
+  const who = cred && paired(origin, cred.secret) ? await whoIs(origin, cred.secret, 3_000) : null;
+  const service = new Service();
+  const program = service.program();
+  const state = {
+    version: VERSION, name: defaultName(), brain: origin, paired: cred !== null, refused: who === "refused",
+    email: who && who !== "refused" && "email" in who ? who.email : null,
+    // `ours`: the login service runs this very copy, not one from npm (or a copy of the app somewhere else).
+    service: { ...await service.state(), ours: program?.includes(realpathOr(process.argv[1]!)) ?? false },
+    statusFile: statusFile(),
+  };
+  if (!sub) return say(JSON.stringify(state));
+  const found = await detect();
+  say(JSON.stringify({
+    ...state, choice: startingChoice(raw, found), documents: raw?.documents ?? null,
+    agents: found.map((f) => ({ agent: f.agent, name: f.name, installed: f.installed, detail: describeFound(f), warning: f.installed ? versionWarning(f.agent, f.name, f.version) : null })),
+  }));
 }
 
 /** `10and2 whoami`: which 10 & 2 account this computer is signed in to. */
@@ -1222,6 +1399,10 @@ async function whoami() {
   }
 }
 
+function revokePairing(origin: string, credential: string) {
+  return fetch(`${origin}/connector/revoke`, { method: "POST", headers: { authorization: `Bearer ${credential}` }, redirect: "error", signal: AbortSignal.timeout(10_000) });
+}
+
 /** `10and2 revoke`; `uninstalling`, as part of `10and2 uninstall`, which says what's left itself. */
 async function revoke(uninstalling = false) {
   const policy = readPolicyFile();
@@ -1234,7 +1415,7 @@ async function revoke(uninstalling = false) {
   else if (cred) {
     const spin = spinner("Disconnecting");
     try {
-      const res = await fetch(`${origin}/connector/revoke`, { method: "POST", headers: { authorization: `Bearer ${cred.secret}` }, redirect: managed() ? "error" : "follow", signal: AbortSignal.timeout(10_000) });
+      const res = await revokePairing(origin, cred.secret);
       if (res.ok || res.status === 401) spin.ok(`Disconnected from ${account(origin, cred.secret)}`);
       else spin.warn(`10 & 2 didn't confirm it (error ${res.status}): remove this computer on your account page too`);
     } catch { spin.warn(`Couldn't reach ${hostOf(origin)}: remove this computer on your account page too`); }
@@ -1273,12 +1454,12 @@ function realpathOr(p: string) { try { return realpathSync(p); } catch { return 
 
 /**
  * `10and2 uninstall`: everything 10and2 added to this computer, gone: disconnected, no longer started at login (nor a
- * brain of your own), its Claude Code hooks, Pi extension, OpenCode plugin and Copilot extension removed, and its
- * settings, key and files deleted. Each part is tried even when one fails. The program itself is the package manager's
+ * brain of your own), its Claude Code hooks, Pi extension, OpenCode plugin, Copilot extension and Cursor hook
+ * removed, and its settings, key and files deleted. Each part is tried even when one fails. The program itself is the package manager's
  * to remove, said last.
  */
 async function uninstall() {
-  if (!flags.has("yes") && !await confirm(`Remove 10and2 from this computer? It disconnects it, stops it starting at login, removes its Claude Code hooks, Pi extension, OpenCode plugin, Copilot extension and Lovable/v0 sign-ins, and deletes its settings and files (${configDirectory()}, ${stateDirectory()})`, true)) throw new Cancelled();
+  if (!flags.has("yes") && !await confirm(`Remove 10and2 from this computer? It disconnects it, stops it starting at login, removes its Claude Code hooks, Pi extension, OpenCode plugin, Copilot extension, Cursor hook and Lovable/v0 sign-ins, and deletes its settings and files (${configDirectory()}, ${stateDirectory()})`, true)) throw new Cancelled();
   flags.set("yes", "true");
   const step = async (what: string, f: () => Promise<boolean | void>) => {
     try { if (await f() !== false) ok(what); } catch (e) { warn(`Couldn't ${what.charAt(0).toLowerCase()}${what.slice(1)} (${describe(e)})`); }
@@ -1303,6 +1484,10 @@ async function uninstall() {
     if (!["installed", "outdated", "off"].includes(copilotExtensionStatus(copilotDir()).state)) return false;
     uninstallCopilotExtension(copilotDir());
   });
+  await step("Removed its Cursor hook", async () => {
+    if (cursorHookStatus(cursorDataDir()) === "missing") return false;
+    uninstallCursorHook(cursorDataDir());
+  });
   await step("Signed out of Lovable and v0", async () => {
     let any = false;
     for (const agent of BUILDERS) {
@@ -1321,10 +1506,57 @@ async function uninstall() {
   say(`
   Last, remove the program itself: ${cmd(removeCommand())}`);
 }
+/**
+ * People remove a Mac app by moving it to the Trash, which tells the connector it carries nothing: launchd would then try
+ * to start a program that's gone every 10 s, for good, and Claude Code would run a hook that isn't there. So once this
+ * copy has been gone for a minute (an update replaces it within seconds), what it added goes too. The key and the
+ * settings stay, and what was taken out of the agents' own settings is noted, so putting the app back connects this Mac
+ * as it was (`restoreHelpers`).
+ */
+function watchApp(log: (s: string) => void, stop: () => Promise<void>) {
+  const script = realpathOr(process.argv[1]!);
+  const everyMs = Number(process.env.TENANDTWO_APP_WATCH_MS) || 30_000;
+  let gone = 0;
+  setInterval(() => {
+    gone = existsSync(script) ? 0 : gone + 1;
+    if (gone !== 3) return;
+    log(`connector: ${MAC_APP} was removed, so this stops and no longer starts at login`);
+    void (async () => {
+      new Service().forget(script);
+      const removed: string[] = [];
+      for (const [name, h] of Object.entries(appHelpers())) {
+        try { if (await h.there()) { await h.remove(); removed.push(name); } } catch (e) { log(`connector: ${describe(e)}`); }
+      }
+      try { if (removed.length) writePrivate(removedFile(), JSON.stringify(removed) + "\n"); } catch (e) { log(`connector: ${describe(e)}`); }
+      await stop();
+    })();
+  }, everyMs).unref();
+}
+function removedFile() { return join(stateDirectory(), "removed-with-app.json"); }
+function appHelpers(): Record<string, { there: () => Promise<boolean>; add: () => unknown; remove: () => unknown }> { return {
+  claude: { there: async () => (await hooksStatus(claudeDir())).events.length > 0, remove: () => uninstallHooks(claudeDir()),
+    add: () => installHooks(claudeDir(), hookCommand(), (readGuard() ?? ["?"]).length > 0) },
+  pi: { there: async () => ["installed", "outdated"].includes(piExtensionStatus(piAgentDir()).state), remove: () => uninstallPiExtension(piAgentDir()), add: () => installPiExtension(piAgentDir()) },
+  opencode: { there: async () => (await openCodePluginStatus()).installed, remove: () => uninstallOpenCodePlugin(), add: () => installOpenCodePlugin() },
+  copilot: { there: async () => ["installed", "outdated", "off"].includes(copilotExtensionStatus(copilotDir()).state), remove: () => uninstallCopilotExtension(copilotDir()), add: () => installCopilotExtension(copilotDir()) },
+  cursor: { there: async () => cursorHookStatus(cursorDataDir()) !== "missing", remove: () => uninstallCursorHook(cursorDataDir()), add: () => installCursorHook(cursorDataDir()) },
+}; }
+/** The app is back: what `watchApp` took out of the agents' settings goes in again, once. */
+async function restoreHelpers(log: (s: string) => void) {
+  let removed: string[];
+  if (!existsSync(removedFile())) return;
+  try { removed = JSON.parse(readFileSync(removedFile(), "utf8")); } catch (e) { log(`connector: ${describe(e)}`); return; }
+  rmSync(removedFile(), { force: true });
+  const helpers = appHelpers();
+  for (const name of removed) {
+    try { if (helpers[name] && !await helpers[name].there()) { await helpers[name].add(); log(`connector: ${name}'s 10and2 helper is back`); } } catch (e) { log(`connector: ${describe(e)}`); }
+  }
+}
+
 /** How this copy of 10and2 was installed, as the command that removes it. */
 function removeCommand(): string {
   const at = realpathOr(process.argv[1]).replace(/\\/g, "/");
-  return at.includes("/.volta/") ? "volta uninstall 10and2" : at.includes("/pnpm/") ? "pnpm remove -g 10and2" : at.includes("/nix/store/") ? "nix profile remove 10and2" : "npm uninstall -g 10and2";
+  return inMacApp(at) ? `move ${MAC_APP} to the Trash` : at.includes("/.volta/") ? "volta uninstall 10and2" : at.includes("/pnpm/") ? "pnpm remove -g 10and2" : at.includes("/nix/store/") ? "nix profile remove 10and2" : "npm uninstall -g 10and2";
 }
 
 async function autostart() {
@@ -1335,7 +1567,7 @@ async function autostart() {
     if (!policy) throw new Error(`This computer isn't set up yet: ${cmd("10and2 setup")} connects it.`);
     const s = await service.install(launch());
     if (s.elevated) { startsAtSignIn(s, "10and2 autostart on"); return; }
-    if (!s.running) { warn(`Installed at ${s.where}, but not running: see ${s.logs}`); return; }
+    if (!s.running) { warn(`Installed at ${s.where}, but not running: see ${s.logs}`); process.exitCode = 1; return; }
     ok("Starts at login, and (re)started now");
     if (s.note) note(s.note);
     if (policy.brain) await connected(originOf(policy.brain), (await new Credentials().load(originOf(policy.brain)).catch(() => null))?.secret);
@@ -1435,6 +1667,19 @@ function copilotCommand() {
     missing: `10and2's Copilot extension isn't installed${sub === "uninstall" ? " anymore" : ""}. ${cmd("10and2 copilot install")} adds it, and turns on Copilot's experimental features, which extensions need.`,
     foreign: `${s.path} is another extension, not 10and2's, so it's left as it is.`,
   }[s.state]);
+}
+
+/** `10and2 cursor …`: 10and2's hook among Cursor's own (~/.cursor/hooks.json), for the editor's chats. */
+function cursorCommand() {
+  const dir = cursorDataDir();
+  if (sub === "install") installCursorHook(dir);
+  else if (sub === "uninstall") uninstallCursorHook(dir);
+  else if (sub !== "status") throw new Error(`${cmd("10and2 cursor")} takes install, uninstall or status.`);
+  say({
+    installed: "10and2's Cursor hook is installed. 10 & 2 lists a chat in the editor from the next thing you say in it, and can send to it once it's finished.",
+    outdated: `An older copy of 10and2's Cursor hook is installed. ${cmd("10and2 cursor install")} updates it.`,
+    missing: `10and2's Cursor hook isn't installed${sub === "uninstall" ? " anymore" : ""}. ${cmd("10and2 cursor install")} adds it.`,
+  }[cursorHookStatus(dir)]);
 }
 
 /** `10and2 opencode …`: 10and2's plugin in OpenCode's own plugins folder, asked for here or by setup's question. */

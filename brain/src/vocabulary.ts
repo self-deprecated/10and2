@@ -26,6 +26,8 @@ export const DEFAULTS: readonly Entry[] = [
   { word: "Copilot CLI", misheard: ["co-pilot cli", "co pilot cli", "co-pilot c l i", "co pilot c l i", "copilot c l i"] },
   { word: "Copilot", misheard: ["co-pilot", "co pilot"] },
   { word: "Cursor", misheard: [] },
+  { word: "Antigravity", misheard: ["anti gravity", "anti-gravity"] },
+  { word: "VS Code", misheard: ["v s code", "vee ess code", "vs. code"] },
   { word: "Pi", misheard: [] },
   { word: "Lovable", misheard: ["loveable"] },
   { word: "v0", misheard: ["vee zero", "v zero", "v-zero"] },

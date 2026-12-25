@@ -154,7 +154,7 @@ export class BuilderAdapter implements Adapter {
     const item: WorkItem = {
       id: thread.id, title: thread.title ?? (reading.first ? short(reading.first.text) : `a ${this.builder.name} project`),
       group: this.builder.name, status: reading.status, updatedAt,
-      settled: !!overlay.settledAt && !newer(overlay.settledAt) && !ask,
+      settled: !!overlay.settledAt && !newer(overlay.settledAt) && !ask, settledAt: overlay.settledAt,
       snoozedUntil: overlay.snoozedUntil && Date.parse(overlay.snoozedUntil) > this.now() && !newer(overlay.snoozedAt) ? overlay.snoozedUntil : null,
       parentId: null, pendingQuestion: !!ask, questionId: ask?.id ?? null, ...(ask ? { questionKind: ask.kind } : {}),
       lastRunAt, createdAt: thread.createdAt,

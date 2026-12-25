@@ -47,6 +47,7 @@ export function wire(o: { adapter: Adapter; store: Store; classify: Classifier; 
     profiles: o.profiles,
     started: (id, started) => briefing.added(id, started),
     title: o.title,
+    language: (id) => conversations.language(id),
     spoken: (id) => conversations.spoken(id),
     lastUserTurn: (id) => conversations.lastUserTurn(id),
     log,

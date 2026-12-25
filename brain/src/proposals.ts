@@ -10,7 +10,7 @@ import { confirmationQuestion, confirmationQuestions, copiesDraft, draftOffer, d
 import { DONE, type ClutterGroup } from "./briefing.ts";
 import { dictatedParts, DRAFT_MAX, draftState, isNewThread, newThreadName, newThreadTarget, parseNewThread, type NewThread } from "./drafts.ts";
 import { commandText, directCommand, requestedName, splitNames, threadCommand } from "./thread-command.ts";
-import { inGroup, isMark, keyWords, nameKey, norm, pickAction, sayKey, saysHead, speechTokens, spokenTitle, uniqueHandles, UTTERANCE, withGroup, type Named } from "./handles.ts";
+import { inGroup, isMark, keyWords, nameKey, norm, olderNote, pickAction, sayKey, saysHead, speechTokens, spokenTitle, uniqueHandles, UTTERANCE, withGroup, type Named } from "./handles.ts";
 import { TAP, WROTE_CLAIM, type Approved, type KeptReply, type Proposal, type ProposalTarget, type Store } from "./store.ts";
 import type { Titler } from "./titles.ts";
 import { confirmUnder, privacyOf } from "./privacy.ts";
@@ -35,6 +35,7 @@ import { CAR_KEPT, faceIdAsk, faceIdRefusal, type At } from "./faceid.ts";
 import { claimKept, KEPT_CLAIM_REFUSED, settleItem, stalled, type KeptClaim, type StartOutcome } from "./dictate-items.ts";
 import { backNote, leaveReplyWalk, noteActed, settleDeckProposal } from "./modes.ts";
 import { driftOf, type MemberSnap } from "./decisions.ts";
+import { askIn, readbackIn, toldIn, type CallLanguage } from "./voice/language.ts";
 
 export type ProposeAction = "follow_up" | "settle" | "unsettle" | "snooze" | "archive" | "settle_subagents" | "start_work" | "stop";
 /**
@@ -99,6 +100,7 @@ export type ProposeInput = {
 };
 
 const DECK_LEFT = "The deck was left or changed before this was proposed, so nothing was proposed and nothing changed.";
+const PHONE_REMOVED = "Access was removed for this phone.";
 const DRAFT_COPY = "Nothing was proposed. Those words match a saved draft. Never copy it into propose. Only if they ask to send or start it and it is still kept, use send_kept with its id.";
 
 /** Set up for later: at a time (stage 4b) or when another thread finishes (4-J). Nothing is sent now; its yes schedules it. */
@@ -226,6 +228,8 @@ const DONE_MS = 30_000;
 export type ProposalDeps = {
   store: Store;
   adapter: Adapter;
+  /** The language a conversation's call is in (`Conversations.language`); none, English. */
+  language?: (conversationId: string) => CallLanguage | undefined;
   /** Items the user can name, with their spoken handles: unsettled ones only. */
   named: () => (Named & { item: WorkItem })[];
   /** Check a suggested answer against its original card and the current report, after checking permissions. */
@@ -696,6 +700,8 @@ export const asks = (said: string) => QUESTION.test(spokenWords(said));
 export const agrees = (said: string, action?: string, context = "") => {
   if (asks(said)) return false;
   let s = normQuotes(messageText(spokenWords(said))).replace(/\bno (problem|worries)\b/gi, "");
+  // Impatience before or after a yes adds nothing to it ("Send it, come on", 24 December); alone, it isn't one.
+  if (!s.includes("?")) s = s.replace(/^\W*come on\b\W*|\W*\bcome on\W*$/gi, "");
   if (isSelfAct(s)) return false;
   if (whateverMatchesAction(s, action)) return true;
   if (conflictsWithAction(s, action)) return false;
@@ -750,7 +756,7 @@ export function validReplyRecipient(text: string, threadName: string, project = 
     if (!clean || /^(?:now|please|already|then|too|thanks|thank\s+you)$/i.test(clean)) return true;
     // Verified location qualifier matching `kept.project` ("in driver", "on Lattice") — never stops validation of
     // subsequent conjuncts like ", on Lattice, and you too".
-    const loc = /^(in|on)\s+(.+)$/i.exec(clean);
+    const loc = /^(in|on|with(?=\s+(?:no|unknown)\s+project\b))\s+(.+)$/i.exec(clean);
     if (loc && project) return sayKey(loc[2]) === sayKey(loc[1].toLowerCase() === "on" ? machine ?? "" : base);
     if (/^(?:me|you|us|him|her|myself|yourself|ourselves)$/i.test(clean)) return false;
     if (/^(?:them|it|that|this)(?:\s+thread)?$/i.test(clean)) return true;
@@ -833,12 +839,14 @@ export function namesTarget(p: Pick<Proposal, "action" | "targets" | "fields"> &
   const verb = start ? "start" : p.action === "follow_up" ? "send" : p.action;
   const words = destinationWords(spoken, verb);
   const said = saysAction(words, 0, verb) ? words.slice(2) : words;
+  // What comes before a new thread's place: "in" ("in driver"), or "with" ("with no project").
+  const placed = start ? projectTokens(p.fields.place ?? "").project[0] : null;
   const has = (name: string[], where: string[], next: string[][]) => name.length > 0 && said.some((w, i) => {
     if (w !== name[0]) return false;
     // At a clause boundary or the object of a verb/preposition, not the end of another title.
     const before = said[i - 1];
     if (i && !isMark(before) && before !== p.action && !["for", "to", "called", "named"].includes(before) &&
-      !(start && before === "in") && !(p.action === "follow_up" && before === "send")) return false;
+      !(start && before === placed) && !(p.action === "follow_up" && before === "send")) return false;
     const phrase = said.slice(i);
     return saysHead(phrase, name, null, where, p.targets.length > 1 ? 0 : undefined) || next.some((tail) => saysHead(phrase, name, tail, where));
   });
@@ -963,7 +971,8 @@ export function pickPlace(spoken: string, given: Place[], hint: { said?: string;
 /** Each coding app as the user says it: its name, or the short way ("Claude", "Gemini", "Open Code"). */
 const APP_SAID: Record<keyof typeof APPS, string[]> = {
   t3: ["T3 Code", "T3"], claude: ["Claude Code", "Claude"], codex: ["Codex"], pi: ["Pi"], opencode: ["OpenCode", "Open Code"],
-  gemini: ["Gemini CLI", "Gemini"], copilot: ["Copilot CLI", "Copilot"], cursor: ["Cursor"], lovable: ["Lovable"], v0: ["v0", "V zero", "vee zero"],
+  gemini: ["Gemini CLI", "Gemini"], copilot: ["Copilot CLI", "Copilot"], cursor: ["Cursor"], antigravity: ["Antigravity"], vscode: ["VS Code", "Visual Studio Code"],
+  lovable: ["Lovable"], v0: ["v0", "V zero", "vee zero"],
 };
 /** Words that rule out the name after them ("not", "never", "except", "don't", "anywhere but", "instead of"…). */
 const NEGATORS = new Set(["not", "never", "except", "without", "nor", "neither", "dont"]);
@@ -1074,8 +1083,7 @@ const messageNeed = (n: number) => Math.min(n, Math.max(2, Math.ceil(n * 0.4)));
 export class Proposals {
   private readonly d: ProposalDeps;
   private signalRouter?: SignalRouter;
-  private stopped = 0;
-  private readonly proposing = new Map<string, number>();
+  private readonly proposing = new Map<string, symbol>();
   /** Whether Privacy is at Face ID every time: the account's own setting (server.ts sets it for a demo world's). */
   faceid: () => boolean;
   /**
@@ -1115,14 +1123,50 @@ export class Proposals {
     }
   }
   private preparing(conversationId: string): () => boolean {
-    const stopped = this.stopped;
-    const revision = (this.proposing.get(conversationId) ?? 0) + 1;
+    const revision = Symbol();
     this.proposing.set(conversationId, revision);
-    return () => this.stopped === stopped && this.proposing.get(conversationId) === revision;
+    return () => this.proposing.get(conversationId) === revision;
   }
   /** Attaches the brain's SignalRouter so spoken voice answers route to open CLI `s-` asks. */
   setSignalRouter(router: SignalRouter) {
     this.signalRouter = router;
+  }
+
+  /**
+   * In a call in another language, a change is read back in it (voice/language.ts `readbackIn`), and its yes is checked in
+   * it (`confirmOnce`); one with no words there (set up for later, a chain, a held command, a deck's) waits for a tap,
+   * which needs none. In English: nothing changes.
+   */
+  private inLanguage(p: Proposal, own?: number): Proposal {
+    const language = this.d.language?.(p.conversationId);
+    if (!language || p.fields.confirm === "none") return p;
+    const { place, profile, model, message, until, tz } = p.fields;
+    const usual = !profile || profile.name === this.d.profiles?.[0]?.name;
+    const readback = p.fields.held ? null : readbackIn(language, {
+      action: p.action, targets: p.targets, place, message, own,
+      using: [...(usual ? [] : [profile.name]), ...(model ? [withProvider(model)] : [])],
+      ...(until ? { until: { at: new Date(until), zone: tz } } : {}),
+    });
+    return readback ? { ...p, readback, fields: { ...p.fields, language } } : { ...p, fields: { ...p.fields, confirm: "tap" } };
+  }
+
+  /** What a yes to `p` in its language needs: the voice told it and asked (language.ts `toldIn`), and the words agree. */
+  private confirmsIn(p: Proposal, spoken: string, user: UserTurn): ToolResult | null {
+    const language = p.fields.language!;
+    const ask = askIn(language);
+    const [project, machine] = (p.fields.place ?? "").split(/, on /i);
+    const shared = p.action === "start_work" && (this.d.places?.() ?? []).some((o) => o.id !== p.fields.placeId && placeParts(o).project === project);
+    const names = p.action === "start_work" ? [project, ...(shared && machine ? [machine] : [])] : p.targets.map((t) => t.handle);
+    const others = p.action === "start_work" ? (this.d.places?.() ?? []).map((o) => placeParts(o).project)
+      : (p.action === "unsettle" ? this.d.settled?.() ?? [] : this.d.named()).map((n) => n.handle);
+    const why = user.atSpoken <= p.createdFrom ? "unasked" : toldIn(language, { action: p.action, readback: p.readback, names }, spoken.slice(p.createdFrom, user.atSpoken), {
+      whole: p.fields.confirm === "readback", bare: spokenWords(user.text) === "Yes.", others,
+    });
+    if (why === "unsaid") return { error: `The user has not heard the readback yet. Say exactly this, then ask again: ${p.readback} ${ask}`, refused: "it hadn't been read back yet" };
+    if (why) return { error: `The user has not answered the readback yet. Ask them: ${p.readback} ${ask}`, refused: "you hadn't answered yet" };
+    // `heardAs` made the turn this English from the language's own list, or left nothing in it to agree with.
+    if (!agrees(user.text, p.action)) return { error: `The user has not clearly said yes. Ask them: ${p.readback} ${ask}`, refused: "you hadn't said yes" };
+    return null;
   }
 
   private async check(actions: Action[], questionId?: string): Promise<string | null> {
@@ -1168,6 +1212,8 @@ export class Proposals {
       return asked === "none" && keepReplies === "ask" && input.action === "follow_up" ? "yes" : asked;
     };
     let level = levelOf();
+    const language = this.d.language?.(conversationId);
+    const tapOr = (): Level => (language && levelOf() !== "none" ? "tap" : levelOf());
     const current = this.preparing(conversationId);
     const now = this.now();
     if (input.action !== "settle_subagents" && !this.d.adapter.actions.includes(input.action) && !(input.action === "follow_up" && (this.signalRouter?.openAsks().length ?? 0) > 0)) {
@@ -1185,11 +1231,11 @@ export class Proposals {
     }
     // A send or a start when another thread finishes (4-J's chains): its own readback, and the yes hands it over.
     if ((input.action === "follow_up" || input.action === "start_work") && typeof input.after === "string" && input.after.trim()) {
-      return this.proposeChain(conversationId, input, levelOf, current, now);
+      return this.proposeChain(conversationId, input, tapOr, current, now);
     }
     // A send or a start at a later time (stage 4b; §5): its own readback, and the yes hands it to the computer.
     if ((input.action === "follow_up" || input.action === "start_work") && typeof input.at === "string" && input.at.trim()) {
-      return this.proposeLater(conversationId, input, levelOf, current, now);
+      return this.proposeLater(conversationId, input, tapOr, current, now);
     }
     const createdFrom = this.d.spoken(conversationId).length;
     let targets: Proposal["targets"] = [];
@@ -1259,7 +1305,7 @@ export class Proposals {
           const r = resolve(h);
           if (r.kind === "none" || r.kind === "settled") {
             // Not among the settled: one still open has nothing to undo.
-            return { error: r.kind === "settled" ? `${saidBefore(r.item)} isn't settled, so there's nothing to undo: it's still open. Say so.` : `No settled thread matches "${h}". Ask the user which one.` };
+            return { error: r.kind === "settled" ? `${saidBefore(r.item)} isn't settled, so there's nothing to undo: it's still open. Say so.` : `No settled thread matches "${h}". Ask the user which one.${olderNote(this.d.adapter)}` };
           }
           if (r.kind === "ambiguous") return { error: `"${h}" could mean ${r.options.map((o, i, all) => withGroup(o.handle, o.group, i < all.length - 1)).join(" or ")}. Ask the user which one.` };
           found = r.item;
@@ -1279,7 +1325,7 @@ export class Proposals {
               continue;
             }
             const bound = cliAsk && named.find((n) => n.id === cliAsk.itemId);
-            if (!bound) return { error: `No thread matches "${h}". Ask the user which one.` };
+            if (!bound) return { error: `No thread matches "${h}". Ask the user which one.${olderNote(this.d.adapter)}` };
             found = bound;
           } else {
             if (r.kind === "settled") return { error: `${saidBefore(r.item)} is settled, so the app leaves it alone. Say so, and ask whether they meant another thread, or want it unsettled first (propose unsettle).` };
@@ -1345,7 +1391,7 @@ export class Proposals {
           if (letsRun(message)) return this.notByVoice(conversationId, held);
           if (stopsIt(message)) {
             if (needsReadback) return { error: `Ask whether they mean to stop the command in ${said(targets[0])}.` };
-            return this.stopHeld(targets[0], held);
+            return this.stopHeld(targets[0], held, current);
           }
         }
         const repeat = this.sentAlready(conversationId, targets[0], message, now);
@@ -1420,6 +1466,8 @@ export class Proposals {
     // CLI `s-` answers obey the same reply safety floor as ordinary replies (never executed at `none` without a yes).
     if (fields.questionId?.startsWith("s-") && level === "none") level = "yes";
     const atOnce = !keeping && level === "none";
+    // Threads kept out of a deck's batch are said in English only.
+    if (language && level !== "none" && input.keeping?.length) level = "tap";
     fields.confirm = level;
 
     // A new proposal replaces any still open in this conversation, so "yes" can't land on a stale one.
@@ -1437,7 +1485,7 @@ export class Proposals {
       // Its revision replaces a send waiting for Face ID; anything else keeps it (`supersede`).
       this.supersede(conversationId, sameEntities);
     }
-    const p: Proposal = {
+    const p: Proposal = this.inLanguage({
       id: `P-${randomUUID().slice(0, 8)}`,
       conversationId,
       action: input.action,
@@ -1451,7 +1499,9 @@ export class Proposals {
       state: atOnce ? "executing" : "proposed",
       createdAt: now,
       result: null,
-    };
+    });
+    if (p.fields.confirm === "tap") level = "tap";
+    readback = p.readback;
     if (!atOnce) this.d.store.putProposal(p);
     if (keeping) {
       const kept = this.keep(conversationId, p.id);
@@ -1475,7 +1525,8 @@ export class Proposals {
     if (p.fields.held) {
       return { proposal_id: p.id, readback, instruction: "Say the readback word for word (it asks the question) and stop. Nothing has happened yet: the command is still waiting. Never offer to let it run." };
     }
-    const ask = keepReplies === "ask" && input.action === "follow_up" ? "\"Send it now, or keep it for later?\"" : "\"Shall I go ahead?\"";
+    const keepAsked = keepReplies === "ask" && input.action === "follow_up";
+    const ask = p.fields.language ? `"${askIn(p.fields.language, keepAsked)}"` : keepAsked ? "\"Send it now, or keep it for later?\"" : "\"Shall I go ahead?\"";
     return { proposal_id: p.id, readback, instruction: `Say the readback word for word, then ask ${ask} and stop. Nothing has happened yet.` };
   }
 
@@ -1894,6 +1945,7 @@ export class Proposals {
     const said = p.action === "start_work" ? `Start a thread in ${withoutMachine(f.place!)}${when}: “${message}”` : `Send “${message}” to ${p.targets.map((t) => t.handle).join(", ")}${when}`;
     const made = await later.make({
       proposalId: p.id, conversationId: p.conversationId, via, at: f.at ?? now, zone: f.tz ?? "UTC", said,
+      refusal: () => this.executing.get(p.id)?.revoked ? PHONE_REMOVED : null,
       ...(p.action === "start_work" ? { start: { placeId: f.placeId!, place: f.place!, title, message, profile: f.profile!, ...(f.model ? { model: f.model } : {}) } } : { send: { message, targets: p.targets } }),
       ...(ch ? { chain: { ...ch, finished, ...(sent ? { sent } : {}) } } : {}),
     }, () => this.d.store.putProposal({ ...p, state: "scheduled", result: "Scheduled.", fields: { ...f, ...(title ? { title } : {}) } }));
@@ -2080,7 +2132,7 @@ export class Proposals {
     if (!current()) return { error: "That proposal was stopped or replaced; nothing was proposed." };
     this.supersede(conversationId);
     const createdFrom = this.d.spoken(conversationId).length;
-    const p: Proposal = {
+    const p: Proposal = this.inLanguage({
       id: `P-${randomUUID().slice(0, 8)}`,
       conversationId,
       action: "start_work",
@@ -2097,7 +2149,7 @@ export class Proposals {
       state: "proposed",
       createdAt: now,
       result: null,
-    };
+    }, d.words);
     this.d.store.putProposal(p);
     return { proposal: p };
   }
@@ -2127,7 +2179,7 @@ export class Proposals {
     if (!current()) return { error: "That proposal was stopped or replaced; nothing was proposed." };
     this.supersede(conversationId);
     const createdFrom = this.d.spoken(conversationId).length;
-    const p: Proposal = {
+    const p: Proposal = this.inLanguage({
       id: `P-${randomUUID().slice(0, 8)}`,
       conversationId,
       action: "follow_up",
@@ -2140,7 +2192,7 @@ export class Proposals {
       state: "proposed",
       createdAt: now,
       result: null,
-    };
+    }, d.words);
     this.d.store.putProposal(p);
     return { proposal: p };
   }
@@ -2179,7 +2231,7 @@ export class Proposals {
     const held = target.item.gate && target.item.questionId ? target.item : null;
     if (held?.gate && held.questionId) {
       if (letsRun(message)) return this.notByVoice(conversationId, held);
-      if (stopsIt(message)) return this.stopHeld(targets[0], held);
+      if (stopsIt(message)) return this.stopHeld(targets[0], held, current);
     }
     const repeat = this.sentAlready(conversationId, targets[0], message, now);
     if (repeat) return { error: repeat };
@@ -2194,6 +2246,8 @@ export class Proposals {
     if (d.deckActive && !d.deckActive()) return { error: DECK_LEFT };
     let level = levelOf();
     if (held && level !== "tap") level = "readback";
+    // What a bundle or a deck's answers say is worded in English only (`inLanguage`).
+    if (this.d.language?.(conversationId) && level !== "none") level = "tap";
     const atOnce = !keeping && level === "none";
     const createdFrom = this.d.spoken(conversationId).length;
     const words = message.split(/\s+/).filter(Boolean).length;
@@ -2281,7 +2335,7 @@ export class Proposals {
     const reason = await this.check([{ kind: "start_work", placeId: start.place.id, message: a.message, profile, ...(start.model ? { model: start.model.id } : {}) }]);
     if (reason) return { error: reason };
     if (!current()) return { error: "That proposal was stopped or replaced; nothing was proposed." };
-    const level: Level = this.levelNow("start_work", levels.start ?? "readback") === "tap" ? "tap" : "readback";
+    const level: Level = this.d.language?.(conversationId) || this.levelNow("start_work", levels.start ?? "readback") === "tap" ? "tap" : "readback";
     this.supersede(conversationId);
     const createdFrom = this.d.spoken(conversationId).length;
     const n = a.threadIds.length;
@@ -2633,8 +2687,9 @@ export class Proposals {
       const clash = lookalike(targets, "Send", "your", this.d.named(), this.d.settled?.() ?? []);
       if (clash) return { error: tooAlike(clash) };
       this.supersede(conversationId);
-      this.d.store.putProposal({ ...base, state: "proposed", mustHear: [{ words: [], need: 0, from: createdFrom, head: nameTokens(`Send ${target.handle}`), named: 1, where: whereTokens(targets[0]), next: "your" }] });
-      return { proposal_id: base.id, readback, instruction: "Say the readback word for word, then ask \"Shall I go ahead?\" and stop. Nothing has been sent yet." };
+      const p = this.inLanguage({ ...base, state: "proposed", mustHear: [{ words: [], need: 0, from: createdFrom, head: nameTokens(`Send ${target.handle}`), named: 1, where: whereTokens(targets[0]), next: "your" }] }, words);
+      this.d.store.putProposal(p);
+      return { proposal_id: p.id, readback: p.readback, instruction: `Say the readback word for word, then ask "${p.fields.language ? askIn(p.fields.language) : "Shall I go ahead?"}" and stop. Nothing has been sent yet.` };
     }
     const p: Proposal = { ...base, state: "executing", mustHear: [] };
     this.d.log?.(`kept ${kept.id}: sent by voice as ${p.id}`);
@@ -2772,21 +2827,28 @@ export class Proposals {
       this.waitingForFaceId(kept.id);
       return onlyByTap;
     }
-    if (level === "readback") return { proposal_id: p.id, readback: p.readback, instruction: "Say the readback word for word, then ask \"Shall I go ahead?\" and stop. Nothing has been started yet." };
+    if (level === "readback") return { proposal_id: p.id, readback: p.readback, instruction: `Say the readback word for word, then ask "${p.fields.language ? askIn(p.fields.language) : "Shall I go ahead?"}" and stop. Nothing has been started yet.` };
     // Asking was the yes.
     this.d.log?.(`kept ${kept.id}: started by voice as ${p.id}`);
     const r = await this.execute(p, p.state === "unknown", false, where.current);
     return "error" in r ? r : { ...r, proposal_id: p.id };
   }
 
-  /** Stop: every change not yet under way is called off. One already executing finishes and keeps its receipt. */
-  /** Cancels every open proposal, or with `conversationId`, that conversation's. */
+  /** Stop cancels open proposals, including preparations. With a conversation id it affects only that call. */
   cancelOpen(reason: string, conversationId?: string) {
-    this.stopped++;
+    if (conversationId) this.proposing.delete(conversationId);
+    else this.proposing.clear();
     // One being carried out isn't open, so this end passes it over: it's told, in case it's held after all (`waitForTap`).
     for (const e of this.executing.values()) if (conversationId === undefined || e.conversationId === conversationId) e.ended ??= reason;
     this.endFor(conversationId === undefined ? this.d.store.allOpenProposals() : this.d.store.openProposals(conversationId), reason);
     this.afterCall(conversationId);
+  }
+
+  /** Losing the phone's access also stops an approved change still waiting for a title or a permission check.
+   * A command already handed to a computer still gets its receipt. */
+  revokeCall(conversationId: string) {
+    for (const e of this.executing.values()) if (e.conversationId === conversationId) e.revoked = true;
+    this.cancelOpen(PHONE_REMOVED, conversationId);
   }
 
   /**
@@ -3089,7 +3151,12 @@ export class Proposals {
   }
 
   /** Proposals being carried out now (`execute`), by id, with their conversation, and why its call ended meanwhile, if it did (`cancelOpen`). */
-  private readonly executing = new Map<string, { conversationId: string; ended: string | null; current?: () => boolean; receipt?: Promise<void> }>();
+  private readonly executing = new Map<string, { conversationId: string; ended: string | null; revoked?: boolean; current?: () => boolean; receipt?: Promise<void> }>();
+
+  private dispatchRefusal(p: Proposal): string | null {
+    if (this.executing.get(p.id)?.revoked) return PHONE_REMOVED;
+    return this.staleDraft(p) ? STALE_DRAFT : null;
+  }
 
   /** A backend confirmation can arrive while the app is acting on that same spoken yes. Join that one attempt. */
   async heardOutcome(p: Proposal): Promise<Proposal> {
@@ -3215,22 +3282,30 @@ export class Proposals {
       const spoken = this.d.spoken(conversationId);
       const user = this.d.lastUserTurn(conversationId);
       if (level === "tap") return this.refusal(p);
-      if (level === "readback" && !heard(p, spoken, user.atSpoken)) {
-        return { error: `The user has not heard the full readback yet. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
-      }
-      // Message groups already used the user's cutoff above; the names and dates must precede it too.
-      if (user.atSpoken <= p.createdFrom || (level === "readback" && !heard({ mustHear: p.mustHear.filter((g) => g.message === undefined) }, spoken.slice(0, user.atSpoken)))) {
-        return { error: `The user has not answered the readback yet. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't answered yet" };
-      }
-      // From where its names were first read back: a revision of only the message keeps them (`propose`).
-      const namedFrom = Math.min(p.createdFrom, ...p.mustHear.filter((g) => g.message === undefined).map((g) => g.from));
-      if (level === "yes" && !namesTarget(p, spoken.slice(namedFrom, user.atSpoken))) {
-        return { error: `The user wasn't told what this changes before their yes. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
-      }
-      if (!agrees(user.text, p.action, `${p.readback} ${spoken.slice(namedFrom, user.atSpoken)}`) ||
-        !agreesWithTarget(p, user.text, () => p.action === "unsettle" ? this.d.settled?.() ?? [] : this.d.named()) ||
-        !this.agreesToQuestion(p, user, spoken, retry)) {
-        return { error: `The user has not clearly said yes. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't said yes" };
+      const language = this.d.language?.(conversationId);
+      if (language || p.fields.language) {
+        // Read back in one language and answered in a call in another, or tried again: only a tap can be sure.
+        if (retry || p.fields.language !== language) return this.refusal(p);
+        const no = this.confirmsIn(p, spoken, user);
+        if (no) return no;
+      } else {
+        if (level === "readback" && !heard(p, spoken, user.atSpoken)) {
+          return { error: `The user has not heard the full readback yet. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
+        }
+        // Message groups already used the user's cutoff above; the names and dates must precede it too.
+        if (user.atSpoken <= p.createdFrom || (level === "readback" && !heard({ mustHear: p.mustHear.filter((g) => g.message === undefined) }, spoken.slice(0, user.atSpoken)))) {
+          return { error: `The user has not answered the readback yet. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't answered yet" };
+        }
+        // From where its names were first read back: a revision of only the message keeps them (`propose`).
+        const namedFrom = Math.min(p.createdFrom, ...p.mustHear.filter((g) => g.message === undefined).map((g) => g.from));
+        if (level === "yes" && !namesTarget(p, spoken.slice(namedFrom, user.atSpoken))) {
+          return { error: `The user wasn't told what this changes before their yes. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
+        }
+        if (!agrees(user.text, p.action, `${p.readback} ${spoken.slice(namedFrom, user.atSpoken)}`) ||
+          !agreesWithTarget(p, user.text, () => p.action === "unsettle" ? this.d.settled?.() ?? [] : this.d.named()) ||
+          !this.agreesToQuestion(p, user, spoken, retry)) {
+          return { error: `The user has not clearly said yes. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't said yes" };
+        }
       }
     }
     // Claim it before the first await: a second confirm or a cancel now sees "executing". How a send was agreed to is
@@ -3242,7 +3317,12 @@ export class Proposals {
     // Set up for later (stage 4b): the yes hands it to its computer; nothing is sent now.
     if (forLater(p)) {
       this.d.store.putProposal({ ...claimed, state: "executing" });
-      return this.schedule(claimed, by);
+      this.executing.set(p.id, { conversationId, ended: null });
+      try {
+        return await this.schedule(claimed, by);
+      } finally {
+        this.executing.delete(p.id);
+      }
     }
     // Stopping a held command with words (Fable's 4-H3): said as that, if it was still held as it went.
     const held = p.fields.held && this.d.named().find((n) => n.id === p.targets[0]?.itemId)?.item.questionId === p.fields.held.questionId ? p.fields.held : null;
@@ -3280,10 +3360,10 @@ export class Proposals {
   }
 
   /** A spoken no to a held command: stopped at once, with no readback and no yes (saying no never asks). */
-  private async stopHeld(target: ProposalTarget, item: WorkItem): Promise<ToolResult> {
+  private async stopHeld(target: ProposalTarget, item: WorkItem, stillCurrent: () => boolean): Promise<ToolResult> {
     const live = await this.d.adapter.list().catch(() => [] as WorkItem[]);
     const current = live.find((i) => i.id === target.itemId);
-    if (!current?.gate || current.settled || current.questionId !== item.questionId || changedNames([target], live).size) {
+    if (!stillCurrent() || !current?.gate || current.settled || current.questionId !== item.questionId || changedNames([target], live).size) {
       return { error: `Nothing was sent. Check which command is waiting in ${said(target)}.` };
     }
     const undo = answering(this.d.store, target.itemId, item.questionId!, false, undefined, this.now());
@@ -3590,7 +3670,8 @@ export class Proposals {
       }
       const item = items.find((i) => i.id === t.itemId);
       const connected = this.d.adapter.connected(t.itemId);
-      if (retry && connected && ((p.action === "archive" && !item) ||
+      // A settled subagent isn't listed (the connector's `listed`), so one that's gone was settled.
+      if (retry && connected && (((p.action === "archive" || p.action === "settle_subagents") && !item) ||
         ((p.action === "settle" || p.action === "settle_subagents") && item?.settled) ||
         (p.action === "stop" && item && item.status !== "running" && item.status !== "waiting"))) {
         this.d.store.beginOperation(p.id, t.itemId, toAction(p, t.itemId).kind, key);
@@ -3664,7 +3745,7 @@ export class Proposals {
         return;
       }
       // Re-sending a key is safe: the adapter must make it idempotent (T3 dedupes by commandId).
-      const reason = (!fresh ? null : checks.length ? checks[i] : await this.check([action], p.fields.questionId)) ?? (this.staleDraft(p) ? STALE_DRAFT : null);
+      const reason = (!fresh ? null : checks.length ? checks[i] : await this.check([action], p.fields.questionId)) ?? this.dispatchRefusal(p);
       // The last look before it goes, after every await (a reply is one thread, so nothing else went): the level now,
       // for an answer from a notification's button (a plan lapsing or a downgrade while it was prepared stops it, a
       // retry too); then Privacy now.
@@ -3781,7 +3862,7 @@ export class Proposals {
     const action: Action = { kind: "start_work", placeId: f.placeId!, ...(f.title ? { title: f.title } : {}), message: f.message!, profile: f.profile!, ...(f.model ? { model: f.model.id } : {}) };
     // What the thread is called until it's started: by its title, with its place, once it has one.
     const name = f.title ? `${f.title} in ${f.place}` : newThreadName(f.place);
-    const checked = (fresh ? await this.check([action]) ?? changed() : null) ?? (this.staleDraft(p) ? STALE_DRAFT : null);
+    const checked = (fresh ? await this.check([action]) ?? changed() : null) ?? this.dispatchRefusal(p);
     // The last look before it goes, after the title and the check: Privacy now.
     if (!checked && this.tapOnly(p, byTap || tapped)) {
       if (fresh) this.d.store.dropOperation(key);

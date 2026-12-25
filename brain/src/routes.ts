@@ -298,7 +298,7 @@ export const ROUTES: Route[] = [
     idempotent: { key: "requestId" },
   },
   {
-    method: "POST", path: "/api/settle", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", requestId: REQUEST_ID }, ids: [body("id", "thread")],
+    method: "POST", path: "/api/settle", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", requestId: REQUEST_ID }, ids: [body("id", "thread", { with: { requestId: "<fresh>" } })],
     idempotent: { key: "requestId" },
   },
   {
@@ -306,11 +306,15 @@ export const ROUTES: Route[] = [
     idempotent: { key: "requestId" },
   },
   {
-    method: "POST", path: "/api/reply", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", text: "Run it tonight.", requestId: REQUEST_ID }, ids: [body("id", "thread"), body("keptId", "kept"), body("messageId", "message", { with: { id: "<own:thread>" }, unused: "the brain quotes `quote`, never looks the message up" }),
+    method: "POST", path: "/api/reply", access: "signed_in", by: "brain", where: "both", body: { id: "t-12", text: "Run it tonight.", requestId: REQUEST_ID }, ids: [
+      body("id", "thread", { with: { requestId: "<fresh>" } }),
+      body("keptId", "kept", { with: { requestId: "<fresh>" } }),
+      body("messageId", "message", { with: { id: "<own:thread>", requestId: "<fresh>" }, unseen: "a successful send marks the answered reply heard without changing the receipt" }),
       // A new thread's prompt with no project (`new:` and {"n":"iso00001"}), started where Drafts' picker says.
       body("placeId", "place", { with: { id: "new:eyJuIjoiaXNvMDAwMDEifQ", requestId: "<fresh>" } }),
       // A thread's drafts sent as one message, a reply kept in a call among them.
       body("parts.0.keptId", "kept", { with: { id: "<own:thread>", requestId: "<fresh>", parts: [{ text: "Ship it tonight." }] } }),
+      body("parts.0.messageId", "message", { with: { id: "<own:thread>", requestId: "<fresh>", parts: [{ text: "Ship it tonight." }] }, unseen: "a combined send also marks the answered reply heard" }),
       // A To do item sent to a thread: auto-ticked once sent.
       body("todoId", "todo", { with: { id: "<own:thread>", text: "Ship it tonight.", requestId: "<fresh>" } })],
     idempotent: { key: "requestId" },
@@ -425,6 +429,7 @@ export const ROUTES: Route[] = [
   // Replies read out, and the briefing.
   { method: "GET", path: "/api/inbox", access: "signed_in", by: "brain", where: "both" },
   { method: "GET", path: "/api/replies", access: "signed_in", by: "brain", where: "both", query: "id=t-12", ids: [query("id", "thread")] },
+  { method: "GET", path: "/api/reading-replies", access: "signed_in", by: "brain", where: "both", query: "id=t-12", ids: [query("id", "thread")] },
   { method: "GET", path: "/api/voices", access: "signed_in", by: "brain", where: "both" },
   { method: "GET", path: "/api/voices/sample", access: "signed_in", by: "brain", where: "both", query: "voice=marin" },
   { method: "GET", path: "/api/voice/line", access: "signed_in", by: "worker", where: "cloud", query: "preset=tt-clips@2&t=Hi%2C%20what%20do%20you%20want%20to%20work%20on%3F" },

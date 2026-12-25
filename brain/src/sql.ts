@@ -27,9 +27,23 @@ type NodeDatabase = {
 
 export function nodeSql(db: NodeDatabase): SqlDb {
   let depth = 0;
+  // Each statement is prepared once: the store asks for the same few hundred by their text on every call. Bounded, since
+  // a list's length is part of its text. Emptied by `exec`, which changes the schema: on Node 22 a `SELECT *` kept from
+  // before misses a new column.
+  const prepared = new Map<string, SqlStatement>();
   return {
-    exec: (sql) => db.exec(sql),
-    prepare: (sql) => db.prepare(sql),
+    exec: (sql) => {
+      prepared.clear();
+      db.exec(sql);
+    },
+    prepare: (sql) => {
+      let s = prepared.get(sql);
+      if (!s) {
+        if (prepared.size >= 1000) prepared.clear();
+        prepared.set(sql, (s = db.prepare(sql)));
+      }
+      return s;
+    },
     transaction<T>(fn: () => T): T {
       // Within one already (a batch's change keeping its drafts, server.ts): it commits, or not, with that one.
       if (depth) return fn();

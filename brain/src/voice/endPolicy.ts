@@ -200,7 +200,8 @@ export const keepsTalking = (said: string, wake = STANDARD_WAKE_WORD) => {
   if (endsWithGoodbye(said)) return false;
   // Asking again for the hang-up under way ("Go on hold mode" twice, 8 November) isn't talking over it.
   if (asksToPause(said, wake) || asksToHangUp(said, wake)) return false;
-  return OBJECTION.test(said.trim()) || (words.length >= 4 && !/\b(?:thanks|thank you|cheers|ta)[\s.!]*$/i.test(said));
+  // Japanese is written without spaces: eight of its characters are as much as four words.
+  return OBJECTION.test(said.trim()) || ((words.length >= 4 || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]{8}/u.test(said)) && !/\b(?:thanks|thank you|cheers|ta)[\s.!]*$/i.test(said));
 };
 
 /** How much of what the user has said in the session the end policy keeps: enough to see how it ends. */

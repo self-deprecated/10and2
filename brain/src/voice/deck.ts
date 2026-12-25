@@ -503,7 +503,7 @@ async function startReply(deps: ToolDeps, ctx: Ctx, skill: WalkSkill, handle: st
   const found = findThread(spoken, deps, ctx.conversationId);
   if ("error" in found) return found;
   ctx.about?.([{ itemId: found.item.id, handle: found.handle, group: found.item.group }]);
-  // A Ping-Pong loop's offer of Decisions on this thread is taken up: used.
+  // A Walkie-Talkie loop's offer of Decisions on this thread is taken up: used.
   if (deps.store.get(pingPongDecisionsKey(found.item.id))) deps.store.set(pingPongDecisionsKey(found.item.id), "");
   const replies = (await deps.adapter.replies?.(found.item.id).catch(() => null)) ?? null;
   const report = await deps.adapter.report(found.item.id).catch(() => null);

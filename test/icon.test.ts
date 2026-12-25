@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
-import { discoverProjectIcon, extractIcoPng, htmlIconHrefs, iconTarget, MAX_ICON_BYTES, ProjectIcons, toIconDataUri } from "../src/icon.ts";
+import { discoverProjectIcon, extractIcoPng, htmlIconHrefs, iconTarget, MAX_ICON_BYTES, ProjectIcons, textPick, toIconDataUri } from "../src/icon.ts";
 import { Sent, type View } from "../src/view.ts";
 import type { WorkItem } from "../src/contract.ts";
 
@@ -191,6 +191,42 @@ test("an icon under a directory link must still resolve inside a linked checkout
     writeFileSync(join(outside, "favicon.png"), BLUE_PNG);
     writeFileSync(join(assets, "icon.png"), MINI_PNG);
     assert.equal(discoverProjectIcon(checkout)?.dataUri, `data:image/png;base64,${MINI_PNG.toString("base64")}`);
+  });
+});
+
+test("the work system's own pick comes first, and one that can't be sent falls back to the repository's icon", () => {
+  withDir((dir) => {
+    const repo = join(dir, "repo"), link = join(dir, "link");
+    mkdirSync(join(repo, "art"), { recursive: true });
+    symlinkSync(repo, link, process.platform === "win32" ? "junction" : "dir");
+    const uri = (png: Buffer) => `data:image/png;base64,${png.toString("base64")}`;
+    writeFileSync(join(repo, "favicon.png"), MINI_PNG);
+    writeFileSync(join(repo, "art", "AppIcon.png"), BLUE_PNG);
+    writeFileSync(join(repo, "art", "icon.svg"), "<svg/>");
+    writeFileSync(join(repo, "art", "huge.png"), Buffer.concat([BLUE_PNG, Buffer.alloc(MAX_ICON_BYTES)]));
+    writeFileSync(join(dir, "outside.png"), BLUE_PNG);
+    assert.equal(discoverProjectIcon(repo, join(repo, "art", "AppIcon.png"))?.dataUri, uri(BLUE_PNG));
+    assert.equal(discoverProjectIcon(link, join(link, "art", "AppIcon.png"))?.dataUri, uri(BLUE_PNG), "a root reached through a link");
+    for (const pick of [join(repo, "art", "icon.svg"), join(repo, "art", "huge.png"), join(repo, "gone.png"), join(dir, "outside.png")])
+      assert.equal(discoverProjectIcon(repo, pick)?.dataUri, uri(MINI_PNG), pick);
+    assert.equal(discoverProjectIcon(join(dir, "no-such-folder"), "text:🏁")?.dataUri, "text:🏁");
+  });
+  assert.equal(textPick(" 🏁 "), "text:🏁");
+  assert.equal(textPick("👩‍💻"), "text:👩‍💻", "one emoji of several code points");
+  assert.equal(textPick("AB"), "text:AB");
+  for (const no of ["", "ABC", "A B", "\u0007", "x".repeat(40), 7, null, undefined]) assert.equal(textPick(no), null, String(no));
+});
+
+test("a new pick is looked up at once, and the same one stays cached", () => {
+  withDir((dir) => {
+    const icons = new ProjectIcons(() => 0);
+    writeFileSync(join(dir, "favicon.png"), MINI_PNG);
+    const found = icons.forRoot(dir);
+    assert.equal(icons.forRoot(dir), found);
+    const flag = icons.forRoot(dir, "text:🏁");
+    assert.equal(flag?.dataUri, "text:🏁");
+    assert.equal(icons.forRoot(dir, "text:🏁"), flag);
+    assert.equal(icons.forRoot(dir)?.key, found?.key);
   });
 });
 

@@ -27,7 +27,7 @@ export type OpenSocket = (url: string, headers: Record<string, string>, on: { me
  * OpenAI's API, or `OPENAI_BASE_URL` (as the OpenAI SDK reads it too): tests point it at a stand-in. The one place in
  * the cloud that names the provider's address (cloud/test/costs.test.ts).
  */
-export const providerBase = () => process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
+export const providerBase = () => (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
 
 /** Short startup backoff for explicit provider refusals. Retry-After accepts seconds or an HTTP date. */
 export function voiceRetryMs(attempt: number, header?: string | null): number {

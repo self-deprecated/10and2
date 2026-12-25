@@ -1,6 +1,6 @@
 // The connector protocol (docs/launch/contracts.md §2): an MCP server over the WebSocket the connector opens to its
 // brain. It accepts only the voice-shaped contract: a request can't smuggle backend RPCs, paths or shell text.
-import type { Action, ActionKind, Report } from "./contract.ts";
+import { isQuestionId, MAX_QUESTION_ID, type Action, type ActionKind, type Report } from "./contract.ts";
 import { cleanChecks } from "../brain/src/receipts.ts";
 
 /** The WebSocket subprotocol; the brain refuses any other with HTTP 426. */
@@ -8,7 +8,7 @@ export const SUBPROTOCOL = "10and2.mcp.1";
 /** The MCP revision whose message shapes both ends speak. */
 export const MCP_VERSION = "2025-06-18";
 /** This connector's version, as `serverInfo.version` (kept equal to package.json's). */
-export const VERSION = "0.16.0";
+export const VERSION = "0.17.0";
 export const MAX_FRAME = 8 << 20;
 /** The keep-alive frames, outside JSON-RPC, so the brain's auto-response answers them without waking. */
 export const PING = '{"type":"ping"}';
@@ -59,7 +59,7 @@ export function actionOf(v: any): Action {
     case "follow_up":
       // `questionId`: an answer to that question only (a tap); Local refuses it once the thread no longer asks it.
       onlyFields(v, ["kind", "itemId", "message", "questionId"]);
-      if (v.questionId !== undefined && !(text(v.questionId) && v.questionId.length <= 200)) break;
+      if (v.questionId !== undefined && !isQuestionId(v.questionId)) break;
       if (text(v.message)) return { kind: v.kind, itemId: v.itemId, message: v.message, ...(v.questionId !== undefined ? { questionId: v.questionId } : {}) }; break;
     case "snooze":
       onlyFields(v, ["kind", "itemId", "until"]);
@@ -86,6 +86,9 @@ const obj = (properties: Record<string, object>, required = Object.keys(properti
 const profile = obj({ name: str, workspace: { enum: ["worktree", "root"] }, runtimeMode: { enum: ["approval-required", "auto-accept-edits", "auto", "full-access"] }, interactionMode: { enum: ["default", "plan"] } });
 type Tool = { name: string; description: string; inputSchema: object; _meta?: Record<string, boolean> };
 
+/** The longest name `find_documents` looks for. */
+export const MAX_DOC_QUERY = 200;
+
 const READING: Tool[] = [
   { name: "read_report", _meta: { "tenandtwo/checkReply": true }, description: "The latest reply of a thread or session, its progress while running, and any open question.", inputSchema: obj({ id: str }) },
   { name: "past_replies", description: "Every finished run's reply in a thread or session, newest first.", inputSchema: obj({ id: str }) },
@@ -96,6 +99,11 @@ const READ_DOCUMENT: Tool = {
   name: "read_document",
   description: "The redacted text of a prose document linked by a thread's reply, by opaque doc id.",
   inputSchema: obj({ id: str, docId: str }),
+};
+const FIND_DOCUMENTS: Tool = {
+  name: "find_documents",
+  description: "The prose documents a spoken name matches, among those a thread's replies link and the files in its workspace; read_document reads one.",
+  inputSchema: obj({ id: str, query: { ...str, maxLength: MAX_DOC_QUERY } }),
 };
 const READ_USAGE: Tool = {
   name: "read_usage",
@@ -110,7 +118,7 @@ const READ_USAGE: Tool = {
 };
 const ACTING: Record<ActionKind, Tool> = {
   // `questionId` isn't required: a brain that sees it listed sends a tapped answer with it (brain/src/connector-client.ts).
-  follow_up: { name: "follow_up", description: "Sends the user's message to a thread or session; with questionId, only as the answer to that question while it's asked.", inputSchema: obj({ itemId: str, message: str, questionId: str }, ["itemId", "message"]) },
+  follow_up: { name: "follow_up", description: "Sends the user's message to a thread or session; with questionId, only as the answer to that question while it's asked.", inputSchema: obj({ itemId: str, message: str, questionId: { ...str, maxLength: MAX_QUESTION_ID } }, ["itemId", "message"]) },
   settle: { name: "settle", description: "Marks a thread as dealt with.", inputSchema: obj({ itemId: str }) },
   snooze: { name: "snooze", description: "Hides a thread until a time.", inputSchema: obj({ itemId: str, until: str }) },
   archive: { name: "archive", description: "Archives a thread.", inputSchema: obj({ itemId: str }) },
@@ -176,5 +184,5 @@ const ANSWER_SIGNAL: Tool = {
  * that wait; `ack_signal`/`answer_signal` when CLI signals are enabled locally.
  */
 export function tools(allowed: readonly ActionKind[], schedules = false, holds = false, documents = false, signals = false, usage = false): Tool[] {
-  return [...READING, ...(documents ? [READ_DOCUMENT] : []), ...(usage ? [READ_USAGE] : []), ...TOOL_ACTIONS.filter((a) => allowed.includes(a)).map((a) => ACTING[a]), ...(schedules ? [SET_SCHEDULES] : []), ...(holds ? [ANSWER_HOLD] : []), ...(signals ? [ACK_SIGNAL, ANSWER_SIGNAL] : [])];
+  return [...READING, ...(documents ? [READ_DOCUMENT, FIND_DOCUMENTS] : []), ...(usage ? [READ_USAGE] : []), ...TOOL_ACTIONS.filter((a) => allowed.includes(a)).map((a) => ACTING[a]), ...(schedules ? [SET_SCHEDULES] : []), ...(holds ? [ANSWER_HOLD] : []), ...(signals ? [ACK_SIGNAL, ANSWER_SIGNAL] : [])];
 }

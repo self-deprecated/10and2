@@ -177,6 +177,21 @@ test("reads the last reply and every finished turn's reply with its prompt, skip
   assert.equal(item.lastRunAt, report.reply!.at); assert.ok(item.wroteAt);
 });
 
+test("a session read again at each change shows its newest reply, also after a revert", async (t) => {
+  const h = harness(t), id = h.db.finished(h.cwd);
+  await h.adapter.start();
+  const reply = async () => { await h.adapter.list(); return (await h.adapter.report(id)).text; };
+  assert.equal(await reply(), "Added the lap counter.");
+  const turns = ["Second", "Third", "Fourth"].map((text) => ({ text, id: h.db.user(id, `Do ${text}`) }));
+  // Each a millisecond after the last: a session counts as changed by when it was last written, and these can all come in one.
+  let at = Date.now();
+  for (const turn of turns) { h.db.assistant(id, turn.id, { text: turn.text, at: ++at }); assert.equal(await reply(), turn.text); }
+  // As OpenCode reverts: the messages go, then the session is written.
+  h.db.db.prepare("DELETE FROM message WHERE session_id = ? AND (id = ? OR json_extract(data,'$.parentID') = ?)").run(id, turns[2]!.id, turns[2]!.id);
+  h.db.db.prepare("UPDATE session SET time_updated = time_updated + 1 WHERE id = ?").run(id);
+  assert.equal(await reply(), "Third");
+});
+
 test("a session's start is its time_created, and its first ask the user's first words, not what OpenCode added", async (t) => {
   const h = harness(t), start = Date.now() - 10_000;
   const id = h.db.session({ directory: h.cwd, title: "Screenshots", created: start });

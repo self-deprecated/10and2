@@ -7,8 +7,9 @@ import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { envVar, spawnCommand, which } from "./command.ts";
 import { run, type Runner } from "./credential.ts";
 import { ledgerHeld } from "./ledger.ts";
-import { appName, stateDirectory } from "./paths.ts";
-import { ask, controlPipe, HIDDEN, logFile, loginFile, readLogin, saveLogin, withPath } from "./supervisor.ts";
+import { systemManagedPath } from "./managed.ts";
+import { APP, appName, inMacApp, MAC_APP_ID, stateDirectory } from "./paths.ts";
+import { ask, controlPipe, HIDDEN, logFile, loginArgs, loginFile, readLogin, saveLogin, withPath } from "./supervisor.ts";
 
 export const LABEL = "com.selfdeprecated.10and2";
 /**
@@ -105,22 +106,25 @@ export function onPath(name: string, path: string): string | null {
   return null;
 }
 /** A job at login: the connector, or a brain of your own (`10and2 brain`). */
-export type Job = { name: "connector" | "brain"; label: string; unit: string; logName: string; description: string; args: string[]; launchdArgs: string[] };
-export const CONNECTOR: Job = {
-  name: "connector", label: LABEL, unit: "10and2.service", logName: "10and2.log",
+export type Job = { name: "connector" | "brain"; installation: string; label: string; unit: string; logName: string; description: string; args: string[]; launchdArgs: string[] };
+// Every new job is bound to the installation it belongs to. If a system file appears,
+// disappears, or changes namespace, it must never start a second copy of another job.
+const connectorFor = (name: string): Job => ({
+  name: "connector", installation: name, label: `com.selfdeprecated.${name}`, unit: `${name}.service`, logName: `${name}.log`,
   description: "10and2 connector: lets your 10 & 2 brain read and act on this machine's coding sessions",
   // Started at boot (lingering) or with the session, it can come before the login keyring opens: wait for the credential.
   // Windows' supervisor runs these too, but there's no keyring there, so the connector doesn't wait (main.ts runConnector).
-  args: ["run", "--wait-for-credential"],
+  args: ["run", "--wait-for-credential", `--service-name=${name}`],
   // launchd can't skip one exit status, so a stop that mustn't be restarted exits 0 there.
-  launchdArgs: ["run", "--fatal-exit=0"],
-};
+  launchdArgs: ["run", "--fatal-exit=0", `--service-name=${name}`],
+});
+export const CONNECTOR = connectorFor(APP);
 export function connectorJob(env = process.env): Job {
   const name = appName(env);
-  return name === "10and2" ? CONNECTOR : { ...CONNECTOR, label: `com.selfdeprecated.${name}`, unit: `${name}.service`, logName: `${name}.log` };
+  return name === APP ? CONNECTOR : connectorFor(name);
 }
 export const BRAIN: Job = {
-  name: "brain", label: `${LABEL}.brain`, unit: "10and2-brain.service", logName: "10and2-brain.log",
+  name: "brain", installation: APP, label: `${LABEL}.brain`, unit: "10and2-brain.service", logName: "10and2-brain.log",
   description: "10and2 brain: your own 10 & 2 brain, for your phone and your computers' connectors",
   args: ["brain", "run"], launchdArgs: ["brain", "run"],
 };
@@ -172,7 +176,7 @@ ${[["PATH", l.path], ...Object.entries(l.env ?? {})].map(([k, v]) => `    <key>$
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>ProcessType</key><string>Background</string>
+  <key>ProcessType</key><string>Background</string>${l.program.some((p) => inMacApp(p)) ? `\n  <key>AssociatedBundleIdentifiers</key><string>${MAC_APP_ID}</string>` : ""}
   <key>AbandonProcessGroup</key><true/>
   <key>Umask</key><integer>63</integer>
   <key>StandardOutPath</key><string>${xml(logs)}</string>
@@ -203,7 +207,8 @@ export function runEntry(job: Job, env: NodeJS.ProcessEnv): string {
   const command = commandName(env);
   // Login has its own environment. Carry the override as one shell-safe word.
   const path = job.name === "connector" && env.TENANDTWO_MANAGED_CONFIG;
-  const args = `login-service ${job.name}` + (path ? ` --managed-config=${Buffer.from(resolve(path)).toString("base64url")}` : "");
+  const args = loginArgs(job).join(" ") +
+    (path ? ` --managed-config=${Buffer.from(resolve(path)).toString("base64url")}` : "");
   if (PLAIN.test(command)) return `${cmd} /d /c ${command} ${args}`;
   // A path with spaces (TENANDTWO_COMMAND): with /s, cmd.exe takes off only the outer quotes.
   return `${cmd} /d /s /c ""${command}" ${args}"`;
@@ -262,7 +267,7 @@ export class Service {
   private get target() { return `${this.domain}/${this.job.label}`; }
   private get reg() { return `${systemRoot(this.env)}\\System32\\reg.exe`; }
   /** The Run entry's name: what Task Manager's Startup apps and the registry show. */
-  private get value() { return this.job.name === "connector" ? appName(this.env) : `10and2-${this.job.name}`; }
+  private get value() { return this.job.name === "connector" ? this.job.installation : `10and2-${this.job.name}`; }
 
   /**
    * Asks the Windows supervisor, at the pipe named from its token; null when there's none, it doesn't answer, or what
@@ -288,8 +293,8 @@ export class Service {
    * installed there for good (npm i -g), not just for now (npx).
    */
   unavailable(l: Launch): string | null {
+    if (temporary(l)) return "To start at login, 10and2 needs to be installed: npm i -g 10and2";
     if (this.platform === "linux") {
-      if (temporary(l)) return "To start at login, 10and2 needs to be installed: npm i -g 10and2";
       if (!this.systemd()) return NO_SYSTEMD;
       return null;
     }
@@ -346,12 +351,35 @@ export class Service {
   /** launchd unloads asynchronously: `bootout` returns before the job is gone, and a `bootstrap` then fails. */
   private async bootout() {
     await this.runner("launchctl", ["bootout", this.target]);
-    await this.until(async () => await this.runner("launchctl", ["print", this.target]) === null);
+    return this.until(async () => await this.runner("launchctl", ["print", this.target]) === null);
   }
+
+  /** A personal login job installed before service names were pinned would restart as the
+   * system's managed connector. Retire that startup only, leaving the personal data and
+   * pairing in place. A config scoped to one job leaves other installations alone. */
+  private async personalLogin(): Promise<Service | null> {
+    if (!this.supported || this.job.installation === APP) return null;
+    if (this.env.TENANDTWO_MANAGED_CONFIG !== undefined && !existsSync(systemManagedPath(this.platform))) return null;
+    const personal = new Service({ job: CONNECTOR, runner: this.runner, control: this.control, home: this.home, env: this.env, platform: this.platform, sleep: this.sleep });
+    if (this.platform === "win32") {
+      const entry = await this.runner(this.reg, ["query", RUN_KEY, "/v", APP]);
+      if (!entry?.includes(" login-service connector")) return null;
+    } else {
+      const program = personal.program();
+      if (!program?.includes("run") || !program.includes(this.platform === "linux" ? "--wait-for-credential" : "--fatal-exit=0")) return null;
+    }
+    return personal;
+  }
+
+  async needsMigration() { return await this.personalLogin() !== null; }
 
   /** Writes the service and starts it now (on Windows, unless this runs as administrator). Throws with what went wrong. */
   async install(l: Launch): Promise<ServiceState> {
     let elevated = false, note: string | null = null;
+    const why = this.unavailable(l);
+    if (why) throw new Error(why);
+    const retired = await this.personalLogin();
+    if (retired) await retired.removeLogin(true);
     if (this.platform === "darwin") {
       mkdirSync(join(this.home, "Library", "LaunchAgents"), { recursive: true });
       mkdirSync(join(this.home, "Library", "Logs"), { recursive: true });
@@ -360,8 +388,6 @@ export class Service {
       const loaded = await this.until(async () => await this.runner("launchctl", ["bootstrap", this.domain, this.plist]) !== null, 5000);
       if (!loaded) throw new Error("launchctl couldn't load the LaunchAgent");
     } else if (this.platform === "linux") {
-      const why = this.unavailable(l);
-      if (why) throw new Error(why);
       mkdirSync(join(this.unit, ".."), { recursive: true });
       writeFileSync(this.unit, systemdUnit(l, this.job), { mode: 0o644 });
       if (await this.runner("systemctl", ["--user", "daemon-reload"]) === null) {
@@ -372,8 +398,6 @@ export class Service {
       await this.runner("systemctl", ["--user", "restart", this.job.unit]);
       note = await this.linger();
     } else if (this.platform === "win32") {
-      const why = this.unavailable(l);
-      if (why) throw new Error(why);
       // The PATH setup saw, for the supervisor to put first, as the other systems' services are given it.
       saveLogin(loginFile(this.job, this.env), lasting(l.path));
       // Started from a terminal run as administrator, the supervisor would be its child and run as administrator until
@@ -387,29 +411,44 @@ export class Service {
       }
       // Turned off in Startup apps, Windows would still skip it at login. Asked to start it at login, it's turned back on.
       await this.runner(this.reg, ["delete", STARTUP_APPROVED, "/v", this.value, "/f"]);
-      if (!elevated) this.start([...l.program, "login-service", this.job.name], { ...this.env, [HIDDEN]: "1" });
+      if (!elevated) this.start([...l.program, ...loginArgs(this.job)], { ...this.env, [HIDDEN]: "1" });
     } else throw new Error(`Starting at login isn't supported on ${this.platform}.`);
     // Both start the job asynchronously: give it a moment to be running before saying whether it is.
     let state = await this.state();
-    if (elevated) return { ...state, elevated };
-    await this.until(async () => (state = await this.state()).running);
+    if (elevated) state.elevated = true;
+    else await this.until(async () => (state = await this.state()).running);
+    if (retired) note = ["The personal connector no longer starts at login. Its settings and pairing are still here.", note].filter(Boolean).join("\n");
     if (l.left?.length && this.platform !== "win32") note = [note, `${l.left.join(" and ")} ${l.left.length > 1 ? "have" : "has"} a password in it, which isn't written where it starts at login, so it connects without that proxy.`].filter(Boolean).join("\n");
     return note ? { ...state, note } : state;
   }
 
-  async uninstall(): Promise<void> {
+  async uninstall(): Promise<void> { await this.removeLogin(false); }
+
+  private async removeLogin(migrating: boolean): Promise<void> {
+    const failed = () => new Error("Couldn't stop the personal connector's login service. Ask IT to stop it, then run 10and2 setup again.");
     if (this.platform === "darwin") {
-      await this.bootout();
+      if (!await this.bootout() && migrating) throw failed();
       rmSync(this.plist, { force: true });
     } else if (this.platform === "linux") {
-      await this.runner("systemctl", ["--user", "disable", "--now", this.job.unit]);
+      const disabled = await this.runner("systemctl", ["--user", "disable", "--now", this.job.unit]);
+      if (disabled === null && migrating) throw failed();
       rmSync(this.unit, { force: true });
       await this.runner("systemctl", ["--user", "daemon-reload"]);
-      await this.unlinger();
+      if (!migrating) await this.unlinger();
     } else if (this.platform === "win32") {
       await this.stopSupervisor();
-      await this.runner(this.reg, ["delete", RUN_KEY, "/v", this.value, "/f"]);
+      if (migrating && await this.supervisor("status") !== null) throw failed();
+      const removed = await this.runner(this.reg, ["delete", RUN_KEY, "/v", this.value, "/f"]);
+      if (removed === null && migrating) throw failed();
     }
+  }
+
+  /**
+   * Takes the login job's file away when it runs `script`, without stopping the job: the connector it runs calls this
+   * (main.ts watchApp) and then exits by itself, which launchd doesn't restart. `bootout` would end it halfway.
+   */
+  forget(script: string): void {
+    if (this.platform === "darwin" && this.program()?.includes(script)) rmSync(this.plist, { force: true });
   }
 
   async state(): Promise<ServiceState> {

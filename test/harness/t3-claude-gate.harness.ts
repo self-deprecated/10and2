@@ -20,7 +20,7 @@ import { issueSession, revokeSession, CONNECTOR_SCOPES } from "../../src/t3/auth
 import { RpcClient } from "../../src/t3/rpc.ts";
 import { installHooks } from "../../src/claude/hooks.ts";
 import type { LaunchProfile } from "../../src/contract.ts";
-import { has, home, inContainer, mockModel, project, sleep, until } from "./lib.ts";
+import { has, home, inContainer, mockModel, project, until } from "./lib.ts";
 
 const skip = !inContainer || !has("t3") || !has("claude") ? "runs in the harness container (test/harness/run.sh)" : false;
 // Dedicated port so running concurrently with t3.harness.ts (port 3773) in run.sh never collides.
@@ -74,7 +74,10 @@ test("T3 Code's Claude thread: a force push on the list is held by the thread; S
     claimGate: (session, socket, command, matched) => t3.claimGate(session, socket, command, matched) });
   const local = new Local([{ prefix: "", adapter: t3, retrySafe: true }, { prefix: "claude", adapter: claude }], policy);
   t.after(async () => { await local.close(); });
-  await Promise.race([t3.start(), sleep(60_000).then(() => { throw new Error("T3 didn't connect within a minute"); })]);
+  // Cleared once that's settled, as in t3.harness.ts: left running, it keeps this file's process alive until the minute is up.
+  let minute: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => { minute = setTimeout(() => reject(new Error("T3 didn't connect within a minute")), 60_000); });
+  try { await Promise.race([t3.start(), late]); } finally { clearTimeout(minute); }
   await claude.start();
   // Its own title: T3's data is the container's ~/.t3, which t3.harness.ts, run after this, shares.
   await until("the project to be a place", () => t3.places().some((p) => p.name === "gate-timer"), 30_000);

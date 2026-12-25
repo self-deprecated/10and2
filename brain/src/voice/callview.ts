@@ -175,7 +175,7 @@ export function receiptOf(name: string, args: any, result: Record<string, unknow
     case "dictate":
       return result.dictating ? { kind: "call", text: typeof args?.handle === "string" && args.handle.trim() && !(typeof args?.project === "string" && args.project.trim()) ? "Hung up to take your reply" : "Hung up to take your prompt", threads } : null;
     case "ping_pong":
-      return result.dictating || result.holding || result.reading ? { kind: "call", text: "Started Ping-Pong loop", threads } : null;
+      return result.dictating || result.holding || result.reading ? { kind: "call", text: "Started Walkie-Talkie loop", threads } : null;
     case "end_session":
       return result.ending ? { kind: "call", text: "Ended the call", threads: [] } : null;
     case "hold":

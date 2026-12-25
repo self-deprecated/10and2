@@ -2,15 +2,15 @@
 // initializes, lists tools, reads `tenandtwo://work` and calls tools. The connector speaks first only to say the view
 // changed, and otherwise sends nothing but a keep-alive every 30 s, so a brain with nothing to do can sleep.
 import { WebSocket } from "ws";
-import { readReplyPrompt, type PastReply, type Receipt } from "./contract.ts";
+import { readReplyPrompt, type Older, type PastReply, type Receipt } from "./contract.ts";
 import type { Ledger } from "./ledger.ts";
 import type { Local } from "./local.ts";
-import { actionOf, CLOSE, reportOut, ERR, MAX_FRAME, MAX_REQUESTS, MAX_TTL_MS, MCP_VERSION, PING, PING_MS, PONG, SILENCE_MS, SUBPROTOCOL, text, tools, TOOL_ACTIONS, VERSION, WORK_URI } from "./protocol.ts";
+import { actionOf, CLOSE, reportOut, ERR, MAX_DOC_QUERY, MAX_FRAME, MAX_REQUESTS, MAX_TTL_MS, MCP_VERSION, PING, PING_MS, PONG, SILENCE_MS, SUBPROTOCOL, text, tools, TOOL_ACTIONS, VERSION, WORK_URI } from "./protocol.ts";
 import { linkAgent } from "./net.ts";
 import { defaultPolicyPath, ORG_REFUSAL, type PolicyCeiling } from "./policy.ts";
 import { redactOutbound } from "./redact.ts";
 import { describe } from "./util.ts";
-import { encodeRead, Sent, type View } from "./view.ts";
+import { encodeRead, newest, Sent, type View } from "./view.ts";
 import type { Schedules } from "./schedules.ts";
 import type { Signals } from "./signals.ts";
 
@@ -33,7 +33,7 @@ type Options = {
   /** Told when the link comes up (initialized) and goes down, for `10and2 status`. */
   onState?: (s: { linked: boolean; error?: string }) => void;
   /** After each read, a delta too: how much 10 & 2 can see here (the whole view), for `setup` and `status`. */
-  onView?: (n: { threads: number; projects: number }) => void;
+  onView?: (n: { threads: number; projects: number; older?: Older; cut?: boolean }) => void;
   /** Tests can reconnect promptly without changing the production backoff. */
   retryMs?: number;
   /** Tests can override the configured fallback in milliseconds. Events still wake the link directly. */
@@ -91,6 +91,16 @@ function clip(r: PastReply, max: number): PastReply {
   return c;
 }
 
+/** The most a work view may come to as sent, with room for the message around it. */
+const VIEW_BYTES = MAX_FRAME - (64 << 10);
+/** A view's bytes once it's text inside a JSON message, which escapes its quotes again. */
+const frameBytes = (text: string) => Buffer.byteLength(JSON.stringify(text));
+const fits = (text: string) => text.length < VIEW_BYTES / 8 || frameBytes(text) <= VIEW_BYTES;
+
+const BACKOFF_MS = 1000;
+/** A link up this long was accepted, even by a brain that sends no `set_schedules` to say so. */
+const STEADY_MS = 60_000;
+
 /** A JSON-RPC error answered to the brain. `-32602`/`-32601` mean nothing was done. */
 class RpcError extends Error {
   readonly code: number;
@@ -124,7 +134,10 @@ export class Link {
   private retry: NodeJS.Timeout | null = null;
   private timers: NodeJS.Timeout[] = [];
   private unwatch: (() => void) | null = null;
-  private backoff = 1000;
+  /** The next redial's wait: doubles at each close, and starts over once the brain has accepted a view (or `STEADY_MS`). */
+  private backoff = BACKOFF_MS;
+  /** How many threads fit in one message, once a list hasn't. Kept across links, so the next one starts within it. */
+  private most = Infinity;
   private readonly startedAt = Date.now();
   /**
    * Whether a schedule may fire now (docs/launch/engine.md §5, "Stop always wins"): the link is up and initialized, a
@@ -173,6 +186,12 @@ export class Link {
       if (ws.readyState !== WebSocket.OPEN) return;
       const data = typeof frame === "string" ? frame : JSON.stringify(redactOutbound(frame));
       const bytes = Buffer.byteLength(data);
+      // One answer too big to send fails alone. The work view is cut to fit as it is read, below.
+      if (bytes > MAX_FRAME && typeof frame === "object" && "result" in frame && "id" in frame) {
+        this.opts.log(`connector: an answer of ${(bytes / 1048576).toFixed(1)} MB is over the 8 MB a message may be; not sent`);
+        send({ jsonrpc: "2.0", id: frame.id, error: { code: ERR.internal, message: "That answer is too big to send." } });
+        return;
+      }
       if (bytes > MAX_FRAME) {
         // Bytes are at least the brain's characters, so this refuses before the brain would. It retries with backoff,
         // as the view may shrink; the log and `10and2 status` say what to do meanwhile.
@@ -200,7 +219,7 @@ export class Link {
     const view = async (): Promise<View> => {
       try {
         const started = Date.now();
-        const local = await this.opts.adapter.view();
+        const local = await this.opts.adapter.view(this.most);
         const schedules = this.opts.schedules?.view();
         const sigs = this.opts.signals;
         const signals = sigs?.list();
@@ -212,7 +231,9 @@ export class Link {
           if (at > started && at < next) next = at;
         }
         wakeBy(next);
-        return { ...local, ...(schedules ? { schedules } : {}), ...(sigs ? { signals, signalsRev: sigs.signalsRev } : {}) };
+        // Off is explicit even without signal tools. A missing or failed socket mustn't look like calls are on.
+        const reach = adapter.reach === "off" || sigs?.listening ? adapter.reach : undefined;
+        return { ...local, reach, ...(schedules ? { schedules } : {}), ...(sigs ? { signals, signalsRev: sigs.signalsRev } : {}) };
       } catch (e) {
         wakeBy(Date.now() + 5000); // Keep the short retry after a failed check or read.
         throw e;
@@ -261,7 +282,6 @@ export class Link {
       if (m.method === "ping") return {};
       if (m.method === "initialize") {
         initialized = true;
-        this.backoff = 1000;
         const brainSignals = p?.capabilities?.experimental?.["tenandtwo/signals"] === true;
         this.opts.signals?.setLinkState(true, brainSignals);
         this.opts.onState?.({ linked: true });
@@ -300,9 +320,18 @@ export class Link {
             do { current = sent; now = await snapshot(); } while (current !== sent);
             const first = sent.rev === null;
             if (this.ws !== ws) throw new Error("The link closed during the read.");
-            const read = sent.read(now, uri.searchParams.get("since"));
-            const text = encodeRead(read);
-            this.opts.onView?.({ threads: now.items.length, projects: now.places.length });
+            let read = sent.read(now, uri.searchParams.get("since"));
+            let text = encodeRead(read);
+            // Too big for one message: the whole view when a delta says more than it, then fewer threads, never no link.
+            if (!fits(text) && !read.full) { sent = new Sent(); read = sent.read(now, null); text = encodeRead(read); }
+            while (!fits(text) && now.items.length) {
+              this.most = Math.floor(now.items.length * Math.min(0.9, VIEW_BYTES / frameBytes(text)));
+              const { items, left } = newest({ items: now.items, left: now.older?.left ?? 0 }, this.most);
+              now = { ...now, items, older: { days: now.older?.days ?? null, left } };
+              sent = new Sent(); read = sent.read(now, null); text = encodeRead(read);
+              this.opts.log(`connector: this computer's list is too big for one message; sending the ${items.length} threads that are open or most recent`);
+            }
+            this.opts.onView?.({ threads: now.items.length, projects: now.places.length, older: now.older, cut: this.most < Infinity });
             if (first) this.opts.log(`connector: linked; first view ${read.items.length} items, ${read.places.length} places, ${Math.round(Buffer.byteLength(text) / 1024)} KB`);
             return { contents: [{ uri: WORK_URI, mimeType: "application/json", text }] };
           });
@@ -324,11 +353,14 @@ export class Link {
       catch (e) { throw invalid(describe(e)); }
       if ("refused" in answer) return { content: [{ type: "text", text: answer.error }], structuredContent: answer, isError: true };
       synced = true;
+      this.backoff = BACKOFF_MS; // The brain sends a set only once it has accepted this link's view.
       this.opts.schedules!.poke();
       return { content: [{ type: "text", text: `Holding ${answer.held.filter((h) => h.state === "waiting").length}.` }], structuredContent: answer, isError: false };
     };
 
     ws.on("open", () => {
+      // Not time since opening, measured at the close: a socket can spend 30 s closing.
+      this.timers.push(setTimeout(() => { if (ws.readyState === WebSocket.OPEN) this.backoff = BACKOFF_MS; }, STEADY_MS));
       this.timers.push(setInterval(() => {
         if (Date.now() - lastFrame > SILENCE_MS || (!initialized && Date.now() - openedAt >= 10_000)) ws.terminate();
         else send(PING);
@@ -375,7 +407,7 @@ export class Link {
       if (requests >= MAX_REQUESTS) { send({ jsonrpc: "2.0", id: m.id, error: { code: ERR.busy, message: "Too many requests are waiting on this machine." } }); return; }
       requests++;
       const revision = adapter.policyRevision;
-      const reading = m.method === "tools/call" && ["read_report", "past_replies", "first_ask", "read_document", "read_usage"].includes(m.params?.name);
+      const reading = m.method === "tools/call" && ["read_report", "past_replies", "first_ask", "read_document", "find_documents", "read_usage"].includes(m.params?.name);
       void handle(m).then((result) => {
         if (reading && revision !== adapter.policyRevision) send({ jsonrpc: "2.0", id: m.id, error: { code: ERR.invalidParams, message: ORG_REFUSAL } });
         else send({ jsonrpc: "2.0", id: m.id, result });
@@ -467,6 +499,12 @@ export class Link {
         if (!text(args.id) || !text(args.docId)) throw invalid("A thread and a document id are required.");
         const doc = await a.readDocument(args.id, args.docId);
         return result(doc, doc.text);
+      }
+      case "find_documents": {
+        if (a.orgDocumentsOff) throw invalid(ORG_REFUSAL);
+        if (!a.documentsEnabled) throw new RpcError(ERR.noMethod, "There's no such tool.");
+        if (!text(args.id) || !text(args.query) || args.query.length > MAX_DOC_QUERY) throw invalid("A thread and a document's name are required.");
+        return result({ docs: await a.findDocuments(args.id, args.query) }, "");
       }
       case "read_usage": {
         if (!a.supportsUsage) throw new RpcError(ERR.noMethod, "There's no such tool.");

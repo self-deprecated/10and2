@@ -1,7 +1,7 @@
 // Brain-side Ring Me Back settings and CLI signal router (docs/launch/agent-cli.md).
 // Security-sensitive agent-ring settings live in a dedicated brain-validated store key (never `/api/preferences`)
 // with a separate agent-ring pause so one missed agent ring never disables user-asked voice callbacks.
-import type { CliSignal, Receipt, SignalAck, SignalAnswer, SignalLink, SignalReason } from "./adapter.ts";
+import type { Adapter, CliSignal, Receipt, SignalAck, SignalAnswer, SignalLink, SignalReason } from "./adapter.ts";
 import { sayKey } from "./handles.ts";
 import type { Store } from "./store.ts";
 
@@ -24,6 +24,17 @@ export type AgentRingSettings = {
   /** Epoch ms when agent ringing was paused after a missed agent ring (separate from phone's voice-callback pause). */
   pausedAt: number | null;
 };
+
+/** Join only by the authenticated device id. An offline computer can still have a last known setting.
+ * Never infer a connector or permission from a thread's display name, tool list or account defaults. */
+export function agentRingDevices(adapter: Pick<Adapter, "devices" | "signalLinks">) {
+  const links = new Map((adapter.signalLinks?.() ?? []).map((link) => [link.deviceId, link]));
+  const paired = adapter.devices?.() ?? [...links.values()].map(({ deviceId, machine }) => ({ deviceId, name: machine }));
+  return paired.map(({ deviceId: id, name }) => {
+    const link = links.get(id);
+    return { id, name, connected: link?.linked() ?? false, ...(link?.reach ? { reach: link.reach } : {}) };
+  });
+}
 
 export const DEFAULT_AGENT_RING: AgentRingSettings = {
   cliEnabled: false,

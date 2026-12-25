@@ -97,6 +97,12 @@ export type BriefingView = {
 export const DONE = new Set(["completed", "idle", "failed", "cancelled"]);
 const QUIET_MS = 30_000;
 const CAP_MS = 90_000;
+/** While nobody looks: two notices from a computer come at least 1 s apart, so a turn's end and its new title are one read. */
+const UNWATCHED_MS = 2_000;
+/** Reports asked for, none back for this long and a ping missed: their computer isn't answering (`Briefing.answered`). */
+export const SILENT_MS = 1_500;
+/** A computer pings every 30 s (connector/src/protocol.ts `PING_MS`): one not heard from in this long has missed one. */
+export const PING_MISSED_MS = 35_000;
 /** With `onDemand`: how long after the phone last asked for the briefing changes are still summarized as they come. */
 export const LOOKING_MS = 10 * 60_000;
 /** How long a thread may go without a reply before its card, with nothing pending, is stale (as the classifier says). */
@@ -179,23 +185,46 @@ type Latest = {
   pass: number;
   snapshot: string;
   status: WorkItem["status"];
+  /** When its last finished turn ended (`lastRunAt`), as of this read. */
+  ranAt: string | null;
   /** The source holds a prompt, or the current card inferred one from the last reply. */
   held: boolean;
   asking: boolean;
   key: string;
   reply: CardReply | null;
   earlier: string[];
-  report: BriefReport;
+  /** Null for a read from before this brain slept (`resume`): the store keeps what it was of, never its words. */
+  report: BriefReport | null;
   /** A short input question Home may show while this pass is still classifying its reports. */
   preview?: { ask: string; purpose: string | null };
   /** A touch raced a paid summary. Publish it only if the next read confirms the exact same content. */
   pending?: Card;
 };
+const madeOf = ({ status, held }: Latest): Card["madeOf"] => ({ status, held });
 type ToSummarize = { input: ClassifyInput & Pick<WorkItem, "status">; latest: Latest };
 
-/** A changed listing rules out reuse. A connector touch rules it out even if every field is identical. */
+/**
+ * A changed listing rules out reuse. A connector touch rules it out even if every field is identical. Hashed, as the
+ * store keeps it; with the classifier's version, so a brain woken by a deploy that moved it on judges its cards again.
+ */
 function snapshot(i: WorkItem, purpose: string | null): string {
-  return JSON.stringify([i.title, i.group, i.status, i.pendingQuestion, i.questionId, i.questionKind, i.updatedAt, i.lastRunAt, purpose]);
+  const fields = [CLASSIFY_VERSION, i.title, i.group, i.status, i.pendingQuestion, i.questionId, i.questionKind, i.updatedAt, i.lastRunAt, purpose];
+  return createHash("sha256").update(JSON.stringify(fields)).digest("hex").slice(0, 24);
+}
+
+/** What the store keeps of each thread's last read, by its id, for a brain woken from sleep. Never the report's words. */
+type KeptReads = Record<string, Pick<Latest, "snapshot" | "key" | "reply" | "earlier">>;
+const READS_KEY = "briefingReads";
+/** A Durable Object documents 2 MB a value. Past this (about 3,000 open threads), none are kept: waking reads them all. */
+const READS_MAX = 1_000_000;
+
+/**
+ * Why a thread couldn't be read, worded the same for every thread it happened to: a work system may name the thread, by
+ * its whole id or by its own part of it ("quartz|codex:" left off).
+ */
+function unreadReason(id: string, e: unknown): string {
+  const own = id.split(/[|:]/).at(-1);
+  return describe(e).replace(/[\w-]+/g, (word) => (word === own ? "<id>" : word));
 }
 
 /** Read open questions first, then the threads that changed, newest first within each group. */
@@ -292,6 +321,16 @@ export function questionKey({ itemId, contentKey, reply }: { itemId: string; con
 const clearedKey = (key: string) => `cleared:${key}`;
 
 /**
+ * Whether the prompt or question a card may tell can have changed or closed, though no reply says so: told from the
+ * card itself, so a brain that slept since, and forgot what it last read, decides as one that didn't.
+ */
+function promptMoved(card: Card, now: Latest): boolean {
+  if (card.madeOf) return card.madeOf.held || (!!card.ask && (now.held || card.madeOf.status !== now.status));
+  // A card from before that was kept: only a newer reply says what moved its thread on.
+  return !!card.ask && (now.held || !now.reply || now.reply.messageId === card.reply?.messageId);
+}
+
+/**
  * The summary of a card whose question went with no model call, until it's summarized again: the classifier's summary
  * of what happened may tell the question ("It stopped to ask whether to commit"), which neither the opening nor the
  * briefing may tell once it's gone.
@@ -299,8 +338,8 @@ const clearedKey = (key: string) => `cleared:${key}`;
 export const BACK_TO_WORK = "It went back to work.";
 
 /**
- * A reply is new until the user has heard it read out in full in Driver (`readAt`: when the latest reply they heard
- * that way finished), or opened its thread in the system after it came (`visitedAt`). Summaries don't count.
+ * A reply is new until the user has heard it to the end or answered it in Driver (`readAt`: the latest such reply's
+ * completion time), or opened its thread in the system after it came (`visitedAt`). Summaries don't count.
  */
 export function isNew(reply: ReplyRef | null | undefined, readAt: string | undefined, visitedAt: string | null | undefined): boolean {
   if (!reply) return false;
@@ -328,7 +367,7 @@ export const briefedMark = (c: Pick<Card, "reply" | "contentKey">): Briefed =>
 
 /**
  * The user has heard this card's news in Driver, so a briefing or rundown needn't tell it again until the thread
- * replies: a summary of this reply or a later one (`briefed`), or the reply itself read out in full (`readAt`). Opening
+ * replies: a summary of this reply or a later one (`briefed`), or the reply heard or answered (`readAt`). Opening
  * the thread in the system doesn't count: what the user read at their desk can still be news in the car. A thread with
  * no reply yet: this very card's summary.
  */
@@ -395,6 +434,16 @@ export class Briefing {
   private lookedAt = 0;
   private calls = 0;
   private openerStale = false;
+  /** `READS_KEY` as last saved. */
+  private keptReads: string | null = null;
+  /** Whether this brain woke with reads kept from before (`resume`), and a call's read of their words, once asked for. */
+  private resumed = false;
+  private words: Promise<void> | null = null;
+  /** The waking read's reports are still coming (`resume`). */
+  private waking = false;
+  /** Reports asked for and not back yet, and who waits on them: told as each is asked for and comes back (`answered`). */
+  private readonly reading = new Set<string>();
+  private readonly reads = new Set<() => void>();
   private readonly deps: {
     adapter: Adapter;
     store: Store;
@@ -420,7 +469,10 @@ export class Briefing {
     this.localUpdatedAt = deps.store.get("briefedLocalAt") ?? this.updatedAt;
   }
 
-  /** Debounced change handling: urgent changes (a new question) refresh at once. */
+  /**
+   * Debounced change handling: urgent changes (a new question) refresh at once. While nobody looks there's no summary to
+   * hold back, and a pending timer keeps the cloud's object awake and billed (docs/launch/cloud.md): `readSoon`.
+   */
   onChange(ids: string[], urgent: boolean, now = Date.now()) {
     let hadQuestion = false;
     for (const id of ids) {
@@ -433,15 +485,43 @@ export class Briefing {
         hadQuestion = true;
       }
     }
+    // Before it's read: a brain that sleeps first must still read it when it wakes.
+    this.keepReads();
     // Another refresh may still be waiting on an unrelated read or summary, or a cleared question waiting for
     // quiet. Get the new question IDs from the local snapshot now. Keep debounced reads joinable by catchUp.
     if (urgent ? this.running : hadQuestion) void this.relist().catch((e) => this.deps.log(`briefing: list failed: ${describe(e)}`));
     if (urgent) return this.flush();
+    if (!this.summarizing(now)) return void this.readSoon().catch((e) => this.deps.log(`briefing: list failed: ${describe(e)}`));
     if (!this.firstPendingAt) this.firstPendingAt = now;
     if (this.timer) clearTimeout(this.timer);
     const wait = Math.max(0, Math.min(QUIET_MS, this.firstPendingAt + CAP_MS - now));
     this.timer = setTimeout(() => this.flush(), wait);
     this.timer.unref();
+  }
+
+  /**
+   * What changed while nobody looks, read `UNWATCHED_MS` after the first change. A thread still on the turn it was on when
+   * last read has nothing new to show until that ends: it stays pending, with no timer, until then, a look or a call.
+   */
+  private async readSoon() {
+    const items = await this.relist();
+    if (this.timer || !this.news(items).length) return;
+    this.timer = setTimeout(() => {
+      if (this.summarizing()) return this.flush();
+      this.timer = null;
+      const ids = this.news(this.items);
+      for (const id of ids) this.pendingIds.delete(id);
+      void this.refresh(ids).catch((e) => this.deps.log(`briefing: refresh failed: ${describe(e)}`));
+    }, UNWATCHED_MS);
+    this.timer.unref();
+  }
+
+  /** The changed threads, without those still on the same turn (or never briefed: a subagent) and with no question to check or drop. */
+  private news(items: WorkItem[]): string[] {
+    const asks = new Set(this.deps.store.cards().filter((c) => c.ask).map((c) => c.itemId));
+    const working = new Set(items.filter((i) => i.status === "running" && !i.pendingQuestion && !this.checkingQuestions.has(i.id) && !asks.has(i.id)
+      && (!briefable(i) || this.latest.get(i.id)?.ranAt === (i.lastRunAt ?? null))).map((i) => i.id));
+    return [...this.pendingIds].filter((id) => !working.has(id));
   }
 
   /** After detaching the adapter, cancel the debounce and join any queued refresh. */
@@ -468,16 +548,117 @@ export class Briefing {
    * The briefing brought up to date before a call's opening is built (the stage 3 staging run: a call opened with a
    * question that had gone 13 s before, its thread's change still waiting out `QUIET_MS`): the threads changed since the
    * last refresh are read now, with no model call. A thread at work again asks nothing (`doRefresh`), one that replied
-   * since says so (`newer`), and the call's own look (`watching`) summarizes them. Nothing changed: at once.
+   * since says so (`newer`), and the call's own look (`watching`) summarizes them. Nothing changed: at once. On a brain
+   * that woke, the words `resume` left are waited for too: the backend is given them once, as the call begins. None of
+   * it for a computer that has gone quiet: one just shut isn't known to be offline for over a minute.
    */
-  catchUp(): Promise<void> {
-    if (!this.pendingIds.size) return this.catchingUp ?? Promise.resolve();
+  async catchUp(): Promise<void> {
     // A ring can take the pending IDs before Answer. Join that read until the cards actually reflect it.
-    const read = this.refresh(this.takePending(), "read").finally(() => {
+    const read = this.pendingIds.size ? this.joinable(this.refresh(this.takePending(), "read")) : this.catchingUp ?? Promise.resolve();
+    let done = false;
+    const all = Promise.all([read, this.readWords()]).finally(() => (done = true));
+    try {
+      await Promise.race([all, this.answered(() => done)]);
+    } finally {
+      this.notify(this.reads); // Nothing is left waiting once it's done.
+    }
+  }
+
+  /** A read of what changed, for `catchUp` to join until it's done. */
+  private joinable(work: Promise<void>): Promise<void> {
+    const read = work.finally(() => {
       if (this.catchingUp === read) this.catchingUp = null;
     });
     this.catchingUp = read;
     return read;
+  }
+
+  /**
+   * The first refresh of a brain woken from sleep (the cloud's), instead of a full one: reads what changed since it was
+   * last read, what asks something and what can't be reached. A signalled change counts even if the brain slept before
+   * reading it (`keepReads`). A call opened meanwhile waits for it, as for any change (`catchUp`).
+   */
+  resume(): Promise<void> {
+    this.resumed = this.waking = true;
+    return this.joinable(this.run(this.doRefresh(undefined, false, "resume")).finally(() => this.woke()));
+  }
+
+  private woke() {
+    this.waking = false;
+    this.notify(this.reads);
+  }
+
+  /**
+   * What's asked first of a brain just woken waits for its waking read, at most `ms`: a saved question is hidden until
+   * it's been checked, and nobody is ever shown an old one instead. `"questions"`: only until those are. Never waits for
+   * a summary, nor for a computer that isn't answering.
+   */
+  async woken(ms: number, what?: "questions") {
+    await this.answered(() => !this.waking || (what === "questions" && !this.checkingQuestions.size), ms);
+  }
+
+  /**
+   * Until `enough`, for `ms` at most, and no longer than the computers go on answering: none of the reports asked for back
+   * in `SILENT_MS`, and each one's computer has missed a ping. Silence alone says nothing: a slow computer takes longer.
+   */
+  private async answered(enough: () => boolean, ms = Infinity) {
+    if (enough()) return;
+    let silent: NodeJS.Timeout | undefined, late: NodeJS.Timeout | undefined, look = () => {};
+    await new Promise<void>((resolve) => {
+      look = () => {
+        clearTimeout(silent);
+        if (enough()) return resolve();
+        if (this.reading.size) silent = setTimeout(() => ([...this.reading].every((id) => this.gone(id)) ? resolve() : look()), SILENT_MS);
+      };
+      if (ms < Infinity) late = setTimeout(resolve, ms);
+      this.reads.add(look);
+      look();
+    });
+    this.reads.delete(look);
+    clearTimeout(silent);
+    clearTimeout(late);
+  }
+
+  /** Whether the thread's computer has missed a ping. False where the host can't say. */
+  private gone(id: string): boolean {
+    const link = this.deps.adapter.link?.(id);
+    return !!link && (this.deps.now?.() ?? Date.now()) - link.heardAt > PING_MISSED_MS;
+  }
+
+  /** The threads `resume` must read. Every other keeps its last read, without its words. */
+  private unread(visible: WorkItem[], cards: Map<string, Card>, purposes: Map<string, string>): string[] {
+    const listed = new Map(visible.map((i) => [i.id, i]));
+    this.keptReads = this.deps.store.get(READS_KEY);
+    // In the order kept, so that saving the same reads again writes nothing.
+    for (const [id, read] of Object.entries(JSON.parse(this.keptReads ?? "{}") as KeptReads)) {
+      const i = listed.get(id);
+      if (!i || read.snapshot !== snapshot(i, purposes.get(id) ?? null) || cards.get(id)?.ask || !this.deps.adapter.connected(id)) continue;
+      this.latest.set(id, { ...read, pass: -1, status: i.status, ranAt: i.lastRunAt ?? null, held: false, asking: false, report: null });
+    }
+    return visible.filter((i) => !this.latest.has(i.id)).map((i) => i.id);
+  }
+
+  /** Saves what each read was of, leaving out any that must be made again: changed since, failed, or holding a prompt. */
+  private keepReads() {
+    const kept: KeptReads = {};
+    for (const [id, { pass, held, snapshot, key, reply, earlier }] of this.latest) {
+      if (pass && !held && !this.failedReads.has(id)) kept[id] = { snapshot, key, reply, earlier };
+    }
+    const json = JSON.stringify(kept);
+    const saved = json.length > READS_MAX ? "{}" : json;
+    if (saved === this.keptReads) return;
+    this.deps.store.set(READS_KEY, saved);
+    this.keptReads = saved;
+  }
+
+  /** A call's backend is given every thread's reply (session.ts `preload`): read those `resume` left, once, behind what changed. */
+  private readWords(): Promise<void> {
+    if (!this.resumed) return Promise.resolve();
+    return this.words ??= (async () => {
+      while (this.running) await this.running.catch(() => {});
+      const ids = [...this.latest].filter(([, l]) => l.pass && !l.report).map(([id]) => id);
+      if (ids.length) await this.refresh(ids, "read");
+    })().catch((e) => this.deps.log(`briefing: refresh failed: ${describe(e)}`));
   }
 
   /**
@@ -538,9 +719,10 @@ export class Briefing {
   look(now = Date.now()): Promise<void> {
     this.looking(now);
     const due = this.due();
-    if (due.length || this.openerStale) {
+    // A change with no timer (`readSoon`) waited for this look.
+    if (due.length || this.openerStale || (this.pendingIds.size && !this.timer)) {
       // These threads need a summary. Only a change still waiting for quiet also needs a fresh read.
-      const touched = due.filter((id) => this.pendingIds.delete(id));
+      const touched = this.timer ? due.filter((id) => this.pendingIds.delete(id)) : this.takePending();
       if (touched.length && !this.pendingIds.size) this.takePending();
       return this.refresh(touched, true);
     }
@@ -577,6 +759,7 @@ export class Briefing {
   watching(): () => void {
     this.calls++;
     void this.look().catch((e) => this.deps.log(`briefing: refresh failed: ${describe(e)}`));
+    void this.readWords();
     let done = false;
     return () => {
       if (!done) this.calls--;
@@ -664,6 +847,24 @@ export class Briefing {
     this.openerStale = true;
   }
 
+  /** A question no card tells: still being checked, or listed and not summarized yet. No opening may say how things stand. */
+  private untoldQuestion(): boolean {
+    return this.checkingQuestions.size > 0 || (this.items.some((i) => i.pendingQuestion && briefable(i)) && this.questionsUntold() > 0);
+  }
+
+  /**
+   * How many threads have such a question, as Home would count them could it be checked: a prompt of its work system's with
+   * no card, or a card hidden while it's checked that asks, whose thread isn't back at work nor its question gone stale.
+   */
+  questionsUntold(): number {
+    const cards = new Map(this.deps.store.cards().map((c) => [c.itemId, c]));
+    const now = this.deps.now?.() ?? Date.now(), staleAfter = staleAfterDays(this.deps.store);
+    return this.uncarded().filter((i) => {
+      const card = cards.get(i.id);
+      return i.pendingQuestion || (!!card && i.status !== "running" && ASKS.has(aged(card, i, null, now, staleAfter).state));
+    }).length;
+  }
+
   /** An early answer must still count as a question in the view, including the account's age rule. */
   private currentQuestion(card: Card, item: Pick<WorkItem, "status" | "updatedAt">): boolean {
     if (!this.questions.size || !card.ask || item.status === "running" || this.checkingQuestions.has(card.itemId) || this.superseded.has(card.itemId)) return false;
@@ -687,7 +888,7 @@ export class Briefing {
       const ask = !stillRunning && ASKS.has(state) ? o.ask : null;
       const suggested = stillRunning ? "none" : o.suggested;
       const { latest } = source;
-      const card: Card = { ...o, state, ask, answers: tapAnswers(ask, o.answers), suggested, itemId: o.id, contentKey: latest.key, classifiedAt: now.toISOString(), reply: latest.reply };
+      const card: Card = { ...o, state, ask, answers: tapAnswers(ask, o.answers), suggested, itemId: o.id, contentKey: latest.key, classifiedAt: now.toISOString(), reply: latest.reply, madeOf: madeOf(latest) };
       if (this.superseded.has(o.id)) {
         latest.pending = card;
         continue;
@@ -717,14 +918,14 @@ export class Briefing {
     // Which reply this is, and the thread's state when it was read: what marking it read sends.
     const reply = rep.reply ? { ...rep.reply, watermark: item.updatedAt } : null;
     const latest: Latest = {
-      pass: this.pass, snapshot: snapshot(item, purpose), status: item.status, key, reply, earlier: rep.earlier ?? [],
+      pass: this.pass, snapshot: snapshot(item, purpose), status: item.status, ranAt: item.lastRunAt ?? null, key, reply, earlier: rep.earlier ?? [],
       held: item.pendingQuestion || !!rep.question, asking: card?.contentKey === key && !!card.ask,
       // The reply's run's checks, from the computer (stage 3.10), told with it (session.ts `preload`).
       report: { text: report, question: rep.question, ...(rep.checks ? { checks: rep.checks } : {}), ...(rep.docs?.length ? { docs: rep.docs } : {}) },
     };
     this.latest.set(item.id, latest);
     if (card?.contentKey === key) {
-      if (JSON.stringify(card.reply ?? null) !== JSON.stringify(reply)) store.setCardReply(item.id, reply);
+      if (!card.madeOf || JSON.stringify(card.reply ?? null) !== JSON.stringify(reply)) store.putCard({ ...card, reply, madeOf: madeOf(latest) });
       // On wake a saved question was hidden until this read. It's usable again even with no new classification.
       if (checking && this.currentQuestion({ ...card, reply }, item)) this.notify(this.questions);
       return;
@@ -740,7 +941,7 @@ export class Briefing {
     // A thread started again on the reply its card was made from: it's running, and nothing else changed, so no
     // model is needed (every run used to cost one). A question it asked goes, and so does a summary that may tell it.
     if (card && item.status === "running" && !item.pendingQuestion && !rep.question && card.reply && reply && card.reply.messageId === reply.messageId) {
-      store.putCard({ ...card, state: "running", ask: null, answers: [], suggested: "none", contentKey: key, reply, ...(card.ask ? { summary: BACK_TO_WORK } : {}) });
+      store.putCard({ ...card, state: "running", ask: null, answers: [], suggested: "none", contentKey: key, reply, madeOf: madeOf(latest), ...(card.ask || card.madeOf?.held ? { summary: BACK_TO_WORK } : {}) });
       this.invalidateOpener();
       return;
     }
@@ -748,7 +949,7 @@ export class Briefing {
     // say "it has just started and has no replies", told as news). Its key moves on with the first reply, question,
     // failure or change of status, which is classified as any change is.
     if (item.status === "running" && !item.pendingQuestion && !rep.reply && !rep.text.trim() && !rep.question) {
-      store.putCard({ itemId: item.id, contentKey: key, state: "running", summary: FIRST_REPLY, ask: null, answers: [], suggested: "none", classifiedAt: now.toISOString(), reply: null });
+      store.putCard({ itemId: item.id, contentKey: key, state: "running", summary: FIRST_REPLY, ask: null, answers: [], suggested: "none", classifiedAt: now.toISOString(), reply: null, madeOf: madeOf(latest) });
       this.invalidateOpener();
       return;
     }
@@ -758,9 +959,9 @@ export class Briefing {
     // asked again (T3's permission prompts all read alike: the old key would have matched, and the card kept asking
     // nothing).
     if (card?.ask && item.status === "running" && !item.pendingQuestion && !rep.question) {
-      store.putCard({ ...card, state: "running", ask: null, answers: [], suggested: "none", summary: BACK_TO_WORK, contentKey: clearedKey(card.contentKey) });
+      store.putCard({ ...card, state: "running", ask: null, answers: [], suggested: "none", summary: BACK_TO_WORK, contentKey: clearedKey(card.contentKey), madeOf: madeOf(latest) });
       this.invalidateOpener();
-    } else if (card && (previous?.held || (card.ask && (latest.held || previous?.status !== item.status)))) {
+    } else if (card && promptMoved(card, latest)) {
       // A prompt can change or close without a new reply, even at idle. Until judged again, keep the thread
       // nameable but offer none of the old card, whose summary can repeat the question as well.
       store.deleteCard(item.id);
@@ -774,8 +975,8 @@ export class Briefing {
     return latest;
   }
 
-  /** `only`: a judged check's card alone. `verify`: a full refresh joined the last pass, check what it missed. */
-  private async doRefresh(ids: string[] | undefined, force: boolean | "read", mode?: "only" | "verify") {
+  /** `only`: a judged check's card alone. `verify`: a full refresh joined the last pass, check what it missed. `resume`: see there. */
+  private async doRefresh(ids: string[] | undefined, force: boolean | "read", mode?: "only" | "verify" | "resume") {
     const { adapter, store, log } = this.deps;
     const previousPass = this.pass++;
     const only = mode === "only";
@@ -794,7 +995,7 @@ export class Briefing {
         store.deleteCard(c.itemId);
         // At zero credit a simple removal keeps the last opener (money.workerd.test.ts). A prompt that went
         // away must never be heard again, even if we can't afford a replacement.
-        this.invalidateOpener(canRun === false && !this.latest.get(c.itemId)?.held);
+        this.invalidateOpener(canRun === false && !(c.madeOf ?? this.latest.get(c.itemId))?.held);
       }
     }
     for (const id of this.latest.keys()) if (!visibleIds.has(id)) this.latest.delete(id);
@@ -804,6 +1005,7 @@ export class Briefing {
     store.forgetPurposes(new Set(items.map((i) => i.id)), now.getTime() - PROVISIONAL_MS, now.getTime());
     // What each thread was started for: a card is judged against it, so one written or set later makes it due again.
     const purposes = store.purposeLines();
+    if (mode === "resume") ids = this.unread(visible, cards, purposes);
     const wanted = new Set(ids ?? visible.map((i) => i.id));
     if (mode === "verify") {
       for (const item of visible) {
@@ -850,20 +1052,23 @@ export class Briefing {
       changed++;
       if (read || canRun === false) return;
       if (latest.pass === this.pass && latest.preview) newPreview = true;
-      const { report } = latest;
+      const report = latest.report!;
       const input = { id: item.id, title: item.title, group: item.group, status: item.status, updatedAt: item.updatedAt, report: report.text, question: report.question, purpose };
       queues[priority(item, wanted)].items.push({ input, latest });
       submit();
     };
     // Hide an older prompt before it even reaches a reader slot. On waking we have cards but no reports with
-    // which to check them. Keep other saved cards when offline, but never give the old prompt a new ID.
+    // which to check them. Keep other saved cards when offline, but never give the old prompt a new ID, nor
+    // tell a thread that asks as its card from before it asked had it.
     for (const item of toCheck) {
-      if (!cards.get(item.id)?.ask) continue;
+      const card = cards.get(item.id);
+      if (!card || (!card.ask && !card.madeOf?.held && !(mode === "resume" && item.pendingQuestion))) continue;
       const previous = this.latest.get(item.id);
       if (previous?.snapshot !== snapshot(item, purposes.get(item.id) ?? null)) {
         this.checkingQuestions.add(item.id);
       }
     }
+    const unread = new Map<string, string[]>(); // thread ids by why they couldn't be read
     await mapLimit(toCheck, this.deps.concurrency ?? 6, async (item) => {
       try {
         if (this.superseded.has(item.id)) return;
@@ -875,24 +1080,39 @@ export class Briefing {
             this.failedReads.add(item.id);
             return;
           }
-          if (previous?.pass && !this.pendingIds.has(item.id) && !this.checkingQuestions.has(item.id) && !this.failedReads.has(item.id) && previous.snapshot === snapshot(item, purpose)) {
+          if (previous?.pass && previous.report && !this.pendingIds.has(item.id) && !this.checkingQuestions.has(item.id) && !this.failedReads.has(item.id) && previous.snapshot === snapshot(item, purpose)) {
             return enqueue(item, purpose, previous);
           }
         }
         reads++;
-        const latest = await this.readReport(item, cards.get(item.id), purpose, now);
+        this.reading.add(item.id);
+        this.notify(this.reads);
+        const latest = await this.readReport(item, cards.get(item.id), purpose, now).finally(() => {
+          this.reading.delete(item.id);
+          this.notify(this.reads);
+        });
         if (latest) enqueue(item, purpose, latest);
       } catch (e) {
         this.failedReads.add(item.id);
-        log(`briefing: could not read ${item.id}: ${describe(e)}`);
+        const reason = unreadReason(item.id, e);
+        const same = unread.get(reason);
+        if (same) same.push(item.id);
+        else unread.set(reason, [item.id]);
       }
     });
+    // One line however many failed: a computer that's off fails every one of its threads, at every refresh.
+    if (unread.size) {
+      const reasons = [...unread].map(([reason, same]) => `${same.length} "${reason}" (${same.slice(0, 3).join(", ")})`);
+      log(`briefing: could not read ${[...unread.values()].flat().length}: ${reasons.join(", ")}`);
+    }
     this.startSummaries = undefined;
+    this.keepReads();
+    this.woke();
     submit(true);
     await Promise.all(batches);
     this.previewing = false;
     // The opener is only heard when a call starts: written while someone looks, from the cards as they are then.
-    if (canRun && !only && !this.superseded.size && !this.checkingQuestions.size && (this.openerStale || !this.opener)) {
+    if (canRun && !only && !this.superseded.size && (this.openerStale || !this.opener) && !this.untoldQuestion()) {
       try {
         const opener = await this.deps.writeOpener(this.view(), now);
         if (!this.superseded.size) {
@@ -979,7 +1199,7 @@ export class Briefing {
 
   /** A briefed thread's last report as of the last refresh that read it, or undefined if none has yet. */
   report(id: string): BriefReport | undefined {
-    return this.checkingQuestions.has(id) ? undefined : this.latest.get(id)?.report;
+    return this.checkingQuestions.has(id) ? undefined : this.latest.get(id)?.report ?? undefined;
   }
 
   private localReadFailed(): boolean {
@@ -994,12 +1214,17 @@ export class Briefing {
     };
   }
 
+  /** The names made from `items`, the listing they're of (`names`). */
+  private named: { items: WorkItem[]; open?: ReadonlyMap<string, string>; settled?: ReadonlyMap<string, string> } = { items: [] };
+
   /**
    * Every open top-level thread's spoken name, unique by how it sounds (`sayKey`) across all of them, briefed or not:
    * the one set of names the briefing, the tools and the heard gate all use. Settled threads are named separately.
+   * Made once per listing: a name depends on nothing else, and every change to a thread comes as a new list of new rows.
    */
-  names(settled = false): Map<string, string> {
-    return uniqueHandles(this.items
+  names(settled = false): ReadonlyMap<string, string> {
+    if (this.named.items !== this.items) this.named = { items: this.items };
+    return this.named[settled ? "settled" : "open"] ??= uniqueHandles(this.items
       .filter((i) => i.parentId === null && i.settled === settled)
       .map((i) => ({ id: i.id, handle: spokenTitle(i.title), group: i.group, title: i.title })));
   }
@@ -1056,8 +1281,8 @@ export class Briefing {
       .filter((i) => i.parentId === null && !i.settled && i.snoozedUntil)
       .map((i) => ({ id: i.id, title: i.title, group: i.group, until: i.snoozedUntil!, starred: stars.has(i.id) }));
     // An opener written before the cards last changed without a model (a thread at work again, one gone) may say what
-    // they no longer do: none until the next summary writes it again.
-    return { cards, clutter, clutterTotal: clutter.reduce((s, g) => s + g.count, 0), snoozed, opener: this.checkingQuestions.size ? "" : this.opener, updatedAt: this.updatedAt, readFailures: this.failedReads.size };
+    // they no longer do: none until the next summary writes it again. Nor one that leaves out a question.
+    return { cards, clutter, clutterTotal: clutter.reduce((s, g) => s + g.count, 0), snoozed, opener: this.untoldQuestion() ? "" : this.opener, updatedAt: this.updatedAt, readFailures: this.failedReads.size };
   }
 
   /** Every live item, as of the last refresh. */

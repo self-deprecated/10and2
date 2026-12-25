@@ -3,6 +3,7 @@
 // (DPAPI, through Windows PowerShell), or plain where PowerShell can't (Constrained Language Mode), as the profile's own
 // permissions keep it to the user. The secret goes to those tools on stdin, never on a command line another user could
 // read, and it's never printed or logged.
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, win32 } from "node:path";
@@ -108,6 +109,21 @@ export class Credentials {
   private get osStore(): Store | null {
     if (this.env.TENANDTWO_CREDENTIAL_STORE === "file") return null;
     return this.platform === "darwin" ? "keychain" : this.platform === "linux" ? "libsecret" : this.platform === "win32" ? "dpapi" : null;
+  }
+
+  /** Exercise the mandatory store before asking anyone to approve a new device. A separate
+   * account keeps the probe away from a real key, even when two setups overlap. */
+  async preflight(): Promise<void> {
+    if (!this.requiresEncryption) return;
+    const probe = randomUUID();
+    if (this.osStore === "dpapi") {
+      if (!await this.dpapi("Protect", Buffer.from(probe).toString("base64"))) throw new Error(NO_PLAINTEXT);
+      return;
+    }
+    if (!this.osStore) throw new Error(NO_PLAINTEXT);
+    const account = `https://${probe}.invalid`;
+    try { await this.save(account, probe); }
+    finally { await this.delete(account); }
   }
 
   /** Saves the credential for a brain origin, in the OS store if it takes it, else the private file. */

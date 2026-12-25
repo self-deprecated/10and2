@@ -293,7 +293,7 @@ test("the brain's origin and link URL come from each other", () => {
 test("login services run what they're given with setup's PATH, and don't restart a revoked connector", () => {
   const l = { program: ["/usr/bin/node", "/opt/10and2 app/dist/10and2.js"], path: "/usr/local/bin:/usr/bin" };
   const unit = systemdUnit(l);
-  assert.match(unit, /^ExecStart=\/usr\/bin\/node "\/opt\/10and2 app\/dist\/10and2.js" run --wait-for-credential$/m);
+  assert.match(unit, /^ExecStart=\/usr\/bin\/node "\/opt\/10and2 app\/dist\/10and2.js" run --wait-for-credential --service-name=10and2$/m);
   assert.match(unit, /^Environment=PATH=\/usr\/local\/bin:\/usr\/bin$/m);
   assert.match(unit, /^RestartPreventExitStatus=78$/m);
   const plist = launchAgent(l, "/Users/x/Library/Logs/10and2.log");
@@ -380,6 +380,26 @@ test("fnm's per-terminal folder is written as fnm's default alias, Volta's shim 
   assert.equal(temporary(viaNpx), true);
   assert.equal(viaNpx.path, "/usr/bin");
   assert.match(new Service({ platform: "linux", env: {} }).unavailable(viaNpx) ?? "", /npm i -g 10and2/);
+  assert.match(new Service({ platform: "darwin", env: {} }).unavailable(viaNpx) ?? "", /npm i -g 10and2/);
+});
+
+test("a temporary installation asks for a persistent install before registering a laptop", async (t) => {
+  const dir = temp(t, "temporary-");
+  const bin = join(dir, "_npx", "test", "node_modules", "10and2", "bin");
+  mkdirSync(bin, { recursive: true });
+  const entry = join(bin, "10and2.mjs");
+  writeFileSync(entry, `globalThis.fetch = async () => { console.log("unexpected request"); throw Error(); };
+    await import(${JSON.stringify(new URL("../src/main.ts", import.meta.url).href)});`);
+  const child = spawn(NODE, [entry, "setup", "--yes", "--brain=https://work.example.test"], {
+    env: testEnv(dir, { PATH: bin }), stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => out += chunk);
+  const result = await new Promise((resolve) => child.on("close", resolve));
+  assert.equal(result, 1, out);
+  assert.match(out, /npm i -g 10and2/);
+  assert.match(out, /10and2 setup --brain=https:\/\/work.example.test/);
+  assert.doesNotMatch(out, /unexpected request|10and2 run/);
 });
 
 test("on Linux, lingering is turned on for a login with no desktop, said when refused, and turned off again with the last service", { skip: WINDOWS && "a systemctl found on a Unix PATH" }, async (t) => {
@@ -438,7 +458,7 @@ test("a login service whose program is gone is stale (systemd and launchd), and 
   assert.equal(linux.program(), null);
   assert.equal(linux.missing(), null, "nothing installed isn't stale");
   writeFileSync(unit, systemdUnit({ program: [real], path: "/usr/bin" }));
-  assert.deepEqual(linux.program(), [real, "run", "--wait-for-credential"], "a quoted path read back");
+  assert.deepEqual(linux.program(), [real, "run", "--wait-for-credential", "--service-name=10and2"], "a quoted path read back");
   assert.equal(linux.missing(), null);
   writeFileSync(unit, systemdUnit({ program: ["/home/u/.nvm/versions/node/v24.22.1/bin/10and2"], path: "/usr/bin" }));
   assert.equal(linux.missing(), "/home/u/.nvm/versions/node/v24.22.1/bin/10and2");
@@ -447,7 +467,7 @@ test("a login service whose program is gone is stale (systemd and launchd), and 
   const plist = join(home, "Library/LaunchAgents/com.selfdeprecated.10and2.plist");
   // Quartz, 20 November: the Node it ran was still there, the script gone.
   writeFileSync(plist, launchAgent({ program: [real, "/nix/store/gone-10and2-0.2.0/lib/10and2/10and2.js"], path: "/usr/bin" }, "/l"));
-  assert.deepEqual(mac.program(), [real, "/nix/store/gone-10and2-0.2.0/lib/10and2/10and2.js", "run", "--fatal-exit=0"]);
+  assert.deepEqual(mac.program(), [real, "/nix/store/gone-10and2-0.2.0/lib/10and2/10and2.js", "run", "--fatal-exit=0", "--service-name=10and2"]);
   assert.equal(mac.missing(), "/nix/store/gone-10and2-0.2.0/lib/10and2/10and2.js");
   writeFileSync(plist, launchAgent({ program: [real], path: "/usr/bin" }, "/l"));
   assert.equal(mac.missing(), null);
@@ -482,6 +502,34 @@ test("setup refuses an address given as a word or a mistyped flag before pairing
   assert.match((await cli(["setup", "--brain=x", "--help"], env)).out, /10and2 setup/, "help still wins");
 });
 
+test("approved hosted setup without systemd succeeds and explains how to connect from a terminal", { skip: process.platform !== "linux" }, async (t) => {
+  const dir = temp(t, "setup-no-systemd-");
+  fakeCommand(dir, "t3", "1.0");
+  const env = testEnv(dir, { PATH: dir, XDG_CONFIG_HOME: join(dir, ".config"), TENANDTWO_SYSTEMD_DIR: join(dir, "absent"), TENANDTWO_CREDENTIAL_STORE: "file" });
+  const origin = "https://10and2.selfdep.com";
+  const before = `
+    globalThis.fetch = async (url) => {
+      if (url === "${origin}/connector/pair") return Response.json({ deviceCode: "d", userCode: "ABCD-EFGH", verificationUrl: "${origin}/connect", interval: 1 });
+      if (url === "${origin}/connector/pair/poll") return Response.json({ status: "approved", credential: "${credential}" });
+      if (url === "${origin}/connector/me") return Response.json({ email: "jo@example.test" });
+      throw new Error("unexpected request");
+    };
+  `;
+  const setup = await cli(["setup", "--yes"], env, before);
+  assert.equal(setup.status, 0, setup.out);
+  assert.match(setup.out, /Approved/);
+  assert.match(setup.out, /doesn't run systemd/);
+  assert.match(setup.out, /10and2 run/);
+  assert.doesNotMatch(setup.out, /10and2 autostart on/);
+  assert.match(setup.out, /10and2 check/);
+  const status = await cli(["status"], env, before);
+  assert.match(status.out, /10and2 check/);
+  assert.match(status.out, /10and2 run/);
+  assert.doesNotMatch(status.out, /10and2 autostart on/);
+  assert.equal((await new Credentials({ env }).load(origin))?.secret, credential);
+  assert.ok(!existsSync(join(dir, ".config", "systemd", "user", "10and2.service")));
+});
+
 test("setup pairs in the browser, keeps the credential private, writes a policy; status and whoami show it; revoke undoes it", async (t) => {
   const dir = temp(t, "setup-");
   const bin = join(dir, "bin");
@@ -512,6 +560,7 @@ test("setup pairs in the browser, keeps the credential private, writes a policy;
 
   const setup = await cli(["setup", `--brain=${origin}`, "--name=testbox", "--no-autostart"], env);
   assert.equal(setup.status, 0, setup.out);
+  assert.doesNotMatch(setup.out, /10and2 check/, "an organization can pair directly without a managed file");
   assert.match(setup.out, /ABCD-EFGH/);
   // Saving it can take seconds (Windows' PowerShell): said while it does, then where it is.
   assert.match(setup.out, /Saving its key\n.*Approved · its key is in/);
@@ -521,7 +570,7 @@ test("setup pairs in the browser, keeps the credential private, writes a policy;
   assertPrivate(creds);
   assert.equal(JSON.parse(readFileSync(creds, "utf8"))[origin], credential);
   const policy = JSON.parse(readFileSync(join(dir, "config", "10and2", "connector.json"), "utf8"));
-  assert.deepEqual(policy, { brain: `${origin.replace("http", "ws")}/connector`, projects: "*", actions: ["follow_up", "settle", "snooze", "archive", "start_work"], steer: true, answer: true, maxRuntimeMode: "full-access", agents: { claude: false, codex: false, pi: false, opencode: false, gemini: false, copilot: false, cursor: false, t3: true }, worktreeBase: "main" });
+  assert.deepEqual(policy, { brain: `${origin.replace("http", "ws")}/connector`, projects: "*", actions: ["follow_up", "settle", "snooze", "archive", "start_work"], steer: true, answer: true, maxRuntimeMode: "full-access", agents: { claude: false, codex: false, pi: false, opencode: false, gemini: false, copilot: false, cursor: false, antigravity: false, vscode: false, t3: true }, worktreeBase: "main" });
 
   const again = await cli(["setup", "--no-autostart"], env);
   assert.equal(again.status, 0);
@@ -531,6 +580,7 @@ test("setup pairs in the browser, keeps the credential private, writes a policy;
 
   const status = await cli(["status"], env);
   assert.match(status.out, /Not running/);
+  assert.doesNotMatch(status.out, /10and2 check/);
   assert.match(status.out, /Sees +every project in T3 Code/);
   assert.match(status.out, /T3 Code +on +follow up · steer · answer · start · tidy/);
   assert.match(status.out, /Claude Code +off/);

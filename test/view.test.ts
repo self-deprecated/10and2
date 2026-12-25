@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encodeRead, Sent, type View } from "../src/view.ts";
-import { WORK_URI } from "../src/protocol.ts";
+import { encodeRead, listed, newest, Sent, type View } from "../src/view.ts";
+import { MAX_FRAME, WORK_URI } from "../src/protocol.ts";
 import { redactOutbound } from "../src/redact.ts";
 import { item } from "./fakes.ts";
 import { createHash } from "node:crypto";
@@ -36,6 +36,59 @@ test("the brain is told to read when something it diffs on changed, not for upda
   assert.equal(sent.changed(view(undefined, { refusals: { a: { follow_up: "busy" } } })).any, true);
   assert.equal(sent.changed(view(undefined, { ceiling: "full-access" })).any, true);
   assert.deepEqual(sent.changed(view([{ ...item("a"), pendingQuestion: true, questionId: "q" }, item("b")])), { any: true, urgent: true });
+});
+
+test("a project's activeAt alone is news once it's 10 minutes from what was last sent, and every read carries the current one", () => {
+  const at = (seconds: number) => new Date(Date.UTC(2026, 11, 1, 12, 0, seconds)).toISOString();
+  const models = [{ id: "m", name: "Model", provider: "P" }];
+  const working = (seconds: number, over: Partial<View["items"][number]> = {}, place: Partial<View["places"][number]> = {}) =>
+    view([{ ...item("a"), status: "running", updatedAt: at(seconds), ...over }, item("b")], { places: [{ id: "p", name: "P", activeAt: at(seconds), models, ...place }] });
+  const quiet = { any: false, urgent: false }, news = { any: true, urgent: false };
+  const sent = new Sent();
+  sent.read(working(0), null);
+  // Checks that send nothing don't move the point it's measured from.
+  for (let s = 30; s < 600; s += 30) assert.deepEqual(sent.changed(working(s)), quiet, `${s} s`);
+  assert.deepEqual(sent.changed(working(600)), news);
+  const capped = sent.read(working(600), sent.rev);
+  assert.equal(capped.places[0]!.activeAt, at(600));
+  assert.deepEqual(capped.items.map((i) => i.updatedAt), [at(600)], "the running thread's own time comes with it");
+  assert.deepEqual(sent.changed(working(630)), quiet);
+
+  // Anything else is still news at once, however little activeAt moved, and its read has the current time.
+  const others: [string, View, typeof news][] = [
+    ["a reply", working(630, { lastRunAt: at(630) }), news],
+    ["a question", working(630, { pendingQuestion: true, questionId: "q" }), { any: true, urgent: true }],
+    ["a model", working(630, {}, { models: [{ ...models[0]!, name: "Renamed" }] }), news],
+    ["a project's name", working(630, {}, { name: "Q" }), news],
+    ["no activity left", working(630, {}, { activeAt: null }), news],
+  ];
+  for (const [what, next, expected] of others) {
+    const link = new Sent();
+    link.read(working(600), null);
+    assert.deepEqual(link.changed(next), expected, what);
+    assert.equal(link.read(next, link.rev).places[0]!.activeAt, next.places[0]!.activeAt, what);
+  }
+  sent.touch(["b"]);
+  assert.deepEqual(sent.changed(working(630)), news, "a reply that changed no listed field");
+  assert.equal(sent.read(working(630), sent.rev).places[0]!.activeAt, at(630));
+  assert.deepEqual(sent.changed(working(1200)), quiet, "counted from the last read, whatever it was for");
+  assert.deepEqual(sent.changed(working(1230)), news);
+  // The first activity in a project that had none.
+  const idle = new Sent();
+  idle.read(working(0, {}, { activeAt: null }), null);
+  assert.deepEqual(idle.changed(working(0)), news);
+});
+
+test("a change to agent calls alone travels with an empty delta even when signal tools are off", () => {
+  const sent = new Sent();
+  for (const reach of ["call", "ask", "notify", "off", undefined] as const) {
+    const snapshot = view([], { reach });
+    assert.deepEqual(sent.changed(snapshot), { any: true, urgent: false });
+    const read = sent.read(snapshot, sent.rev);
+    assert.equal(JSON.parse(encodeRead(read)).reach, reach);
+    assert.deepEqual(read.items, []);
+    assert.equal(sent.changed(snapshot).any, false);
+  }
 });
 
 test("membership changes travel as quiet deltas unless the same thread also has news", () => {
@@ -77,6 +130,32 @@ test("repeated group names travel once per message without changing the saved ro
   assert.deepEqual(delta.groupOnly, ["b", "d"]);
 });
 
+const frameBytes = (text: string) => Buffer.byteLength(JSON.stringify({
+  jsonrpc: "2.0", id: 3, result: { contents: [{ uri: WORK_URI, mimeType: "application/json", text }] },
+}));
+
+test("a large reconnect fits the JSON-RPC envelope without dropping threads or known typing times", () => {
+  const at = "2026-10-16T08:00:00Z";
+  const times = [{ at, desk: null }, { at: null, desk: at }, { at, desk: at }];
+  const rows = Array.from({ length: 14_100 }, (_, k) => item(String(k), {
+    typed: times[k] ?? { at: null, desk: null },
+  }));
+  const read = new Sent().read(view(rows), null);
+  // Fill the frame to just over the cap with the old encoding. Its inner JSON alone fits.
+  const spare = MAX_FRAME - frameBytes(JSON.stringify(read));
+  rows[0]!.title += "x".repeat(spare + 1);
+  const before = JSON.stringify(read);
+  assert.ok(Buffer.byteLength(before) < MAX_FRAME);
+  assert.ok(frameBytes(before) > MAX_FRAME);
+  const encoded = encodeRead(read);
+  assert.ok(frameBytes(encoded) < MAX_FRAME - 500_000);
+  const wire = JSON.parse(encoded);
+  assert.deepEqual(wire.items.map((row: { id: string }) => row.id), rows.map((row) => row.id));
+  assert.deepEqual(wire.items.slice(0, 3).map((row: { typed: unknown }) => row.typed), times);
+  assert.equal(wire.items.at(-1).typed, undefined);
+  assert.equal(JSON.stringify(read), before);
+});
+
 test("the encoded response saves space without changing group references, schedule guards or saved rows", () => {
   const blank = { lastRunAt: null, questionId: null, visitedAt: null, wroteAt: null, createdAt: null };
   const threadGroup = { id: "shared", name: "Launch" };
@@ -84,12 +163,9 @@ test("the encoded response saves space without changing group references, schedu
   const snapshot = view(rows, { schedules: [{ id: "s", state: "waiting", after: { lastRunAt: null, questionId: null } }] });
   const sent = new Sent();
   const read = sent.read(snapshot, null);
-  const bytes = (text: string) => Buffer.byteLength(JSON.stringify({
-    jsonrpc: "2.0", id: 3, result: { contents: [{ uri: WORK_URI, mimeType: "application/json", text }] },
-  }));
   const before = JSON.stringify(read);
   const encoded = encodeRead(read);
-  assert.ok(bytes(before) - bytes(encoded) > 80 * rows.length);
+  assert.ok(frameBytes(before) - frameBytes(encoded) > 80 * rows.length);
   assert.deepEqual(JSON.parse(encoded), { ...read, items: [item("a", { threadGroup }), { ...item("b"), threadGroupFrom: 0 }] });
   assert.equal(JSON.stringify(read), before);
   assert.deepEqual(sent.read(structuredClone(snapshot), sent.rev).items, []);
@@ -252,4 +328,81 @@ test("the setup hint follows folder restrictions, including a settings-only delt
   assert.equal(open.full, false);
   assert.equal(open.limitedProjects, undefined);
   assert.equal(sent.read(limited, open.rev).limitedProjects, true);
+});
+
+test("settled subagents aren't listed, except above one that's still open", () => {
+  const rows = [item("top"), item("done", { settled: true }), item("sub", { parentId: "top" }),
+    item("over", { parentId: "top", settled: true }), item("mid", { parentId: "top", settled: true }), item("low", { parentId: "mid", settled: true }),
+    item("busy", { parentId: "low", status: "running" }), item("orphan", { parentId: "gone", settled: true })];
+  assert.deepEqual(listed(rows, "all").items.map((i) => i.id), ["top", "done", "sub", "mid", "low", "busy"]);
+  assert.equal(listed(rows, "all").left, 0, "a settled subagent isn't counted as left out");
+  const frozen = Object.freeze(rows) as ReturnType<typeof item>[];
+  assert.equal(listed(frozen).items, listed(frozen).items);
+  // One that settles is taken off the brain's list.
+  const sent = new Sent();
+  sent.read(view(listed([item("top"), item("sub", { parentId: "top" })]).items), null);
+  const after = view(listed([item("top"), item("sub", { parentId: "top", settled: true })]).items);
+  assert.equal(sent.changed(after).any, true);
+  assert.deepEqual(sent.read(after, sent.rev).removed, ["sub"]);
+});
+
+test("a first view of 13,400 settled subagents and 1,200 other threads fits with room to spare", () => {
+  const long = { title: "Review the plan again, with the changes from the last round".repeat(4), updatedAt: "2026-12-24T02:09:12.706Z", createdAt: "2026-12-24T02:09:12.706Z", lastRunAt: "2026-12-24T02:09:12.706Z" };
+  const rows = Array.from({ length: 14_600 }, (_, k) => item(`thread-${k}`, { ...long, ...(k < 1_200 ? {} : { parentId: `thread-${k % 1_200}`, settled: true }) }));
+  assert.ok(frameBytes(encodeRead(new Sent().read(view(rows), null))) > MAX_FRAME / 2);
+  assert.ok(frameBytes(encodeRead(new Sent().read(view(listed(rows).items), null))) < MAX_FRAME / 8);
+});
+
+const DAY = 24 * 3600_000, NOW = Date.parse("2026-12-24T12:00:00Z");
+const ago = (days: number) => new Date(NOW - days * DAY).toISOString();
+/** A thread settled long ago with nothing since, but for `over`. */
+const old = (id: string, over: Partial<ReturnType<typeof item>> = {}) =>
+  item(id, { settled: true, createdAt: ago(100), updatedAt: ago(60), lastRunAt: ago(60), wroteAt: ago(60), visitedAt: ago(60), settledAt: ago(60), ...over });
+
+test("an open thread is always listed; a settled one while anything happened in it lately, never by when it was made", () => {
+  const rows = [
+    item("open", { settled: false, createdAt: ago(300), updatedAt: ago(200), lastRunAt: ago(200) }),
+    old("quiet"), old("made today", { createdAt: ago(0) }),
+    old("replied", { lastRunAt: ago(13) }), old("wrote", { wroteAt: ago(1) }), old("typed", { typed: { at: ago(2), desk: null } }),
+    old("opened", { visitedAt: ago(3) }), old("just settled", { settledAt: ago(0) }),
+  ];
+  const now = listed(rows, 14, NOW);
+  assert.deepEqual(now.items.map((i) => i.id), ["open", "replied", "wrote", "typed", "opened", "just settled"]);
+  assert.equal(now.left, 2);
+  assert.deepEqual(listed(rows, 2, NOW).items.map((i) => i.id), ["open", "wrote", "just settled"]);
+  assert.equal(listed(rows, "all", NOW).items.length, rows.length);
+});
+
+test("a settled thread leaves the list when its days are up, with nothing else changing, and a message brings it back", () => {
+  const rows = Object.freeze([item("open"), Object.freeze(old("a", { wroteAt: ago(13) }))]) as ReturnType<typeof item>[];
+  const first = listed(rows, 14, NOW);
+  assert.equal(listed(rows, 14, NOW + DAY - 1).items, first.items, "the same list until then, so a quiet check costs nothing");
+  const later = listed(rows, 14, NOW + DAY);
+  assert.deepEqual(later.items.map((i) => i.id), ["open"]);
+  assert.equal(later.left, 1);
+  const sent = new Sent();
+  sent.read(view(first.items), null);
+  assert.equal(sent.changed(view(later.items)).any, true);
+  assert.deepEqual(sent.read(view(later.items), sent.rev).removed, ["a"]);
+  const back = listed([rows[0]!, { ...rows[1]!, wroteAt: new Date(NOW + DAY).toISOString() }], 14, NOW + DAY);
+  assert.deepEqual(sent.read(view(back.items), sent.rev).items.map((i) => i.id), ["a"]);
+});
+
+test("a list cut to fit keeps open threads first, then the latest, in their order, and counts what it dropped", () => {
+  const rows = [old("s1", { lastRunAt: ago(5) }), item("o1", { updatedAt: ago(90) }), old("s2", { lastRunAt: ago(1) }), item("o2", { updatedAt: ago(80) }), item("sub", { parentId: "o2", updatedAt: ago(99) })];
+  assert.deepEqual(newest({ items: rows, left: 4 }, 4), { items: [rows[1], rows[2], rows[3], rows[4]], left: 5 });
+  assert.deepEqual(newest({ items: rows, left: 4 }, 1), { items: [rows[3]], left: 7 }, "the subagent isn't counted");
+  assert.equal(newest({ items: rows, left: 0 }, 5).items, rows);
+});
+
+test("when it was settled stays on the computer; what's left out is told, and a change in it is news", () => {
+  const sent = new Sent();
+  const read = JSON.parse(encodeRead(sent.read(view([old("a")], { older: { days: 14, left: 3 } }), null)));
+  assert.deepEqual(read.older, { days: 14, left: 3 });
+  assert.ok(!("settledAt" in read.items[0]));
+  assert.equal(sent.changed(view(undefined, { older: { days: 14, left: 3 } })).any, true);
+  const same = new Sent(), v = view(undefined, { older: { days: 14, left: 3 } });
+  same.read(v, null);
+  assert.equal(same.changed(v).any, false);
+  assert.equal(same.changed({ ...v, older: { days: 14, left: 4 } }).any, true);
 });

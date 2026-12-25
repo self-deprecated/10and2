@@ -9,7 +9,7 @@
 // transaction as the Ledger's record of its dispatch, and only if it's still `waiting` (`Ledger.execute`'s `claim`).
 import { createHash } from "node:crypto";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { replyPromptOf, type Action, type Receipt, type WorkItem } from "./contract.ts";
+import { isQuestionId, replyPromptOf, type Action, type Receipt, type WorkItem } from "./contract.ts";
 import { actionHash, type Ledger } from "./ledger.ts";
 import type { How, Local } from "./local.ts";
 import { ORG_REFUSAL, allows, ceilingRefusal, rulesOf, withinCeiling, type Policy } from "./policy.ts";
@@ -164,7 +164,7 @@ export function parseSchedule(e: unknown): { id: string; schedule?: Schedule; re
   if ("at" in when && Date.parse(when.at) > Date.parse(e.until)) return invalid("It's due after its own end.");
   const g = e.guard;
   if (!isObject(g) || !only(g, ["agreedAt", "running", "lastRunAt", "questionId"]) || !iso(g.agreedAt) || typeof g.running !== "boolean" || !isoOrNull(g.lastRunAt)
-    || !(g.questionId === null || (text(g.questionId) && g.questionId.length <= 200))) return invalid("What the thread was like at the yes isn't valid.");
+    || !(g.questionId === null || isQuestionId(g.questionId))) return invalid("What the thread was like at the yes isn't valid.");
   if (!text(e.said) || e.said.length > 1000) return invalid("A schedule needs its sentence.");
   if (typeof e.zone !== "string" || e.zone.length > 64) return invalid("A schedule needs the phone's zone.");
   return { id, schedule: { v: 1, id, action, when, until: e.until, guard: { agreedAt: g.agreedAt, running: g.running, lastRunAt: g.lastRunAt, questionId: g.questionId }, said: e.said, zone: e.zone } };
@@ -393,6 +393,7 @@ export class Schedules {
     this.beat();
     if (this.ticking) { this.again = true; return; }
     if (!this.timer && this.empty()) return;
+    const startedAt = this.now();
     this.ticking = true;
     try {
       do {
@@ -406,7 +407,7 @@ export class Schedules {
       } while (this.again);
     } finally {
       this.ticking = false;
-      this.plan();
+      this.plan(startedAt);
     }
   }
 
@@ -678,18 +679,21 @@ export class Schedules {
     this.unwatch?.(); this.unwatch = null;
   }
   /** The next look: the soonest time a waiting one is due, at most a tick away. */
-  private plan() {
+  private plan(startedAt: number) {
     if (!this.beats) return;
     const now = this.now();
+    // A row checked just before its deadline can become due while we await another row or rearm.
+    // Give that deadline one more look. Rows already due at the start still wait for a change or heartbeat.
+    const since = Math.min(startedAt, now);
     const next = this.rows("device = ? AND v = 1 AND state = 'waiting'", this.opts.device).map((r) => {
       const s = JSON.parse(r.body) as Schedule;
       return "at" in s.when ? Date.parse(s.when.at) : s.when.notBefore ? Date.parse(s.when.notBefore) : Infinity;
-    }).filter((t) => t > now).reduce((a, b) => Math.min(a, b), Infinity);
+    }).filter((t) => t > since).reduce((a, b) => Math.min(a, b), Infinity);
     // The heartbeat already covers the next 15 seconds. Only an earlier deadline needs a timer.
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (next - now >= TICK_MS) return;
-    this.timer = setTimeout(() => { this.timer = null; void this.tick(); }, next - now);
+    this.timer = setTimeout(() => { this.timer = null; void this.tick(); }, Math.max(1, next - now));
     this.timer.unref?.();
   }
 }

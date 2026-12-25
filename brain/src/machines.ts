@@ -1,7 +1,7 @@
 // Threads on several machines as one work system. The brain's own machine keeps its ids; another machine's are
 // "<machine>|<id>", and their group says where they are ("expo, on Quartz"), so names and commands go to the right
 // machine. A machine that hasn't answered yet (asleep, offline) contributes nothing rather than holding everyone up.
-import type { Action, Adapter, DocumentText, FirstAsk, LaterLink, PastReply, Place, Receipt, Report, SignalLink, UsageQuery, UsageSnapshot, WorkItem } from "./adapter.ts";
+import type { Action, Adapter, DocSummary, DocumentText, FirstAsk, LaterLink, ListedThreads, PastReply, Place, Receipt, Report, SignalLink, UsageQuery, UsageSnapshot, WorkItem } from "./adapter.ts";
 import { describe } from "./util.ts";
 
 /** A machine's own adapter, when it can be handed sends and starts for later (connector-client.ts `RemoteAdapter`). */
@@ -15,7 +15,7 @@ type Later = {
 export type Machine = {
   /** Its configured machine name, which is also how it's said: "on Quartz". */
   name: string;
-  adapter: Adapter & { readonly isLoaded?: boolean; orgRefusal?(action: Action): string | null } & Partial<Later>;
+  adapter: Adapter & { readonly isLoaded?: boolean; orgRefusal?(action: Action): string | null; threadsListed?(): ListedThreads | undefined } & Partial<Later>;
   /** The brain's own machine: its ids are kept as they are, and its failures are the brain's failures. */
   local?: boolean;
   /** How it's said when it isn't its name: the brain's own machine, by its host name ("Lattice"). */
@@ -23,6 +23,11 @@ export type Machine = {
 };
 
 const SEP = "|";
+/** Which threads a computer lists, for the phone; nothing from one that doesn't say (an older connector). */
+export const listedBy = (m: Machine): { threads?: ListedThreads } => {
+  const threads = m.adapter.threadsListed?.();
+  return threads ? { threads } : {};
+};
 const spoken = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 export class Machines implements Adapter {
@@ -42,6 +47,15 @@ export class Machines implements Adapter {
       return this.route(itemId).m.adapter.actions;
     } catch {
       return [];
+    }
+  }
+
+  orgRefusalFor(target: string, kind: Action["kind"]): string | null {
+    try {
+      const { m, id } = this.route(target);
+      return m.adapter.orgRefusalFor?.(id, kind) ?? null;
+    } catch {
+      return null;
     }
   }
 
@@ -83,8 +97,8 @@ export class Machines implements Adapter {
     return this.route(itemId).m.local === true;
   }
 
-  connectionStatus(): { name: string; connected: boolean }[] {
-    return this.machines.map((m) => ({ name: m.name, connected: m.adapter.connected() }));
+  connectionStatus(): { name: string; connected: boolean; threads?: ListedThreads }[] {
+    return this.machines.map((m) => ({ name: m.name, connected: m.adapter.connected(), ...listedBy(m) }));
   }
 
   async list(): Promise<WorkItem[]> {
@@ -127,6 +141,10 @@ export class Machines implements Adapter {
   async readDocument(id: string, docId: string): Promise<DocumentText | null> {
     const r = this.route(id);
     return r.m.adapter.readDocument?.(r.id, docId) ?? null;
+  }
+  async findDocuments(id: string, query: string): Promise<DocSummary[] | null> {
+    const r = this.route(id);
+    return r.m.adapter.findDocuments?.(r.id, query) ?? null;
   }
 
   async readUsage(query: UsageQuery): Promise<UsageSnapshot[] | null> {

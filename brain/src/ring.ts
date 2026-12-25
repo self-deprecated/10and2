@@ -14,7 +14,7 @@ import { WAITING_FOR_YOU } from "./reach.ts";
 import { testsTitle } from "./receipts.ts";
 import { headOf } from "./rules.ts";
 import type { Store } from "./store.ts";
-import { describe, realClock, Stuck, type Clock, type Timer } from "./util.ts";
+import { describe, DueTimer, realClock, Stuck, type Arm, type Clock } from "./util.ts";
 import { notBeforeAt, stillWorking, type Wait, type Waits } from "./waits.ts";
 import { validZone } from "./zone.ts";
 
@@ -291,9 +291,8 @@ export class Ringer {
   private readonly asked = new Map<string, number>();
   /** Waits a call that's ending couldn't take (`route` said "later"): not looked at again before this. */
   private readonly later = new WeakMap<Wait, number>();
-  private timer: Timer | null = null;
-  /** When `timer` fires (Infinity for none). */
-  private timerAt = Infinity;
+  private readonly timer: DueTimer;
+  private readonly dueListeners = new Set<Arm>();
   private ticking: Promise<void> | null = null;
   private readonly changes = new Set<() => void>();
   /** Due times a tick left due: none wakes it again before its backoff (docs/launch/engine.md §7; util.ts `Stuck`). */
@@ -312,6 +311,7 @@ export class Ringer {
     this.log = deps.log;
     this.track = deps.track ?? (() => {});
     this.clock = deps.clock ?? realClock;
+    this.timer = new DueTimer(this.clock, () => void this.tick().catch((e) => this.log(`ring: couldn't look at what rings (${describe(e)})`)));
     this.names = deps.names ?? (() => true);
     this.stuck = new Stuck("ring", deps.log, deps.store, this.clock.now());
     deps.waits.held = (id) => this.holdingFor().includes(id);
@@ -546,8 +546,7 @@ export class Ringer {
   /** Stops its timer and rings no more: a demo world being thrown away. */
   close() {
     this.closed = true;
-    if (this.timer) this.clock.clear(this.timer);
-    this.timer = null;
+    this.timer.stop();
   }
 
   /** Signed out, or the phone turned ringing off: nothing rings until a phone registers again. */
@@ -681,6 +680,7 @@ export class Ringer {
       } catch (e) {
         this.log(`ring: couldn't tell what's due (${describe(e)})`);
       }
+      this.soon();
     }));
   }
 
@@ -780,24 +780,24 @@ export class Ringer {
     return result;
   }
 
+  /** Calls `l` now, and whenever what's due may have changed, as the engine's `onDue` does. */
+  onDue(l: Arm): () => void {
+    this.dueListeners.add(l);
+    this.soon();
+    return () => this.dueListeners.delete(l);
+  }
+
   /**
-   * Looks again once the grace has passed, while the brain is awake; the cloud's alarm covers a brain that sleeps. As
-   * the engine's timer does, it moves earlier for a wait due sooner, so one wait held to its backoff (`Stuck`) holds no
-   * other's ring; and a tick that threw still sets the next one (what it left due waits out its backoff).
+   * Looks again once the grace has passed, while the brain is awake; the cloud's alarm covers a brain that sleeps, and a
+   * far-off time once it's set for it (`DueTimer.leave`), except while a push is being tried again: its tries are counted
+   * in memory (`retried`). As the engine's timer does, it moves for a wait due sooner, so one wait held to its backoff
+   * (`Stuck`) holds no other's ring; and a tick that threw still sets the next one (what it left due waits out its backoff).
    */
   private soon() {
     if (!this.send || this.closed) return;
-    const at = this.due();
-    if (at === null || at >= this.timerAt) return;
-    if (this.timer) this.clock.clear(this.timer);
-    this.timerAt = at;
-    this.timer = this.clock.setTimeout(() => {
-      this.timer = null;
-      this.timerAt = Infinity;
-      void this.tick()
-        .catch((e) => this.log(`ring: couldn't look at what rings (${describe(e)})`))
-        .then(() => this.soon());
-    }, at - this.clock.now() + 50);
-    this.timer.unref();
+    const armed = [...this.dueListeners].map((l) => l());
+    this.timer.aim(this.due());
+    const retrying = () => this.waits.all().some((w) => this.retried.has(w) && this.ringable(w));
+    for (const alarm of armed) void alarm?.then((set) => retrying() || this.timer.leave(set));
   }
 }

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, unlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Action, Adapter, Receipt, Report, WorkItem } from "../src/contract.ts";
-import { discoverDocuments, DocumentRegistry, extractCandidates, safeReadTextFile, toSummary, windowsDevice } from "../src/documents.ts";
+import { discoverDocuments, DocumentRegistry, extractCandidates, namesFile, safeReadTextFile, toSummary, windowsDevice } from "../src/documents.ts";
 import { Local } from "../src/local.ts";
 import { parsePolicy, visible, type Policy } from "../src/policy.ts";
 import { tools } from "../src/protocol.ts";
@@ -29,6 +29,8 @@ test("policy documents defaults to off and validates allowed modes", () => {
   assert.throws(() => parsePolicy(JSON.stringify({ ...base, documents: "everything" })), /documents must be one of/);
   assert.ok(!tools(["follow_up"], false, false, false).some((t) => t.name === "read_document"));
   assert.ok(tools(["follow_up"], false, false, true).some((t) => t.name === "read_document"));
+  assert.ok(!tools(["follow_up"], false, false, false).some((t) => t.name === "find_documents"));
+  assert.ok(tools(["follow_up"], false, false, true).some((t) => t.name === "find_documents"));
 });
 
 test("discoverDocuments handles project docs, worktree visibility inheritance, agent plan folders, and ignores code/fences/web URLs", async (t) => {
@@ -393,4 +395,98 @@ test("extractCandidates strips code fences and anchors", () => {
   const cands = extractCandidates("See [plan](docs/plan.md#open) and `notes/a.txt:12`.\n```md\n[fake](docs/fake.md)\n```");
   assert.deepEqual(cands.map((c) => c.normalized), ["docs/plan.md", "notes/a.txt"]);
   assert.equal(typeof toSummary, "function");
+});
+
+/** A thread in no project (its own folder is empty) that made a repository elsewhere, as on 24 December. */
+function ownRepository(t: { after: (f: () => void) => void }) {
+  const home = realpathSync(temp(t, "docs-repo-"));
+  const scratch = join(home, ".t3", "scratch", "new-game");
+  const repo = join(home, "projects", "game");
+  for (const d of [scratch, join(repo, ".git"), join(repo, "docs"), join(repo, "crates", "ui"), join(repo, "target", "doc"), join(repo, "node_modules", "x"), join(repo, ".private")]) mkdirSync(d, { recursive: true });
+  for (const f of ["docs/MECHANICS.md", "docs/DESIGN.md", "docs/design-tokens.md", "README.md", "crates/ui/README.md", "target/doc/mechanics.md", "node_modules/x/mechanics.md", ".private/mechanics.md", "docs/secrets.md"]) writeFileSync(join(repo, f), prose(f));
+  const find = (replyText: string, query?: string, over: object = {}) => discoverDocuments({
+    threadId: "t1", replyText, ctx: { agent: "t3", cwd: scratch, projectRoot: scratch }, access: "project",
+    visibleProject: () => true, repositories: "*", privacyCheck: async () => null, home, ...(query === undefined ? {} : { query }), ...over,
+  });
+  return { home, scratch, repo, find };
+}
+
+test("a file a reply links in a repository of its own is read, where the policy shows that folder", async (t) => {
+  const { home, repo, find } = ownRepository(t);
+  const link = `[MECHANICS.md](${join(repo, "docs", "MECHANICS.md")})`;
+  const docs = await find(link);
+  assert.deepEqual(docs.map((d) => [d.name, d.offer]), [["MECHANICS.md", "primary"]]);
+  const registry = new DocumentRegistry(async () => null);
+  registry.register("t1", docs);
+  assert.match((await registry.read("t1", docs[0]!.id, "project")).text, /MECHANICS/);
+  // Not in a folder the policy lists, or not one it shows: not read, and never touched to find out.
+  const touched: string[] = [];
+  const watch = { privacyCheck: async (d: string) => { touched.push(d); return null; } };
+  assert.deepEqual(await find(link, undefined, { repositories: [join(home, "other")], ...watch }), []);
+  assert.deepEqual(touched, []);
+  assert.deepEqual(await find(link, undefined, { visibleProject: (f: string) => !f.startsWith(repo) }), []);
+});
+
+test("security: only a repository below the home folder is opened by a link, never a loose file, the home folder itself, a hidden folder or one behind a link out", async (t) => {
+  const { home, repo, find } = ownRepository(t);
+  const out = realpathSync(temp(t, "docs-out-"));
+  const loose = join(home, "notes"), hidden = join(home, ".password-store"), outside = join(out, "repo");
+  for (const d of [loose, join(hidden, ".git"), join(outside, ".git")]) mkdirSync(d, { recursive: true });
+  for (const d of [loose, hidden, outside]) writeFileSync(join(d, "a.md"), prose("A"));
+  const links = [loose, hidden, outside].map((d) => `[a](${join(d, "a.md")})`);
+  if (!WINDOWS) { symlinkSync(outside, join(home, "projects", "way-out")); links.push(`[a](${join(home, "projects", "way-out", "a.md")})`); }
+  for (const l of [...links, `[s](${join(repo, "docs", "secrets.md")})`, `[p](${join(repo, ".private", "mechanics.md")})`]) assert.deepEqual(await find(l), [], l);
+  // A dotfiles repository in the home folder doesn't open all of it.
+  mkdirSync(join(home, ".git"));
+  assert.deepEqual(await find(links[0]!), []);
+  assert.deepEqual(await find(`It's in \`${loose}\`.`, "a"), []);
+});
+
+test("a file is found by the name said for it, in the thread's workspace and the repositories its replies speak of", async (t) => {
+  const { scratch, repo, find } = ownRepository(t);
+  const names = async (replies: string, query: string, over = {}) => (await find(replies, query, over)).map((d) => d.name);
+  // The latest reply needn't link it: the folder it says the work is in will do. Built, installed and hidden copies aren't it.
+  const speaks = `It's in \`${repo}\`, committed locally.`;
+  for (const q of ["the mechanics file", "MECHANICS.md", "docs/mechanics", "mechanic", "game mechanics"]) assert.deepEqual(await names(speaks, q), ["MECHANICS.md"], q);
+  assert.deepEqual(await names(speaks, "the design doc"), ["DESIGN.md"], "its whole name beats a longer one");
+  assert.deepEqual(await names(speaks, "read me"), ["README.md"]);
+  const [top] = await find(speaks, "readme"), [ui] = await find(speaks, "the readme in ui");
+  assert.equal(top!.canonicalPath, join(repo, "README.md"), "the nearest of one name");
+  assert.equal(ui!.canonicalPath, join(repo, "crates", "ui", "README.md"));
+  for (const q of ["the file", "docs", "secrets", "budget"]) assert.deepEqual(await names(speaks, q), [], q);
+  // With no repository spoken of, only its own folder.
+  assert.deepEqual(await names("Done.", "mechanics"), []);
+  writeFileSync(join(scratch, "mechanics.txt"), prose("Own"));
+  assert.deepEqual(await names("Done.", "mechanics"), ["mechanics.txt"]);
+  assert.deepEqual(await names(speaks, "mechanics", { access: "off" }), []);
+});
+
+test("namesFile: a whole name, part of one, or a folder's alone", () => {
+  assert.equal(namesFile("the game design document", "docs/GameDesign.md"), 2);
+  assert.equal(namesFile("rollout", "docs/2026-rollout-plan.md"), 1);
+  assert.equal(namesFile("docs", "docs/plan.md"), 0);
+  assert.equal(namesFile("ui", "ui/plan.md"), 0);
+  assert.equal(namesFile("", "docs/plan.md"), 0);
+});
+
+test("Local finds a document an earlier reply links, reads it, and sends no path", async (t) => {
+  const dir = temp(t, "local-find-");
+  const proj = join(dir, "app");
+  mkdirSync(join(proj, "docs"), { recursive: true });
+  writeFileSync(join(proj, "docs", "MECHANICS.md"), prose("Mechanics"));
+  const adapter: Adapter & { docContext(id: string): { agent: "claude"; cwd: string; projectRoot: string } } = {
+    name: "claude", actions: [], connected: () => true, list: async () => [],
+    report: async () => ({ text: "All done.", question: null }),
+    replies: async () => [{ runId: "r1", messageId: "m1", at: "2026-12-24T18:00:00Z", text: "See [it](docs/MECHANICS.md).", prompt: null }],
+    execute: async () => ({ ok: false, error: "no" }), watch: () => () => {}, close: async () => {},
+    docContext: () => ({ agent: "claude", cwd: proj, projectRoot: proj }),
+  };
+  const policy = (documents: string) => parsePolicy(JSON.stringify({ brain: "wss://brain.example/connector", projects: [proj], documents }));
+  const local = new Local([{ prefix: "cl", adapter }], policy("project"));
+  assert.equal((await local.report("cl:s1")).docs, undefined);
+  const found = await local.findDocuments("cl:s1", "the mechanics file");
+  assert.deepEqual(found.map((d) => d.name), ["MECHANICS.md"]);
+  assert.equal(JSON.stringify(found).includes(proj), false, "no file path crosses the wire");
+  assert.match((await local.readDocument("cl:s1", found[0]!.id)).text, /Mechanics/);
+  await assert.rejects(() => new Local([{ prefix: "cl", adapter }], policy("off")).findDocuments("cl:s1", "mechanics"), /turned off/);
 });

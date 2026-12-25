@@ -4,7 +4,7 @@
 //
 // What the brain knows of the machine (its view, rev and tools) is plain data a host can save and restore, so a
 // Durable Object that hibernates between frames picks up where it left off without asking again.
-import { readThreadGroup, titleFrom, type SetupResult, type Action, type ActionKind, type Adapter, type CliSignal, type DocumentText, type FirstAsk, type GroupCapability, type Held, type LaterLink, type LaterRules, type LaunchProfile, type CodingModel, type PastReply, type Place, type Receipt, type Report, type Schedule, type SetAnswer, type SignalAck, type SignalAnswer, type SignalLink, type UsageQuery, type UsageSnapshot, type WirePlace, type WorkItem } from "./adapter.ts";
+import { type ListedThreads, type Older, readThreadGroup, REACH_MODES, type ReachAccess, titleFrom, type SetupResult, type Action, type ActionKind, type Adapter, type CliSignal, type DocSummary, type DocumentText, type FirstAsk, type GroupCapability, type Held, type LaterLink, type LaterRules, type LaunchProfile, type CodingModel, type PastReply, type Place, type Receipt, type Report, type Schedule, type SetAnswer, type SignalAck, type SignalAnswer, type SignalLink, type UsageQuery, type UsageSnapshot, type WirePlace, type WorkItem } from "./adapter.ts";
 import { validZone } from "./zone.ts";
 import { cleanChecks } from "./receipts.ts";
 import { APPS, type App } from "./places.ts";
@@ -51,13 +51,12 @@ const MODES: Mode[] = ["approval-required", "auto-accept-edits", "auto", "full-a
  * `catalogs`: the models its places offer, by the key each place names (`WirePlace.catalog`), as its last view said
  * them; absent from a connector that sends none (0.10.0 and before), so its places have no `models`. `asks`: its
  * follow_up takes the `questionId` an answer to one question carries (a tap), and refuses it unless the thread asks that
- * question then. Absent or false, the field is left out (a connector refuses fields it doesn't know), and only the
- * brain's own look guards the answer.
+ * question then. Absent or false, the brain refuses the answer before dispatch.
  * `schedules`: it lists `set_schedules` (stage 4a's connector on); `rules` and `held`: its view's `rules` and
  * `schedules` (null and none from a connector without them), what sends and starts for later may do there and what it
  * holds (stage 4b).
  */
-export type Saved = { checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; hasSignals?: boolean; signals?: CliSignal[]; signalsRev?: number };
+export type Saved = { checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; findsDocuments?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; hasSignals?: boolean; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
 /** The socket, as the host carries it. `lastSeen`: when the connector was last heard from (a frame or a ping). */
 export type Wire = { send(text: string): void; close(code: number, reason: string): void; lastSeen(): number };
 
@@ -70,6 +69,7 @@ class RpcFailure extends Error {
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 
 const str = (v: unknown) => typeof v === "string";
+const reportedReach = (value: unknown) => REACH_MODES.find((mode) => mode === value);
 const validItem = (i: any) => i && str(i.id) && str(i.title) && str(i.group) && str(i.updatedAt) && ["running", "waiting", "completed", "failed", "cancelled", "idle"].includes(i.status) &&
   typeof i.settled === "boolean" && typeof i.pendingQuestion === "boolean" && (i.parentId === null || str(i.parentId)) && (i.snoozedUntil === null || str(i.snoozedUntil));
 function validRead(f: any): boolean {
@@ -96,17 +96,19 @@ function unpackGroups(items: (WorkItem & { threadGroupFrom?: unknown })[]) {
 /** At most this many lists, each of this many models, are kept from a view: more than any coding app offers. */
 const CATALOGS_MAX = 200;
 const MODELS_MAX = 200;
-/** At most this many project icons, each a small verified raster data URI (<= 32 KB raw ≈ 43 KB base64). */
+/** At most this many project icons, each a small verified raster data URI (<= 32 KB raw ≈ 43 KB base64), or `text:` and
+ *  the emoji or monogram its work system shows for it. */
 const ICONS_MAX = 100;
 const ICON_URI = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 const ICON_URI_MAX = 48_000;
+const ICON_TEXT = /^text:[^\p{Cc}\s]{1,32}$/u;
 
 function iconsOf(v: unknown): Record<string, string> {
   if (!v || typeof v !== "object" || Array.isArray(v)) return {};
   const out: Record<string, string> = {};
   for (const [k, uri] of Object.entries(v)) {
     if (Object.keys(out).length >= ICONS_MAX) break;
-    if (/^[0-9a-f]{8,32}$/.test(k) && typeof uri === "string" && uri.length <= ICON_URI_MAX && ICON_URI.test(uri)) out[k] = uri;
+    if (/^[0-9a-f]{8,32}$/.test(k) && typeof uri === "string" && uri.length <= ICON_URI_MAX && (ICON_URI.test(uri) || ICON_TEXT.test(uri))) out[k] = uri;
   }
   return out;
 }
@@ -157,6 +159,7 @@ const validHeld = (h: any): h is Held => h && str(h.id) && h.id.length <= 200 &&
   (h.receipt === undefined || validReceipt(h.receipt)) && (h.after === undefined || (h.after && (h.after.lastRunAt === null || str(h.after.lastRunAt)) && (h.after.questionId === null || str(h.after.questionId))));
 const validFirstAsk = (f: any): f is FirstAsk | null => f === null || (f && str(f.text) && str(f.at) && typeof f.complete === "boolean");
 const validDocument = (d: any): d is DocumentText => d && str(d.id) && str(d.name) && typeof d.text === "string" && str(d.contentHash);
+const validDocSummary = (d: any): d is DocSummary => d && str(d.id) && str(d.name) && Number.isFinite(d.minutes) && Array.isArray(d.headings) && d.headings.every((h: unknown) => typeof h === "string") && str(d.contentHash);
 const validUsageSnapshot = (s: any): s is UsageSnapshot => s && typeof s === "object" && str(s.readAt) && str(s.timeZone) && str(s.sinceDay) && str(s.untilDay)
   && (s.buckets === undefined || Array.isArray(s.buckets))
   && (s.sources === undefined || Array.isArray(s.sources))
@@ -165,6 +168,9 @@ const validUsageSnapshot = (s: any): s is UsageSnapshot => s && typeof s === "ob
 const validReceipt = (r: any): r is Receipt => r && (r.ok === true ? r.itemId === undefined || str(r.itemId) : r.ok === false && str(r.error));
 /** The fields the briefing diffs on, and what a question waits on; an updatedAt-only change means nothing to it. */
 const briefed = (i: WorkItem) => JSON.stringify([i.status, i.title, i.settled, i.snoozedUntil, i.pendingQuestion, i.questionId ?? null, i.questionKind ?? null, i.lastRunAt ?? null, i.group, i.parentId, i.visitedAt ?? null]);
+/** Absent from a connector that lists every settled thread and doesn't say. */
+const olderOf = (v: any): Older | undefined =>
+  v && typeof v === "object" && Number.isSafeInteger(v.left) && v.left >= 0 && (v.days === null || (Number.isSafeInteger(v.days) && v.days >= 1)) ? { days: v.days, left: v.left } : undefined;
 const inInbox = (i: WorkItem) => i.parentId === null && !i.settled;
 const spoken = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 const targetOf = (a: Action) => (a.kind === "start_work" ? a.placeId : a.itemId);
@@ -208,6 +214,7 @@ export class RemoteAdapter implements Adapter {
   /** What the brain last knew, from before a restart or hibernation; reads are answered from it at once. */
   restore(saved: Saved) {
     this.state = structuredClone(saved);
+    this.state.reach = reportedReach(saved.reach);
     // An older brain may have saved message-local offsets from several deltas. Only a fresh
     // whole view can resolve them. Never treat a delta's index as an index into the saved list.
     for (const i of this.state.items) {
@@ -341,6 +348,7 @@ export class RemoteAdapter implements Adapter {
     // Commands that wait: it holds them (its list isn't empty), and lets one run or stops it with `answer_hold`.
     this.state.holds = names.includes("answer_hold");
     this.state.documents = names.includes("read_document");
+    this.state.findsDocuments = names.includes("find_documents");
     this.state.usage = names.includes("read_usage");
     this.state.hasSignals = names.includes("ack_signal") && names.includes("answer_signal");
     this.opts.onSaved?.(this.saved);
@@ -369,7 +377,7 @@ export class RemoteAdapter implements Adapter {
     return this.reading;
   }
 
-  private apply(f: { limitedProjects?: unknown; org?: unknown; rev: string; full: boolean; items: WorkItem[]; removed: string[]; groupOnly?: unknown; places: WirePlace[]; catalogs?: unknown; icons?: unknown; connections: Connection[]; refusals: Refusals; ceiling: Mode; rules?: unknown; schedules?: unknown; signals?: unknown; signalsRev?: unknown }) {
+  private apply(f: { limitedProjects?: unknown; org?: unknown; rev: string; full: boolean; items: WorkItem[]; removed: string[]; groupOnly?: unknown; places: WirePlace[]; catalogs?: unknown; icons?: unknown; connections: Connection[]; refusals: Refusals; ceiling: Mode; rules?: unknown; schedules?: unknown; reach?: unknown; signals?: unknown; signalsRev?: unknown; older?: unknown }) {
     const before = new Map(this.state.items.map((i) => [i.id, i]));
     const wasLive = this.live;
     let next: Map<string, WorkItem>;
@@ -411,7 +419,7 @@ export class RemoteAdapter implements Adapter {
     for (const k of usedIcons) if (Object.hasOwn(mergedIcons, k)) icons[k] = mergedIcons[k]!;
     // The catalogs come whole with every read, as the places do.
     const org = Array.isArray(f.org) && f.org.length <= 32 && f.org.every(str) ? f.org : undefined;
-    this.state = { ...this.state, org, limitedProjects: f.limitedProjects === true ? true : undefined, rev: f.rev, items: [...next.values()], places: f.places, catalogs: catalogsOf(f.catalogs), ...(Object.keys(icons).length ? { icons } : { icons: undefined }), connections: f.connections, refusals: f.refusals, ceiling: f.ceiling, rules, held, signals, signalsRev };
+    this.state = { ...this.state, org, limitedProjects: f.limitedProjects === true ? true : undefined, rev: f.rev, items: [...next.values()], places: f.places, catalogs: catalogsOf(f.catalogs), ...(Object.keys(icons).length ? { icons } : { icons: undefined }), connections: f.connections, refusals: f.refusals, ceiling: f.ceiling, rules, held, reach: reportedReach(f.reach), signals, signalsRev, older: olderOf(f.older) };
     this.indexGroups();
     this.loaded = true; this.live = true; this.markReady();
     // Only a work view (even an empty one) confirms the link. Saving tools or schedules does not.
@@ -460,6 +468,14 @@ export class RemoteAdapter implements Adapter {
   }
   private connectionOf(itemId: string): Connection | undefined {
     return connectionFor(this.state.connections, itemId);
+  }
+  /** Which threads this computer lists; undefined from a connector that doesn't say what it leaves out. */
+  threadsListed(): ListedThreads | undefined {
+    const { older, items } = this.state;
+    if (!older) return undefined;
+    const top = items.filter((i) => i.parentId === null);
+    const settled = top.filter((i) => i.settled).length;
+    return { ...older, open: top.length - settled, settled };
   }
   async list(): Promise<WorkItem[]> {
     this.firstList ??= new Promise<void>((resolve) => {
@@ -520,6 +536,14 @@ export class RemoteAdapter implements Adapter {
     if (!validDocument(doc)) throw new Error(`${spoken(this.name)} answered with a document the app doesn't understand.`);
     return doc;
   }
+  /** Null from a connector that hasn't opted into documents or predates `find_documents` (0.17.0). */
+  async findDocuments(id: string, query: string): Promise<DocSummary[] | null> {
+    if (!this.state.documents && this.state.org?.includes("documents")) throw new Error(ORG_REFUSAL);
+    if (!this.state.findsDocuments) return null;
+    const docs = ((await this.tool("find_documents", { id, query: query.slice(0, 200) })) as { docs?: unknown } | undefined)?.docs;
+    if (!Array.isArray(docs) || !docs.every(validDocSummary)) throw new Error(`${spoken(this.name)} answered with documents the app doesn't understand.`);
+    return docs;
+  }
   /** Null from a connector without `read_usage` (older version or no usage-capable work system on that computer). */
   async readUsage(query: UsageQuery): Promise<UsageSnapshot[] | null> {
     if (!this.state.usage) return null;
@@ -532,15 +556,19 @@ export class RemoteAdapter implements Adapter {
   /** Every item here is on this one machine. */
   timeZone(): string | null { return this.state.timeZone ?? null; }
 
+  orgRefusalFor(target: string, kind: ActionKind): string | null {
+    const org = this.state.org;
+    if (!org) return null;
+    const prefix = target.includes(":") ? target.split(":")[0] : "";
+    return org.includes(kind) || org.includes("agent:" + prefix) ? ORG_REFUSAL : null;
+  }
+
   /** A stale proposal can outlive a policy change, including the removal of its whole work system. */
   orgRefusal(action: Action, scheduled = false): string | null {
     const org = this.state.org;
     if (!org) return null;
-    const target = targetOf(action);
-    const prefix = target.includes(":") ? target.split(":")[0] : "";
-    const kind = action.kind;
-    if (org.includes(kind) || org.includes("agent:" + prefix)) return ORG_REFUSAL;
-    if (scheduled && org.includes("rules") && (this.state.rules === "off" || (kind === "start_work" && this.state.rules !== "start"))) return ORG_REFUSAL;
+    if (this.orgRefusalFor(targetOf(action), action.kind)) return ORG_REFUSAL;
+    if (scheduled && org.includes("rules") && (this.state.rules === "off" || (action.kind === "start_work" && this.state.rules !== "start"))) return ORG_REFUSAL;
     if (action.kind === "start_work" && org.includes("maxRuntimeMode") && MODES.indexOf(action.profile.runtimeMode) > MODES.indexOf(this.state.ceiling)) return ORG_REFUSAL;
     return null;
   }
@@ -633,6 +661,7 @@ export class RemoteAdapter implements Adapter {
     const self = this;
     return {
       get tool() { return !!self.state.hasSignals; },
+      get reach() { return self.state.hasSignals || self.state.reach === "off" ? self.state.reach : undefined; },
       get signals() { return (self.state.signals ?? []).map((s) => ({ ...s })); },
       get signalsRev() { return self.state.signalsRev ?? 0; },
       linked: () => this.linked(),
@@ -664,8 +693,10 @@ export class RemoteAdapter implements Adapter {
 
   async execute(action: Action, key: string): Promise<Receipt> {
     if (!this.connected(targetOf(action))) return { ok: false, error: this.orgRefusal(action) ?? `${spoken(this.name)} isn't connected right now, so nothing was sent.` };
-    const sent = action.kind === "start_work" && !action.title && !this.state.names ? { ...action, title: titleFrom(action.message) }
-      : action.kind === "follow_up" && action.questionId !== undefined && !this.state.asks ? { kind: action.kind, itemId: action.itemId, message: action.message } : action;
+    if (action.kind === "follow_up" && action.questionId !== undefined && !this.state.asks) {
+      return { ok: false, error: "Update 10 & 2 on your computer before answering this question." };
+    }
+    const sent = action.kind === "start_work" && !action.title && !this.state.names ? { ...action, title: titleFrom(action.message) } : action;
     const { kind, ...args } = sent;
     // Keep MCP arguments compatible with connectors that predate this extra check. In particular
     // an explicit null means an ordinary message mustn't become an answer to a newly arrived prompt.

@@ -11,8 +11,11 @@ export type EndReason =
   | { kind: "dictating"; handle: string }
   | { kind: "idle" }
   | { kind: "max_duration" }
-  /** The session reached its time cap: the phone carries the call on in a new session of the same conversation. */
-  | { kind: "rollover" }
+  /**
+   * The session reached its time cap: the phone carries the call on in a new session of the same conversation. `lost`: it
+   * could answer nothing more, a tool call of its backend's having gone unheard as the brain restarted.
+   */
+  | { kind: "rollover"; lost?: true }
   | { kind: "user_stop" }
   | { kind: "replaced" }
   | { kind: "connection_closed" }
@@ -40,7 +43,7 @@ export function reasonText(reason: EndReason): string {
     case "dictating": return reason.handle.startsWith("your new thread") ? `dictating ${reason.handle.replace(/^your /, "a ")}` : `dictating a reply to ${reason.handle}`;
     case "idle": return "idle";
     case "max_duration": return "max duration";
-    case "rollover": return "rolled over to a new session";
+    case "rollover": return reason.lost ? "rolled over to a new session: a tool call was lost" : "rolled over to a new session";
     case "ended_by_staff": return "ended by staff";
     case "user_stop": return "stopped by user";
     case "replaced": return "replaced by a new session";

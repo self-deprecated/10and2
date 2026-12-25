@@ -1,7 +1,6 @@
-// Which replies are new to the user: the latest reply of each briefed thread, until it's been read out to them in full
-// in Driver or they opened the thread in the system (see briefing.ts `isNew`). Reading one in full also marks the
-// thread read in the system, retried until it's taken.
-import type { Adapter } from "./adapter.ts";
+// Which replies are new to the user: those after the last reply heard or answered in Driver and the last visit in
+// the work system (briefing.ts `isNew`). Visits are retried until the system takes them.
+import type { Adapter, ReplyRef } from "./adapter.ts";
 import type { Briefing } from "./briefing.ts";
 import type { Store } from "./store.ts";
 import { describe } from "./util.ts";
@@ -18,6 +17,33 @@ export async function newReplies(deps: Pick<ReadDeps, "adapter" | "briefing">) {
     .view(live)
     .cards.filter((c) => c.unread)
     .map((c) => ({ id: c.itemId, name: c.handle, group: c.group, status: c.status, finishedAt: c.reply!.at, messageId: c.reply!.messageId, summary: c.summary }));
+}
+
+/**
+ * An answer, or the end of one reply in a reading of several. Count through the newest reply actually named, even
+ * if another has arrived. Use only a time from this thread, never the send time or the thread's current watermark.
+ * The briefing usually has the answer already. A draft can also answer a reply further back in the history.
+ */
+export async function markThrough(deps: ReadDeps, itemId: string, ids: string[], conversationId: string | null, atSend?: ReplyRef | null): Promise<boolean> {
+  const wanted = new Set(ids.filter((id) => id && !id.startsWith("doc:") && !id.startsWith("loop-")));
+  if (!wanted.size) return false;
+  const card = atSend && wanted.has(atSend.messageId) ? atSend : deps.briefing.view().cards.find((c) => c.itemId === itemId)?.reply;
+  const known = card && wanted.has(card.messageId) ? card : null;
+  let reply: ReplyRef | null = known;
+  if (!known || wanted.size > 1) {
+    // The computer can disconnect just after confirming a batch. Preserve any answer we can still verify.
+    const history = await deps.adapter.replies?.(itemId).catch((error) => {
+      if (!known) throw error;
+      return [];
+    });
+    const matched = history?.find((r) => wanted.has(r.messageId));
+    if (matched && (!known || Date.parse(matched.at) > Date.parse(known.at))) reply = matched;
+  }
+  if (!reply || !Number.isFinite(Date.parse(reply.at))) return false;
+  deps.store.markRead(itemId, { ...reply, watermark: reply.at });
+  deps.store.markSeen(itemId, { runAt: Date.parse(reply.at), question: null }, conversationId);
+  void syncVisits(deps);
+  return true;
 }
 
 /**
@@ -48,7 +74,7 @@ export async function markRead(deps: ReadDeps, itemId: string, messageId: string
 // answers must not hold back another's (FAB-API-7).
 const syncing = new WeakMap<Store, Promise<void>>();
 
-/** Tells the system about every reply read in full that it hasn't taken yet. One pass at a time per store. */
+/** Tells the system about every reply heard or answered that it hasn't taken yet. One pass at a time per store. */
 export function syncVisits(deps: ReadDeps): Promise<void> {
   const running = syncing.get(deps.store);
   if (running) return running;
