@@ -31,7 +31,7 @@ in
     nodejs = nodejs_24;
     # npm caches the local Switchyard tarball during the offline install.
     makeCacheWritable = true;
-    npmDepsHash = "sha256-orSGzPNaZmvvy16Tl3CtMIg7H9Tar0l0ukBiJTP3KIs=";
+    npmDepsHash = "sha256-P5xSFs6qoh0MT84d7PAMZ+ICTujm3X0ZrnNAh2XpiLc=";
     # The same bundled files npm publishes (`npm run build`): no TypeScript or node_modules at runtime.
     installPhase = ''
       runHook preInstall

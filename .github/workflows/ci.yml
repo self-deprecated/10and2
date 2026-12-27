@@ -35,6 +35,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci --no-audit --no-fund
+      # On a fresh Windows machine the first list of what runs can take over the connector's 10 s limit, with Defender
+      # scanning each new process: so no Defender, and one list before the tests.
+      - if: runner.os == 'Windows'
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          powershell.exe -NoProfile -Command "(Get-CimInstance Win32_Process).Count"
       - run: npm run check:node
       # What npm installs runs on any Node from 22.13: the bundles just built, on exactly that one.
       - if: matrix.node == 22
