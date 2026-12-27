@@ -310,6 +310,24 @@ export type ReachOut = {
   opened?: number;
   /** Stage 3.5: a judged line's yes, its check's reason (the card's ask, or the clause's why), for its notification. */
   reason?: string | null;
+  /**
+   * When its last notification went, and its sound was decided: seconds after its delivery's `at`, if words were read
+   * first, or its last try's, once Apple refused one for now (`again`). A hold-back's end reads it (engine.ts `endHolds`),
+   * and whether an older brain sent a batch since (`retryOf`). Older code ignores it.
+   */
+  sentAt?: number;
+  /**
+   * Its notification was refused for now (Apple said 429: it didn't take it) and goes again at `at`, to the same phone
+   * (`phone`, a digest of its token), while the news still matters: `n` tries were refused (engine.ts `nextTry`).
+   * `attemptAt`: its delivery's `at`, which stays the first try's; not when it went (`sentAt`). Older code ignores it, and
+   * never sends a delivery that reads `refused` again.
+   */
+  again?: { n: number; at: number; attemptAt: number; phone: string };
+  /**
+   * The session of the call that last took a hold or a send for later's news to say (engine.ts `tellOwn`). Untold with
+   * that session over, the next call says it. Older code ignores it.
+   */
+  tookIn?: string;
   /** Ring origin persisted at delivery: standing-rule or CLI agent rings connect only on answer and isolate agent pause. */
   ringOrigin?: "user" | "rule" | "agent";
 };
@@ -400,9 +418,15 @@ export function writesOf(r: ReachOut, o: { answers?: boolean; writes?: boolean; 
   return CATEGORY.replyQuick;
 }
 
+/** How long a notification Apple refused for now waits for each next try, or as long as Apple asks if that's longer. */
+export const AGAIN_MS = [60_000, 5 * 60_000, 30 * 60_000] as const;
+/** A next try this long past its time isn't made: a long call, notifications off meanwhile, an older brain in between. */
+export const AGAIN_LATE_MS = 30 * 60_000;
+
 /**
- * One attempt on one channel: the primary key (key, channel) allows one ever. `sending` until the push's answer is
- * written; one still `sending` at a restart is `unknown`, and never tried again. A ring: `missedAt` is when, unanswered,
+ * One attempt on one channel: the primary key (key, channel) allows one ever, but for a notification Apple refused for
+ * now (`ReachOut.again`). `sending` until the push's answer is written; one still `sending` at a restart is `unknown`,
+ * and never tried again. A ring: `missedAt` is when, unanswered,
  * its notification goes; `callback`, the call-back it led to.
  */
 export type Delivery = {
@@ -410,6 +434,10 @@ export type Delivery = {
   channel: DeliveryChannel;
   state: "sending" | "accepted" | "refused" | "gone" | "unknown";
   at: number;
+  /**
+   * When Apple took it; or, a notification left `unknown`, when the brain stopped waiting for Apple's answer. One left
+   * unknown before 26 December has none, so no question's call counts from it.
+   */
   acceptedAt?: number;
   missedAt?: number;
   callback?: "connecting" | "established";
@@ -519,7 +547,7 @@ export function heldAsk(question: string | null | undefined, choices: string[] |
 }
 
 /** A digest that fits APNs's 64-byte collapse id. */
-const digest = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 40);
+export const digest = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 40);
 
 /** A question's collapse id: its own (the thread and the question), never the rule's, so two questions are two. */
 export const questionCollapse = (itemId: string, question: string) => `q-${digest(`${itemId}\n${question}`)}`;

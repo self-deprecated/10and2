@@ -142,7 +142,7 @@ export const top = (stack: ModeStack): Frame | null => stack.frames[stack.frames
 
 // --- In the store (`kv` `modes_v1`): one stack per account ---
 
-type ModeStore = Pick<Store, "get" | "set" | "walk" | "replyWalk" | "decisionWalk" | "dictateBatch" | "keptReply" | "proposal" | "putProposal" | "saveDecisionWalk">;
+type ModeStore = Pick<Store, "get" | "set" | "walk" | "replyWalk" | "decisionWalk" | "dictateBatch" | "keptReply" | "proposal" | "putProposal" | "saveDecisionWalk" | "reachOut">;
 
 /** A Brain Dump's threads still to start or save: in Drafts, neither started nor saved (a failed start may be tried again). */
 export const toDecide = (store: Pick<Store, "keptReply">, b: DictateBatch) =>
@@ -153,7 +153,9 @@ export const toDecide = (store: Pick<Store, "keptReply">, b: DictateBatch) =>
  * that's how it's left, wherever its last one was decided (a tap on Drafts, a yes to a readback, the tool).
  */
 export function loadModes(store: ModeStore, now = Date.now()): ModeStack {
-  const raw = parseModes(store.get(MODES_KEY), now);
+  const all = parseModes(store.get(MODES_KEY), now);
+  // Held news over meanwhile (answered at the computer, or its command stopped) no longer waits, nor counts.
+  const raw = { ...all, held: all.held.filter((h) => (store.reachOut(h.key)?.state ?? "untold") === "untold") };
   return normalize(raw, (f) => {
     if (f.kind === "rundown") return !!(f.walkId && store.walk(f.walkId));
     if (f.kind === "point_by_point") return !!(f.walkId && store.replyWalk(f.walkId));
@@ -430,13 +432,16 @@ export function modesNote(store: SkillStore, now = Date.now()): string {
 
 // --- The firewall: what's in scope, and what gets through (phase 2) ---
 
-/** The account's Settings → Calls choice: what news about other threads gets through while a mode is open. */
+/**
+ * The account's Settings → Calls choice: what news about other threads gets through while a mode is open. Nothing unless
+ * they chose otherwise (Jordan, 26 December; Questions before): a question waits, and is told once they leave the mode.
+ */
 export type LetThrough = "nothing" | "questions" | "problems";
 export const LET_THROUGH_KEY = "modes_let_through";
 
 export function accountLetThrough(store: Pick<Store, "get">): LetThrough {
   const v = store.get(LET_THROUGH_KEY);
-  return v === "nothing" || v === "problems" ? v : "questions";
+  return v === "questions" || v === "problems" ? v : "nothing";
 }
 
 /** Whether news of `kind` gets through the firewall, by what the user lets through. */

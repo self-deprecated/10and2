@@ -11,13 +11,25 @@ const HANDLED_KEY = "cli_signals_handled";
 const HANDLED_TTL_MS = 7 * 86_400_000;
 const DEFAULT_DAILY_CAP = 3;
 const MAX_DAILY_CAP = 20;
+/**
+ * `dailyCap` for no daily limit: only ever the user's own choice. A number no day can reach (`AGENT_RING_FUSE`), so an app
+ * from before the choice shows "999 a day" for it, where 0 would read as none allowed.
+ */
+export const NO_DAILY_CAP = 999;
+/** However many a day are allowed, and whatever sources they name: this many agent rings in this long, then notifications. */
+export const AGENT_RING_FUSE = { rings: 3, inMs: 10 * 60_000 };
 
 export type AgentRingSettings = {
   /** Whether local agents running `10and2 --call` may request rings (off by default). */
   cliEnabled: boolean;
   /** Whether unbound standalone scripts (`--source`) may request rings when matched by rules (off by default). */
   allowScripts: boolean;
-  /** Maximum agent-timed rings per UTC day (1..20, bounded further by account level). */
+  /**
+   * Maximum agent-timed rings per UTC day (1..20), or `NO_DAILY_CAP`. Bounded further by the account's level either way.
+   * With no limit, a runaway script still needs `cliEnabled`, its computer allowed, `allowScripts` for a script and a
+   * matching rule; only one agent ring is out at a time and few in a row (`Engine.canAgentRing`), the first one missed or
+   * declined pauses them all (`pauseAgentRing`), and none costs anything until it's answered.
+   */
   dailyCap: number;
   /** Per-machine allowlist overrides (`false` blocks that machine; absent/true allows when cliEnabled is on). */
   allowedMachines: Record<string, boolean>;
@@ -44,6 +56,9 @@ export const DEFAULT_AGENT_RING: AgentRingSettings = {
   pausedAt: null,
 };
 
+const isDailyCap = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && (v === NO_DAILY_CAP || (v >= 1 && v <= MAX_DAILY_CAP));
+
 export function readAgentRing(store: Pick<Store, "get">): AgentRingSettings {
   try {
     const raw = JSON.parse(store.get(SETTINGS_KEY) ?? "null");
@@ -54,8 +69,7 @@ export function readAgentRing(store: Pick<Store, "get">): AgentRingSettings {
         if (typeof k === "string" && k.length > 0 && k.length <= 100 && typeof v === "boolean") machines[k] = v;
       }
     }
-    const cap = typeof raw.dailyCap === "number" && Number.isInteger(raw.dailyCap) && raw.dailyCap >= 1 && raw.dailyCap <= MAX_DAILY_CAP
-      ? raw.dailyCap : DEFAULT_DAILY_CAP;
+    const cap = isDailyCap(raw.dailyCap) ? raw.dailyCap : DEFAULT_DAILY_CAP;
     const pausedAt = typeof raw.pausedAt === "number" && Number.isFinite(raw.pausedAt) && raw.pausedAt > 0 ? raw.pausedAt : null;
     return {
       cliEnabled: raw.cliEnabled === true,
@@ -85,9 +99,7 @@ export function validateAgentRingPatch(body: unknown): Partial<AgentRingSettings
     out.allowScripts = b.allowScripts;
   }
   if (b.dailyCap !== undefined) {
-    if (typeof b.dailyCap !== "number" || !Number.isInteger(b.dailyCap) || b.dailyCap < 1 || b.dailyCap > MAX_DAILY_CAP) {
-      return `dailyCap must be an integer between 1 and ${MAX_DAILY_CAP}`;
-    }
+    if (!isDailyCap(b.dailyCap)) return `dailyCap must be an integer between 1 and ${MAX_DAILY_CAP}, or ${NO_DAILY_CAP} for no limit`;
     out.dailyCap = b.dailyCap;
   }
   if (b.allowedMachines !== undefined) {
@@ -262,6 +274,8 @@ export class SignalRouter {
   private readonly deps: SignalRouterDeps;
   private readonly tracked = new Map<string, TrackedSignal>();
   private readonly lastRevByDevice = new Map<string, number>();
+  /** Computers removed from the account; a device id is never used again. */
+  private readonly removed = new Set<string>();
   /** Global serialization chain across ALL devices so daily cap & durable `cli_signals_handled` store never race. */
   private syncChain: Promise<void> = Promise.resolve();
 
@@ -325,6 +339,19 @@ export class SignalRouter {
     return next;
   }
 
+  /** A computer was removed: what it still asks is called off, at once and again after a look under way at its signals. */
+  forget(deviceId: string): Promise<void> {
+    this.removed.add(deviceId);
+    this.lastRevByDevice.delete(deviceId);
+    const callOff = async () => {
+      const its = [...this.tracked].filter(([, e]) => e.deviceId === deviceId);
+      for (const [id] of its) this.tracked.delete(id);
+      for (const [, e] of its) if (e.signal.verb === "ask" && !e.answered) await this.deps.onCancel?.(e, "cancelled");
+    };
+    const now = callOff();
+    return (this.syncChain = this.syncChain.catch(() => {}).then(() => now).then(callOff));
+  }
+
   private async reconcile(link: SignalLink): Promise<void> {
     if (!link.tool) return;
     const devId = link.deviceId;
@@ -338,6 +365,7 @@ export class SignalRouter {
 
     const seen = new Set<string>();
     for (const sig of link.signals) {
+      if (this.removed.has(devId)) break;
       seen.add(sig.id);
       const hKey = `${devId}:${sig.id}`;
       const prev = this.tracked.get(sig.id);

@@ -18,13 +18,13 @@ import { cleanTodoProject, projectFromThread, todoProjects } from "./todos.ts";
 import { driftOf, type MemberSnap } from "./decisions.ts";
 import { markRead, markThrough, newReplies, syncVisits } from "./reads.ts";
 import { WatchedReplies } from "./updates.ts";
-import { docIdOf, inRange, masked, pastReplies, prepare, prepareDocument, prepareReplies, type DocumentsReading, type ReadingStyle } from "./reading.ts";
+import { docIdOf, inRange, masked, prepare, prepareDocument, prepareReplies, readingInHand, shownReplies, type DocumentsReading, type ReadingStyle } from "./reading.ts";
 import { BRIEFING_ITEM, briefingHeard, prepareBriefing, prepareReplyWalkReading, replyWalkHeard, type BriefingWriter } from "./briefing-reading.ts";
 import { chunkReply } from "./walk.ts";
 import { accountLetThrough, accountScope, firewallOf, haltDeckCommits, LET_THROUGH_KEY, loadModes, MODE_SCOPES, modesNow, openModes, popTo, saveModes, SCOPE_KEY } from "./modes.ts";
 import { briefingReadings } from "./brief-me.ts";
 import { REALTIME_READER } from "./models.ts";
-import { CONVERSATION_VOICES, READING_VOICES, REALTIME_READING_VOICES } from "./voice/voices.ts";
+import { CONVERSATION_VOICES, READING_VOICES, REALTIME_READING_VOICES, readingSexes } from "./voice/voices.ts";
 import { isReadingOff, type Speech } from "./voice/speech.ts";
 import { awaitingSubagents, holdAfter, keptListed, namedItems, recordNames, setNotify, setStar, type ToolDeps, type Watched } from "./voice/tools.ts";
 import { followNewFrom, followNewOf, isNotify, notifyOf, setFollowNew } from "./follow.ts";
@@ -34,7 +34,7 @@ import { callBackHangUpOf, newThreadPromptOf, spokenDetailOf, threadNamesOf, typ
 import { callLanguageOf, type CallLanguage } from "./voice/language.ts";
 import { attachSession, createWebRtcSession, type LiveConn, type OpenSocket, type SessionAnswer, type ProviderTiming } from "./voice/live.ts";
 import { ROLL_LATE } from "./voice/endPolicy.ts";
-import { endsCall, type EndReason } from "./voice/endReason.ts";
+import { endsCall, phoneGoesOn, type EndReason } from "./voice/endReason.ts";
 import type { Hangups } from "./voice/hangups.ts";
 import type { Recordings } from "./voice/recording.ts";
 import { REPORT_SESSION, REPORT_SOURCES, type Flags, type ReportSource } from "./flags.ts";
@@ -135,6 +135,8 @@ export type ServerDeps = ToolDeps & {
   authenticated?: boolean;
   /** A demo world (demo/world.ts): the machine its threads are on, as the phone shows it. */
   demo?: { machine: string };
+  /** Hosts without local work can supply the account's own computer names for Home. */
+  threadMachines?: () => string[];
   /**
    * The cloud's minutes meter (contracts §4): each session's cumulative billed seconds, debited once each under the
    * allowance and rates in the call's settings, faster in fast mode (`fast`: the backend in the priority tier); `out`
@@ -214,6 +216,8 @@ type Api = {
   closeActive(): void;
   /** Ends only a call from this phone, including one still connecting or ringing. */
   closeDevice(deviceId: string): void;
+  /** A computer was removed from the account: what its agents and scripts still ask is called off. */
+  forgetComputer(deviceId: string): void;
   /** After a restart: takes back the session the last run left live, if it can; returns the ids it took. */
   reattach(): Promise<string[]>;
   /** Whether this world has had conversation `id`, or a watch waits to call into it. */
@@ -539,8 +543,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    */
   const look = () => void deps.briefing.look().catch((e) => deps.log(`briefing: refresh failed: ${describe(e)}`));
   /** The same on Home and the Timeline, once a question a brain just woken still hides has been checked, or soon after. */
-  const lookHome = () => {
-    look();
+  const lookHome = (url?: URL) => {
+    // The phone reading again for summaries already on their way (`look=0`): it starts none, so asks for no more of them.
+    if (url?.searchParams.get("look") !== "0") look();
     return deps.briefing.woken(HOME_WOKEN_MS, "questions");
   };
   /** The briefing brought up to date (`Briefing.catchUp`), or as it stands after `CATCH_UP_MS`: never fails a call. */
@@ -562,7 +567,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   // notes how many stops there have been (`stops`, counted by /api/session/stop and wait cancel) when it's accepted; a
   // stop after that, while it's queued, preparing or being created, ends its session as soon as it exists, before it
   // says anything.
-  let active: { id: string; conversationId: string; session: VoiceSession; view: CallView; deviceId?: string } | null = null;
+  let active: { id: string; conversationId: string; session: VoiceSession; view: CallView; deviceId?: string; /** The phone said it's over, with whatever it went on to. */ over?: boolean } | null = null;
   // Starts run in order. As soon as the provider gives us an id, a revoke can end that session even during attach.
   let attaching: { sessionId: string; deviceId: string } | null = null;
   const clock = deps.clock ?? realClock;
@@ -730,7 +735,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   // The engine tells a fact in the live call through its own arrival queue (engine.ts `LiveCall`).
   deps.engine?.useCall(() => {
     const a = active;
-    return a ? { conversationId: a.conversationId, tell: (f, said, back) => a.session.tellFact(f, said, back) } : null;
+    return a ? { sessionId: a.id, conversationId: a.conversationId, tell: (f, said, back) => a.session.tellFact(f, said, back) } : null;
   });
   /** Threads watched during a call that rolled over, for its next session (only a `resume` takes them). */
   const carried = new Map<string, Watched[]>();
@@ -1690,8 +1695,10 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     active = { id: sessionId, conversationId, session, view, deviceId: opts.deviceId };
     lastView = view;
     sessions.add(session);
+    deps.engine?.callBegan();
     void session.done.then((end) => {
       sessions.delete(session);
+      const over = active?.id === sessionId && !!active.over;
       if (active?.id === sessionId) active = null;
       // The call is over and the phone's stop, if it comes, finds no session to end (the time limit, a dropped
       // connection, the server closing it): its end is the call's end for its proposals, before its record is kept.
@@ -1701,6 +1708,11 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         if (endsCall(closing?.kind ?? end.kind) && active?.conversationId !== conversationId) deps.proposals.callEnded(conversationId);
       } catch (e) {
         deps.log(`voice ${sessionId}: couldn't end its proposals with the call (${describe(e)})`);
+      }
+      try {
+        deps.engine?.callEnded(!over && phoneGoesOn(closing?.kind ?? end.kind));
+      } catch (e) {
+        deps.log(`voice ${sessionId}: couldn't look at what waited for its end (${describe(e)})`);
       }
       // The call's record for History and the Timeline: its agenda and receipts as it ended.
       try {
@@ -1773,6 +1785,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     const stars = deps.store.stars();
     const set = deps.store.threadNotifies();
     const cards = new Map(view.cards.map((c) => [c.itemId, c]));
+    // Its own status and "New reply" within seconds, before the next briefing (briefing.ts `ahead`): this list, Home's
+    // state (`slimState`) and a row's Done and Stop alone.
+    const ahead = deps.briefing.ahead(view);
     const purposes = deps.store.purposeLines();
     const named = namedItems(deps.briefing).map((n) => ({
       ...n, item: { ...n.item, threadGroup: currentGroup(deps.adapter, n.item) },
@@ -1788,9 +1803,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     return named
       .map(({ id, handle, group, item }) => ({
         // `project` is the group without its computer, so the phone's filter has one entry per project.
-        id, name: handle, group, project: item.project ?? group, machine: item.machine ?? null, status: item.status, updatedAt: item.updatedAt, starred: stars.has(id), snoozedUntil: item.snoozedUntil,
+        id, name: handle, group, project: item.project ?? group, machine: item.machine ?? null, status: (ahead.get(id) ?? item).status, updatedAt: (ahead.get(id) ?? item).updatedAt, starred: stars.has(id), snoozedUntil: item.snoozedUntil,
         ...membership(item),
-        state: cards.get(id)?.state ?? null, summary: cards.get(id)?.summary ?? null,
+        state: (ahead.get(id) ?? cards.get(id))?.state ?? null, summary: (ahead.get(id) ?? cards.get(id))?.summary ?? null,
         // Also covers a question inferred from a reply, which has no work-system questionId.
         ...(cards.get(id)?.ask ? { questionKey: questionKey(cards.get(id)!) } : {}),
         // What it was started for (purposes.ts), the line under its name on its page; null until one is written.
@@ -1822,14 +1837,16 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   }
 
   /** Home reads its cards and threads separately. Don't put one question's buttons on the next. */
-  function slimState(view: BriefingView, tag = questionTag(view)) {
+  function slimState(view: BriefingView, tag = questionTag(view), live?: WorkItem[]) {
+    const ahead = deps.briefing.ahead(view, live);
+    const news = view.cards.map((c) => ahead.get(c.itemId) ?? c);
     return {
       questionTag: tag,
-      cards: view.cards.map(({ itemId, handle, state, ask, answers, unread, unheard, contentKey, reply }) => ({
+      cards: view.cards.map(({ itemId, handle, state, ask, answers, contentKey, reply }, i) => ({
         itemId, handle, state, ...(ask ? { ask, questionKey: questionKey({ itemId, contentKey, reply }) } : {}),
-        ...(answers?.length ? { answers } : {}), ...(unread ? { unread } : {}), ...(unheard ? { unheard } : {}),
+        ...(answers?.length ? { answers } : {}), ...(news[i].unread ? { unread: true } : {}), ...(news[i].unheard ? { unheard: news[i].unheard } : {}),
       })),
-      unread: view.cards.filter((c) => c.unread).length,
+      unread: news.filter((c) => c.unread).length,
       memory: [],
       following: [],
       machines: machines(),
@@ -2015,8 +2032,10 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     // it's still listed, settled).
     if (!thread && fields.afterReply) return notWritten(body, fields.afterReply, "moved_on");
     if (!thread) return send(404, { error: action === "unsettle" ? "no such settled thread" : "no such open thread", ...(fields.questionId ? { note: ANSWERED_NOTE, named: false } : {}) });
-    if (action === "settle" && thread.item.status === "running") return send(409, { error: `${thread.handle} is still working. Mark it done once it finishes.` });
-    if (action === "stop" && thread.item.status !== "running" && thread.item.status !== "waiting") return send(409, { error: `${thread.handle} isn't running right now.` });
+    // Its row can be ahead of the briefing: refused only where neither would have it. The tap itself goes by the thread now.
+    const says = [thread.item.status, (deps.briefing.ahead().get(thread.id) ?? thread.item).status];
+    if (action === "settle" && says.every((x) => x === "running")) return send(409, { error: `${thread.handle} is still working. Settle it once it finishes.` });
+    if (action === "stop" && !says.some((x) => x === "running" || x === "waiting")) return send(409, { error: `${thread.handle} isn't running right now.` });
     const error = tapRefusal(thread.id, action);
     if (error) return send(409, { error, ...(fields.questionId ? { note: error, named: false } : {}) });
     // A suggested answer is an editable tap. Also bind any actual prompt so the connector can recheck it.
@@ -3162,6 +3181,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   }
 
   function machines(): string[] {
+    if (deps.threadMachines) return deps.threadMachines();
     const others = deps.briefing.allItems().map((i) => / on (\w[\w-]*)$/.exec(i.group)?.[1]).filter((m): m is string => !!m);
     return [...new Set([deps.demo?.machine ?? spokenHost(), ...others])];
   }
@@ -3338,6 +3358,10 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         const focus = () => active?.view.snapshot(null).agenda?.find((i) => i.status === "current")?.name ?? "the thread in focus";
         active?.session.close(user ? { kind: "user_stop" } : body.handoff === "dictating" ? { kind: "dictating", handle: focus() } : { kind: "phone_end" });
         if (user) dropUntold();
+        // A reading or a dictation it went on to is over, or a call it lost isn't coming back: maybe while the session is
+        // still closing, whose end then says so.
+        if (!active) deps.engine?.callEnded();
+        else if (body.handoff !== "dictating") active.over = true;
         return send(200, { ok: true });
       }
       // The call screen's Quiet: the live session's Driver stops talking, the call goes on (`VoiceSession.interrupt`).
@@ -3587,6 +3611,12 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       if (req.method === "POST" && url.pathname === "/api/agent-ring/resume") {
         return agentRingResponse(resumeAgentRing(signalStore), true);
       }
+      if (req.method === "POST" && url.pathname === "/api/agent-ring/missed") {
+        const { reachOut } = await readJson(req);
+        if (typeof reachOut !== "string" || !reachOut.startsWith("sig:") || reachOut.length > 200) return send(400, { error: "reachOut must name an agent's ring", code: "bad_request" });
+        deps.engine?.agentRingMissed(reachOut);
+        return agentRingResponse(readAgentRing(signalStore), true);
+      }
       // Settings → Calls → Call me back → Test call (stage 5, Fable's topic 8): calls the registered phone once, in
       // `seconds`, or says why not (ring.ts `test`).
       if (req.method === "POST" && url.pathname === "/api/phone/test" && deps.ringer) {
@@ -3666,7 +3696,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       // `icons=0` omits base64 project icons (clients that don't display them); `haveIcons=<h1,h2,…>` omits icons the
       // client already holds by content hash so icons transfer once per hash.
       if (req.method === "GET" && url.pathname === "/api/threads") {
-        await lookHome();
+        await lookHome(url);
         const threads = threadRows();
         const omitIcons = url.searchParams.get("icons") === "0";
         const haveIcons = new Set((url.searchParams.get("haveIcons") ?? "").split(",").map((s) => s.trim()).filter(Boolean));
@@ -4132,7 +4162,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         // Privacy's rows and Watching; `callMeBack`, whether it can ring the phone (Lattice has no push key) and the day's.
         // `answerFromNotification`: the level answers from a notification (Fable's 4-K: Settings → Notifications → Quick
         // replies is greyed without it).
-        return sendConditional(req, 200, { userId: "lattice", mode: "lattice", credits: null, allowance: null, machines, staleAfterDays: staleAfterDays(own), privacy: privacyOf(own), followNew: followNewOf(own).choice, engine: !!deps.engine, ...(deps.engine ? { callMeBack: deps.engine.callMeBack(), answerFromNotification: deps.engine.limits().answerFromNotification, ...deps.engine.accountRules() } : {}), board: !!deps.boards?.shows(), rev: brainRev });
+        return sendConditional(req, 200, { userId: "lattice", mode: "lattice", credits: null, allowance: null, machines, staleAfterDays: staleAfterDays(own), privacy: privacyOf(own), followNew: followNewOf(own).choice, engine: !!deps.engine, ...(deps.engine ? { callMeBack: deps.engine.callMeBack(), answerFromNotification: deps.engine.limits().answerFromNotification, ...deps.engine.accountRules() } : {}), board: !!deps.boards?.shows(), commandsWait: deps.adapter.holdsCommands?.(), rev: brainRev });
       }
       // Local cues during a call use this read-only path, with no GPT-Live events or classification work.
       if (req.method === "GET" && url.pathname === "/api/updates") {
@@ -4174,17 +4204,31 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         if (!thread) return send(404, { error: "no such open thread" });
         // Its replies that are news as the list is asked for: one coming while it's fetched isn't in what's shown.
         const news = deps.engine?.untoldReplies(thread.id) ?? [];
-        const [replies, rep] = await Promise.all([pastReplies(deps, thread.id), deps.adapter.report(thread.id).catch(() => null)]);
+        // For its reading (below): as it is by the time the replies are in, never waited for.
+        let live: WorkItem[] | undefined;
+        const asked = url.searchParams.get("reading") === "written";
+        if (asked) deps.adapter.list().then((l) => (live = l), () => {});
+        const [past, rep] = await Promise.all([deps.adapter.replies?.(thread.id) ?? [], deps.adapter.report(thread.id).catch(() => null)]);
+        const replies = shownReplies(past);
         // The app opened on the thread: the replies it shows were seen (a followed reply leaves following's batch).
         deps.engine?.opened(thread.id, news, replies[0]?.finishedAt ?? null);
-        return send(200, { replies, ...(rep?.docs?.length ? { docs: rep.docs } : {}) });
+        // The latest reply's reading, for a phone to show before `POST /api/readings` answers with it.
+        const reading = asked ? await readingInHand(deps, thread.id, past, rep, live, url.searchParams.get("skipCode") === "true").catch((e) => (deps.log(`reading: couldn't make ${thread.id}'s with its replies (${describe(e)})`), null)) : null;
+        // A phone that shows the reading's paragraphs can do without the text of the replies before it.
+        const listed = url.searchParams.get("text") === "latest" ? replies.map(({ text, ...r }) => (r.latest ? { ...r, text } : r)) : replies;
+        // The reading first, beside the latest reply's text: compressed, words sent twice cost next to nothing only within
+        // 32 kB of each other, and the replies before it can be far longer.
+        return send(200, { ...(reading ? { reading } : {}), replies: listed, ...(rep?.docs?.length ? { docs: rep.docs } : {}) });
       }
       if (req.method === "GET" && url.pathname === "/api/voices") {
         const settings = current();
         // The voices the account's engine has: the replacement lacks fable, nova and onyx (it reads them in marin), so
         // they aren't offered; a phone that saved one keeps it, and hears marin.
         const reading = settings.readingEngine === REALTIME_READER ? REALTIME_READING_VOICES : READING_VOICES;
-        return send(200, { conversation: CONVERSATION_VOICES, reading, conversationDefault: settings.voice, readingDefault: "marin", sample: settings.sampleText });
+        // Read in two voices, one of each sex, the names in between sound the same: the phone offers Female and Male. The
+        // list stays for phones from before (25 December). A sex for every voice a phone may have saved, not only those listed.
+        const two = await deps.speech?.twoVoices();
+        return send(200, { conversation: CONVERSATION_VOICES, reading, conversationDefault: settings.voice, readingDefault: "marin", sample: settings.sampleText, ...(two ? { readingSexes: readingSexes(READING_VOICES) } : {}) });
       }
       // A reading voice saying the same few words as every other (Ops' `sampleText`), to hear it before choosing it.
       // Free (contracts §4).
@@ -4470,11 +4514,12 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         return send(200, { usedSeconds: deps.store.usedSeconds().get(used[1]) ?? 0 });
       }
       if (req.method === "GET" && url.pathname === "/api/state") {
-        await lookHome();
-        const view = deps.briefing.view(await deps.adapter.list().catch(() => undefined));
+        await lookHome(url);
+        const live = await deps.adapter.list().catch(() => undefined);
+        const view = deps.briefing.view(live);
         const slim = url.searchParams.get("slim") === "1";
         if (slim) {
-          const rest = slimState(view);
+          const rest = slimState(view, undefined, live);
           return sendConditional(req, 200, { updatedAt: view.updatedAt, ...rest }, rest);
         }
         const rest = {
@@ -4515,6 +4560,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       stops++;
       active?.session.close({ kind: "replaced" });
     },
+    forgetComputer: (deviceId) => void signalRouter.forget(deviceId).catch((e) => deps.log(`signals: a removed computer's (${describe(e)})`)),
     closeDevice: (deviceId) => {
       if (attaching?.deviceId === deviceId) deps.hangups.close(attaching.sessionId);
       if (stagedSession?.deviceId === deviceId) closeStaged();
@@ -4640,7 +4686,7 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       // demo mode or not, so always the real store. It shows at once in what the briefing gives.
       if (req.method === "PUT" && url.pathname === "/api/account/stale-after") {
         const days = staleAfterOf(await readJson(req).catch(() => null));
-        if (days === undefined) return send(400, { error: "days must be 3, 7, 14, 30 or null" });
+        if (days === undefined) return send(400, { error: "days must be a whole number from 1 to 365, or null" });
         setStaleAfterDays(deps.store, days);
         return send(200, { ok: true, staleAfterDays: days });
       }
@@ -4729,6 +4775,7 @@ export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
       real.closeActive();
       world?.api.closeActive();
     },
+    forgetComputer: real.forgetComputer,
     closeDevice,
     close: async () => {
       await Promise.all([real.close(), world?.api.close()]);

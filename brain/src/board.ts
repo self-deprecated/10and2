@@ -13,6 +13,7 @@
 import type { Adapter, WorkItem } from "./adapter.ts";
 import type { Track } from "./analytics.ts";
 import { PRIVACY_DEFAULT, type Privacy } from "./privacy.ts";
+import { RUN_ENDS_MS } from "./reads.ts";
 import type { Store } from "./store.ts";
 import { describe, realClock, type Clock, type Timer } from "./util.ts";
 import { START_GRACE_MS, type Wait, type Watched, type Waits } from "./waits.ts";
@@ -44,7 +45,10 @@ export const BOARD_EVERY_MS = 60_000;
 export const BOARD_REFRESH_MS = 10 * 60_000;
 /** The lock screen marks the board as maybe out of date if nothing comes in this long (two refreshes missed, nearly). */
 export const BOARD_STALE_MS = 15 * 60_000;
-/** Nothing left to watch, with news on it not yet heard: it stays this long, or until 10 & 2 is opened (Fable, topic 9). */
+/**
+ * Nothing left to watch, with news on it not yet heard: it stays this long, or until 10 & 2 is opened (Fable, topic 9).
+ * With all of it heard or dealt with (a question answered), it leaves at once.
+ */
 export const BOARD_NEWS_STAYS_MS = 4 * 3_600_000;
 
 // After a thread's name, one wording each: the headline about one thread ("API is idle") and the row ("idle").
@@ -128,14 +132,23 @@ export type BoardOptions = { names?: boolean; offline?: (itemId: string) => bool
  */
 function made(rows: Ranked[], opts: BoardOptions): { state: BoardState; news: string[] } | null {
   if (!rows.length) return null;
-  const names = opts.names ?? PRIVACY_DEFAULT.names;
-  const news = rows.flatMap((r) => (r.news ? [r.news] : []));
-  const shown = rows.slice(0, MAX_ROWS).map((r) => (names ? { ...r.row, name: cut(r.row.name) } : { word: r.row.word, since: r.row.since }));
-  const asks = names ? rows.find((r) => r.row.word === "asks") : undefined;
-  const status = asks ? `${cut(asks.row.name)} asks` : headline(rows.map((r) => ({ word: r.row.word, name: cut(r.row.name) })), names);
-  const open = asks?.itemId ?? (rows.length === 1 ? rows[0].itemId : undefined);
-  return { state: { status, live: false, board: shown, ...(open ? { open } : {}) }, news };
+  return { state: stateOf(rows, opts.names ?? PRIVACY_DEFAULT.names), news: rows.flatMap((r) => (r.news ? [r.news] : [])) };
 }
+
+function stateOf(rows: { row: Row; itemId?: string }[], names: boolean): BoardState {
+  const all = rows.map(({ row }): Row => (names && row.name ? { ...row, name: cut(row.name) } : { word: row.word, since: row.since }));
+  const asks = names ? all.findIndex((r) => r.word === "asks" && r.name) : -1;
+  const status = asks >= 0 ? `${all[asks].name} asks` : headline(all, names);
+  const open = rows[asks]?.itemId ?? (rows.length === 1 ? rows[0].itemId : undefined);
+  return { status, live: false, board: all.slice(0, MAX_ROWS), ...(open ? { open } : {}) };
+}
+
+const isNews = (r: Row) => r.word === "asks" || r.word === "replied";
+/** What a piece of news is (`rowOf`): the thread, and the question it asks or when the run that replied ended. */
+const newsOf = (key: string) => {
+  const [, itemId, word, id] = /^(.*?):(asks|replied):(.*)$/s.exec(key) ?? [];
+  return itemId === undefined ? null : { itemId, asks: word === "asks", id };
+};
 
 /**
  * The board for the threads in every wait the user asked for (not starred threads at a goodbye), open or over, as they
@@ -320,12 +333,17 @@ export class Boards {
     const now = this.clock.now();
     const sent = this.sent();
     const board = await this.board();
-    // Nothing watched any more (called back, stopped, run out): it leaves the lock screen, staying a while with news on
-    // it not yet heard (a call or a reading would have taken the board already).
+    // Nothing watched any more (called back, answered, stopped, run out): it leaves the lock screen, staying a while with
+    // news on it not yet heard (a call or a reading would have taken the board already).
     if (!board) {
-      const last = sent?.state ?? { status: "Watching 0", live: false as const, board: [] };
-      const stays = last.board.some((r) => r.word === "asks" || r.word === "replied") ? BOARD_NEWS_STAYS_MS : 0;
-      await this.push(activity, { event: "end", state: last, urgent: false, stays });
+      const left = sent && (await this.unheard(sent));
+      // A call took the activity while the threads were listed, or something is watched again (`ranked`): looked at anew.
+      if (this.activity()?.token !== activity.token || this.waits.all().some((w) => !w.auto && w.items.some((i) => i.asked !== false))) {
+        this.dirty = true;
+        return;
+      }
+      const state = left ?? sent?.state ?? { status: "Watching 0", live: false as const, board: [] };
+      await this.push(activity, { event: "end", state, urgent: false, stays: left ? BOARD_NEWS_STAYS_MS : 0 });
       this.forget(activity.token);
       return;
     }
@@ -357,6 +375,45 @@ export class Boards {
     this.save({ state: board.state, at: now, held: false, ...keep });
     await this.push(activity, { event: "update", state: board.state, urgent });
     this.scheduled();
+  }
+
+  /**
+   * The board as it was last sent, without the news heard or dealt with since, nor names hidden since: what stays on the
+   * lock screen once nothing is watched. Null when none of its news is left, or only news past the rows it shows.
+   */
+  private async unheard(sent: Sent): Promise<BoardState | null> {
+    if (!sent.news.length) return null;
+    const items = new Map((await this.adapter.list().catch(() => [] as WorkItem[])).map((i) => [i.id, i]));
+    const left = sent.news.map((key) => !this.dealtWith(key, items));
+    if (!left.includes(true)) return null;
+    // Its rows of news are in `news`'s order (`made`).
+    let n = 0;
+    const rows = sent.state.board.flatMap((row) => {
+      if (!isNews(row)) return [{ row }];
+      const at = n++;
+      return left[at] === false ? [] : [{ row, itemId: newsOf(sent.news[at] ?? "")?.itemId }];
+    });
+    if (!rows.length) return null;
+    const names = this.privacy().names;
+    const hide = !names && rows.some(({ row }) => row.name);
+    return rows.length === sent.state.board.length && !hide ? sent.state : stateOf(rows, names);
+  }
+
+  /**
+   * Whether the user had this news or it's over: every reach-out for it told or dropped (engine.ts), a question no longer
+   * asked, or, with no reach-out for it (its watch was only for trouble), a reply the heard tables have. Not known, it isn't.
+   */
+  private dealtWith(key: string, items: Map<string, WorkItem>): boolean {
+    const news = newsOf(key);
+    if (!news) return false;
+    const { itemId, asks, id } = news;
+    const item = items.get(itemId);
+    if (asks && item && !(item.pendingQuestion && (item.questionId ?? "") === id)) return true;
+    const runAt = asks ? 0 : Date.parse(id) || 0;
+    const about = this.store.reachOuts().filter((r) => r.news.itemId === itemId
+      && (asks ? !!r.news.question && (r.news.question.id ?? "") === id : r.kind === "reply" && Math.abs(r.news.seen.runAt - runAt) <= RUN_ENDS_MS));
+    if (about.length) return about.every((r) => r.state !== "untold");
+    return runAt > 0 && [this.store.starsSeen().get(itemId), ...this.store.heardAll(itemId)].some((s) => !!s && s.runAt >= runAt);
   }
 
   private async push(activity: Activity, push: BoardPush) {

@@ -2,7 +2,7 @@
 // kept, so the phone can fetch each one's audio, a restart loses nothing, and reading it again costs nothing.
 import { createHash } from "node:crypto";
 import type { AnalyticsSink } from "./analytics.ts";
-import type { DocSummary, PastReply, WorkItem } from "./adapter.ts";
+import type { DocSummary, PastReply, Report, WorkItem } from "./adapter.ts";
 import type { ReadDeps } from "./reads.ts";
 import type { Store } from "./store.ts";
 import { headTail, isNew } from "./briefing.ts";
@@ -416,10 +416,24 @@ export function inRange(replies: PastReply[], key: string): PastReply[] {
 }
 
 /**
+ * One of a reading's two reads of the computer, asked for with the other rather than after it. Call what this gives where
+ * it would have been asked for in turn: an answer already in is used if it `fits`; one that failed by then, or doesn't, is
+ * asked for now; one still out is waited for and never asked for twice, or a computer that hangs would be waited for twice.
+ */
+function ahead<T>(read: () => Promise<T>, fits: (got: T) => boolean): () => Promise<T | null> {
+  const ask = () => read().catch(() => null);
+  let answer: { got: T | null } | null = null;
+  const asked = ask().then((got) => (answer = { got }).got);
+  return () => (answer && (answer.got === null || !fits(answer.got)) ? ask() : asked);
+}
+
+/**
  * The readings for `ids` (every reply new to the user when omitted), newest first: each thread's latest reply. One the
  * briefing hasn't caught up with yet is refreshed first, so a reading is always of the reply `POST /api/read` takes.
- * Threads whose reply can't be read now are left out. A thread with several replies the user hasn't heard has them all
- * read in a row, oldest first. The reader asks for separate replies. Older phones and the thread page use one reading.
+ * Threads whose reply can't be read now are left out, and so is one whose report counts replies the user hasn't heard that
+ * its computer didn't give (`lacks`); when that leaves nothing to read, it fails. A thread with several replies the user
+ * hasn't heard has them all read in a row, oldest first. The reader asks for separate replies. Older phones and the thread
+ * page use one reading.
  */
 export async function prepare(deps: ReadingDeps, ids: string[] | null, asked: ReadingStyle): Promise<Reading[]> {
   const live = await deps.adapter.list().catch(() => undefined);
@@ -427,11 +441,16 @@ export async function prepare(deps: ReadingDeps, ids: string[] | null, asked: Re
   const wanted = ids ? new Set(ids) : null;
   const cards = view().cards.filter((c) => c.reply && (wanted ? wanted.has(c.itemId) : c.unread));
   const out: Reading[][] = cards.map(() => []);
+  let short: Error | null = null;
   // A few at a time: a rewrite takes seconds, and the phone waits for all of them.
   await mapLimit(cards, 4, async (first, i) => {
     let card = first;
     try {
-      const rep = await deps.adapter.report(card.itemId);
+      // One thread's replies are asked for with its report. Several threads already keep the computer busy.
+      const reported = deps.adapter.report(card.itemId);
+      const early = cards.length === 1 && first.unread && !first.newer && deps.adapter.replies
+        ? ahead(() => deps.adapter.replies!(first.itemId), (got) => got[0]?.messageId === card.reply!.messageId && got[0].text === rep.text) : null;
+      const rep = await reported;
       if (rep.reply && rep.reply.messageId !== card.reply!.messageId) {
         await deps.briefing.refresh([card.itemId], true);
         const fresh = view().cards.find((c) => c.itemId === card.itemId);
@@ -440,11 +459,15 @@ export async function prepare(deps: ReadingDeps, ids: string[] | null, asked: Re
       }
       const reply = card.reply!;
       // Every reply the user hasn't heard, when there's more than this one.
-      const all = card.unread ? await deps.adapter.replies?.(card.itemId).catch(() => null) : null;
+      const all = card.unread ? await (early ? early() : deps.adapter.replies?.(card.itemId).catch(() => null)) : null;
       const [readAt, visitedAt] = [deps.store.reads().get(card.itemId), live?.find((l) => l.id === card.itemId)?.visitedAt];
-      const several = all?.[0]?.messageId === reply.messageId ? latestParts(all, readAt, visitedAt) : [];
+      // From the one being read back: a newer one can land between the two reads.
+      const at = all?.findIndex((r) => r.messageId === reply.messageId) ?? -1, got = at < 0 ? null : all!.slice(at);
+      // Hearing the latest marks those before it heard: without them it isn't read, and it all stays new.
+      if (deps.adapter.replies && lacks(rep, got, readAt, visitedAt)) throw (short = new Error("the replies before its latest couldn't be read"));
+      const several = got ? latestParts(got, readAt, visitedAt) : [];
       const parts: Part[] = several.length > 1 ? several : [{ messageId: reply.messageId, at: reply.at, text: rep.text }];
-      const intro = several.length > 1 ? introFor(several, all!, readAt, visitedAt) : null;
+      const intro = several.length > 1 ? introFor(several, got!, readAt, visitedAt) : null;
       const { style, prompt } = await withLead(deps, card.itemId, asked, live, async () =>
         (all ?? (await deps.adapter.replies?.(card.itemId)))?.find((r) => r.messageId === parts[0].messageId)?.prompt);
       const docs = rep.docs?.length ? rep.docs : undefined;
@@ -456,8 +479,14 @@ export async function prepare(deps: ReadingDeps, ids: string[] | null, asked: Re
       deps.log(`reading: couldn't read ${card.itemId} (${describe(e)})`);
     }
   });
+  // The phone says it couldn't, and to try again. An empty answer would be "Nothing new to read."
+  if (short && !out.flat().length) throw short;
   return out.flat();
 }
+
+/** Whether a report counts a reply the user hasn't heard that `got` hasn't. Never when it doesn't count them, as an older connector's may not. */
+const lacks = (rep: Report, got: PastReply[] | null, readAt: string | undefined, visitedAt: string | null | undefined) =>
+  rep.earlier?.some((at) => isNew({ runId: null, messageId: "", at }, readAt, visitedAt) && !got?.some((r) => Date.parse(r.at) === Date.parse(at)));
 
 /** A reading's `messageIds`, when it's of several replies. */
 const idsOf = (parts: Pick<Part, "messageId">[]) => (parts.length > 1 ? { messageIds: parts.map((p) => p.messageId) } : {});
@@ -587,8 +616,12 @@ export function introOf(read: number, unheard: number | null): string {
  * and the reply's first sentence.
  */
 export async function pastReplies(deps: ReadDeps, itemId: string) {
+  return shownReplies(await deps.adapter.replies?.(itemId) ?? []);
+}
+
+export function shownReplies(replies: PastReply[]) {
   // Masked before they're cut: a cut could drop a credential's name and keep its value.
-  return (await deps.adapter.replies?.(itemId) ?? []).map((r, i) => ({
+  return replies.map((r, i) => ({
     messageId: r.messageId,
     finishedAt: r.at,
     prompt: r.prompt ? shownWhole(masked(r.prompt)) : null,
@@ -655,7 +688,16 @@ export async function prepareReplies(deps: ReadingDeps, itemId: string, messageI
     const doc = await prepareDocument(deps, itemId, docId, asked);
     return doc ? [doc] : [];
   }
-  const replies = await deps.adapter.replies?.(itemId) ?? [];
+  // The latest reply's report says which documents it links: asked for with the replies, unless the briefing knows of
+  // another latest reply. A reply that comes between the two has a report of its own, whose documents aren't this one's.
+  const card = deps.briefing.view().cards.find((c) => c.itemId === itemId);
+  const known = (card?.newer ?? card?.reply)?.messageId;
+  const newest = messageId.split("..").at(-1);
+  const ofThis = (rep: Report) => !rep.reply || rep.reply.messageId === newest;
+  const report = () => deps.adapter.report(itemId);
+  const asking = deps.adapter.replies?.(itemId);
+  const early = asking && (!known || known === newest) ? ahead(report, ofThis) : null;
+  const replies = await asking ?? [];
   const parts = inRange(replies, messageId);
   if (!parts.length) return [];
   const reply = parts.at(-1)!;
@@ -666,13 +708,39 @@ export async function prepareReplies(deps: ReadingDeps, itemId: string, messageI
   const intro = introFor(parts, replies, deps.store.reads().get(itemId), (live ?? item)?.visitedAt);
   const { style, prompt } = await withLead(deps, itemId, asked, undefined, async () => parts[0].prompt);
   const isLatest = replies[0].messageId === reply.messageId;
-  const repDocs = isLatest ? (await deps.adapter.report(itemId).catch(() => null))?.docs : undefined;
-  const docs = repDocs?.length ? repDocs : undefined;
+  const rep = isLatest ? await (early ? early() : report().catch(() => null)) : null;
+  const docs = rep?.docs?.length && ofThis(rep) ? rep.docs : undefined;
   const primary = docs?.find((d) => d.offer === "primary");
   const offer = primary && style.documents !== "off" && style.documents !== "after" ? docOfferLine(primary) : null;
   const source = { itemId, parts, intro, name, group, offer };
   // Latest by the live list, not the briefing, which may not have caught up with a reply just in.
   return prepareParts(deps, source, style, prompt, isLatest, docs);
+}
+
+/**
+ * The reading `prepare` gives of a thread's latest reply, made from its replies and report as `GET /api/replies` has just
+ * read them (`live`, the list as of then), so its page can show the reply at once: the same words, paragraphs and id, as
+ * written, without waiting for the briefing to catch up. Null when it might not come out the same, and the page waits for
+ * `prepare`'s: there are several replies the user hasn't heard and the briefing is behind them (it may read the newest
+ * alone), the reply changed between the two reads, the replies lack one its report counts, or it's longer than a page
+ * shows of a reply (`SHOWN_MAX`).
+ */
+export async function readingInHand(deps: ReadingDeps, itemId: string, replies: PastReply[], rep: Report | null, live: WorkItem[] | undefined, skipCode: boolean): Promise<Reading | null> {
+  const newest = replies[0];
+  if (!newest || !live || rep?.reply?.messageId !== newest.messageId || rep.text !== newest.text) return null;
+  const card = deps.briefing.view(live).cards.find((c) => c.itemId === itemId);
+  const item = live.find((i) => i.id === itemId);
+  const [readAt, visitedAt] = [deps.store.reads().get(itemId), item?.visitedAt];
+  const parts = latestParts(replies, readAt, visitedAt);
+  if (parts.length > 1 && card?.reply?.messageId !== newest.messageId) return null;
+  if (lacks(rep, replies, readAt, visitedAt)) return null;
+  if (parts.reduce((n, p) => n + p.text.length, 0) > SHOWN_MAX) return null;
+  const primary = rep.docs?.find((d) => d.offer === "primary");
+  const source = {
+    itemId, parts, intro: introFor(parts, replies, readAt, visitedAt), offer: primary ? docOfferLine(primary) : null,
+    name: card?.handle ?? deps.briefing.names().get(itemId) ?? item?.title ?? "that thread", group: card?.group ?? item?.group ?? "",
+  };
+  return (await prepareParts(deps, source, { skipCode, adapted: false, leadIn: "none" }, null, true, rep.docs?.length ? rep.docs : undefined))[0] ?? null;
 }
 
 /**

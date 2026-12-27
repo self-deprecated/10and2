@@ -2,9 +2,9 @@
 // `personWrote`): which messages each work system marks as a person's, and 10 & 2's own sends left out by what the Ledger
 // recorded as they went. Records shaped as each work system writes them (their keys and provenance values; the words are
 // made up).
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { appendFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -18,9 +18,18 @@ import { Ledger } from "../src/ledger.ts";
 import { Local } from "../src/local.ts";
 import { parsePolicy } from "../src/policy.ts";
 import { digestOf, newest, typedOf, type Write } from "../src/typed.ts";
+import { removeDir } from "./fixtures/platform.ts";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const T = Date.parse("2026-11-14T03:00:00Z");
+
+/** An empty transcript, and a record written to it as Claude Code does, and read. */
+function transcript(t: TestContext): Transcript {
+  const dir = mkdtempSync(join(tmpdir(), "typed-"));
+  t.after(() => removeDir(dir));
+  return new Transcript(join(dir, `${randomUUID()}.jsonl`));
+}
+const write = (t: Transcript, record: object) => { appendFileSync(t.path, JSON.stringify(record) + "\n"); t.read(); };
 
 /** Claude Code's records as 2.1.312 to 2.1.325 write them (read from real transcripts). */
 const typed = (at: number, content: string) => ({
@@ -32,7 +41,7 @@ const notice = (at: number) => ({
   turnOrigin: "task_notification", message: { role: "user", content: "<task-notification>\n<task-id>b7x2</task-id>\n<status>completed</status>\n</task-notification>" },
 });
 
-test("Claude Code: typed prompts, slash and shell commands typed are a person's; notices, another session's message (10 & 2's own follow-up), headless and SDK prompts and command output aren't", () => {
+test("Claude Code: typed prompts, slash and shell commands typed are a person's; notices, another session's message (10 & 2's own follow-up), headless and SDK prompts and command output aren't", (ctx) => {
   assert.equal(claudeWrote(typed(T, "Fix the flaky test.")), true);
   assert.equal(claudeWrote({ type: "user", entrypoint: "cli", message: { content: "<command-name>/compact</command-name>\n<command-message>compact</command-message>" } }), true, "a slash command typed (its record says nothing more)");
   assert.equal(claudeWrote({ type: "user", entrypoint: "cli", message: { content: "<bash-input>ssh prism</bash-input>" } }), true, "a shell command typed with !");
@@ -47,10 +56,10 @@ test("Claude Code: typed prompts, slash and shell commands typed are a person's;
   assert.equal(claudeWrote({ type: "user", message: { content: "<bash-stdout>ok</bash-stdout><bash-stderr></bash-stderr>" } }), false);
   assert.equal(claudeWrote({ ...typed(T, "Meta."), isMeta: true }), false);
 
-  const t = new Transcript("/nowhere.jsonl");
-  t.apply(typed(T, "Start the migration."));
-  t.apply(notice(T + 60_000));
-  t.apply(typed(T + 120_000, "Now open the PR."));
+  const t = transcript(ctx);
+  write(t, typed(T, "Start the migration."));
+  write(t, notice(T + 60_000));
+  write(t, typed(T + 120_000, "Now open the PR."));
   assert.deepEqual(t.writes, [
     { at: iso(T), digest: digestOf("Start the migration."), desk: true, first: true },
     { at: iso(T + 120_000), digest: digestOf("Now open the PR."), desk: true },
@@ -60,52 +69,52 @@ test("Claude Code: typed prompts, slash and shell commands typed are a person's;
 // The Skeptic on 3.10: a prompt typed while Claude Code is busy is written once it takes it, as `promptSource` "queued"
 // (Claude Code 2.1.321 in the harness: origin human, entrypoint cli). Coming back to a busy session and typing is the
 // commonest way back from Away.
-test("Claude Code: a prompt typed while it was busy (queued) and a suggested prompt sent are a person's at this computer; another session's queued message still isn't", () => {
+test("Claude Code: a prompt typed while it was busy (queued) and a suggested prompt sent are a person's at this computer; another session's queued message still isn't", (ctx) => {
   assert.equal(claudeWrote({ ...typed(T, "Also fix the README."), promptSource: "queued" }), true);
   assert.equal(claudeWrote({ ...typed(T, "Run the tests."), promptSource: "suggestion_accepted" }), true);
   assert.equal(claudeWrote({ ...typed(T, "Carry on."), promptSource: "queued", origin: { kind: "peer" }, turnOrigin: "peer" }), false, "10 & 2's inbox message, queued");
   assert.equal(claudeWrote({ ...typed(T, "Go."), promptSource: "queued", entrypoint: "sdk-cli" }), false);
-  const t = new Transcript("/nowhere.jsonl");
-  t.apply(typed(T, "Refactor billing."));
-  t.apply({ type: "queue-operation", operation: "enqueue", timestamp: iso(T + 90_000), content: "Also fix the README." });
-  t.apply({ ...typed(T + 95_000, "Also fix the README."), promptSource: "queued" });
+  const t = transcript(ctx);
+  write(t, typed(T, "Refactor billing."));
+  write(t, { type: "queue-operation", operation: "enqueue", timestamp: iso(T + 90_000), content: "Also fix the README." });
+  write(t, { ...typed(T + 95_000, "Also fix the README."), promptSource: "queued" });
   assert.deepEqual(typedOf("claude:x", t.writes, []), { at: iso(T + 90_000), desk: iso(T + 90_000) });
 });
 
 // The Skeptic on 3.9 and 3.10: Claude Code writes a queued prompt only once it takes it, with that time, which can be the
 // end of a long run; it wrote a `queue-operation` enqueue with the same words as it was typed. Records as 2.1.321 writes
 // them in the harness (typed 21:49:34.613, enqueued 34.616, the busy turn's end 41.842, the queued record 41.867).
-test("Claude Code: a prompt typed while it was busy is dated when it was typed (its enqueue), not when Claude Code took it; with no enqueue, no later than the run it waited behind", () => {
-  const t = new Transcript("/nowhere.jsonl");
-  t.apply(typed(T, "Run the whole suite."));
-  t.apply({ type: "queue-operation", operation: "enqueue", timestamp: iso(T + 2 * 60_000), content: "Also fix the README." });
-  t.apply({ type: "queue-operation", operation: "enqueue", timestamp: iso(T + 3 * 60_000), content: "<cross-session-message from-name=\"10 & 2\" from-mode=\"prompting\">\nCarry on.\n</cross-session-message>" });
-  t.apply({ type: "queue-operation", operation: "dequeue", timestamp: iso(T + 32 * 60_000) });
-  t.apply({ type: "assistant", uuid: randomUUID(), timestamp: iso(T + 32 * 60_000), message: { content: [{ type: "text", text: "Suite passes." }], stop_reason: "end_turn" } });
-  t.apply({ ...typed(T + 32 * 60_000 + 30, "Also fix the README."), promptSource: "queued" });
+test("Claude Code: a prompt typed while it was busy is dated when it was typed (its enqueue), not when Claude Code took it; with no enqueue, no later than the run it waited behind", (ctx) => {
+  const t = transcript(ctx);
+  write(t, typed(T, "Run the whole suite."));
+  write(t, { type: "queue-operation", operation: "enqueue", timestamp: iso(T + 2 * 60_000), content: "Also fix the README." });
+  write(t, { type: "queue-operation", operation: "enqueue", timestamp: iso(T + 3 * 60_000), content: "<cross-session-message from-name=\"10 & 2\" from-mode=\"prompting\">\nCarry on.\n</cross-session-message>" });
+  write(t, { type: "queue-operation", operation: "dequeue", timestamp: iso(T + 32 * 60_000) });
+  write(t, { type: "assistant", uuid: randomUUID(), timestamp: iso(T + 32 * 60_000), message: { content: [{ type: "text", text: "Suite passes." }], stop_reason: "end_turn" } });
+  write(t, { ...typed(T + 32 * 60_000 + 30, "Also fix the README."), promptSource: "queued" });
   assert.deepEqual(typedOf("claude:x", t.writes, []), { at: iso(T + 2 * 60_000), desk: iso(T + 2 * 60_000) }, "typed 2 minutes in, not 32");
   // One whose enqueue isn't there (a transcript rotated, its words edited in the queue): no later than the run it waited
   // behind began, so it neither ends Away late nor takes that run's reply as seen.
-  const u = new Transcript("/nowhere.jsonl");
-  u.apply(typed(T, "Run the whole suite."));
-  u.apply({ ...typed(T + 32 * 60_000, "Then the docs."), promptSource: "queued" });
+  const u = transcript(ctx);
+  write(u, typed(T, "Run the whole suite."));
+  write(u, { ...typed(T + 32 * 60_000, "Then the docs."), promptSource: "queued" });
   assert.equal(u.writes.at(-1)!.at, iso(T));
   // Typed in the ordinary way, its own time, enqueue or not.
-  u.apply({ type: "queue-operation", operation: "enqueue", timestamp: iso(T + 40 * 60_000), content: "Ship it." });
-  u.apply(typed(T + 41 * 60_000, "Ship it."));
+  write(u, { type: "queue-operation", operation: "enqueue", timestamp: iso(T + 40 * 60_000), content: "Ship it." });
+  write(u, typed(T + 41 * 60_000, "Ship it."));
   assert.equal(u.writes.at(-1)!.at, iso(T + 41 * 60_000));
   // That enqueue was its: a later queued "Ship it." with none of its own isn't dated by it.
-  u.apply({ ...typed(T + 50 * 60_000, "Ship it."), promptSource: "queued" });
+  write(u, { ...typed(T + 50 * 60_000, "Ship it."), promptSource: "queued" });
   assert.equal(u.writes.at(-1)!.at, iso(T + 41 * 60_000));
 });
 
 // The Skeptic on 3.9 and 3.10: Claude Code also takes a person's turn relayed from Slack or an email, and marks its record
 // so (read from 2.1.321's binary; unmeasured): a person's, away from a computer.
-test("Claude Code: a turn relayed from Slack or an email is a person's, but not at this computer", () => {
-  const t = new Transcript("/nowhere.jsonl");
-  t.apply(typed(T, "Start the migration."));
-  t.apply({ ...typed(T + 60_000, "How's it going?"), verifiedSlackHumanTurn: true });
-  t.apply({ ...typed(T + 120_000, "Ship it."), emailSenderTurn: "me@example.invalid" });
+test("Claude Code: a turn relayed from Slack or an email is a person's, but not at this computer", (ctx) => {
+  const t = transcript(ctx);
+  write(t, typed(T, "Start the migration."));
+  write(t, { ...typed(T + 60_000, "How's it going?"), verifiedSlackHumanTurn: true });
+  write(t, { ...typed(T + 120_000, "Ship it."), emailSenderTurn: "me@example.invalid" });
   assert.deepEqual(typedOf("claude:x", t.writes, []), { at: iso(T + 120_000), desk: iso(T) });
 });
 

@@ -105,7 +105,7 @@ export class WatchedReplies {
       // Reading/hearing or unstarring while the report was fetched wins over this poll.
       const seen = store.starsSeen().get(id);
       if (!seen || !reply || !(Date.parse(reply.at) > seen.runAt)) return;
-      if (!isNew(reply, store.reads().get(id), item.visitedAt)) return;
+      if (!isNew(reply, store.readReply(id), item.visitedAt)) return;
       replies.push({ itemId: id, messageId: reply.messageId, finishedAt: new Date(reply.at).toISOString(), name: spokenTitle(item.title), group: item.group });
     });
     const watching = [...store.stars()];

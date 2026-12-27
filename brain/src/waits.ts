@@ -617,23 +617,42 @@ export class Waits {
 
   /** The user unstarred a thread: automatic watches stop following it, even if it already replied, and end if nothing is left. */
   unwatch(itemId: string) {
+    if (this.leave((id) => id === itemId, (w) => w.auto)) this.notify();
+  }
+
+  /**
+   * A computer was removed: every wait stops watching its threads, whose news goes too, and ends if nothing is left. A
+   * look under way still has its threads, so it's given up and made again.
+   */
+  forget(prefix: string) {
+    if (!this.leave((id) => id.startsWith(prefix), () => true)) return;
+    this.generation++;
+    this.notify();
+    this.changed();
+  }
+
+  /** Takes the threads `gone` out of the waits `of`: whether any had one. */
+  private leave(gone: (itemId: string) => boolean, of: (w: Wait) => boolean): boolean {
     let changed = false;
     for (const w of [...this.waits.values()]) {
-      if (!w.auto || !w.items.some((i) => i.itemId === itemId)) continue;
-      w.items = w.items.filter((i) => i.itemId !== itemId);
-      w.replies = w.replies.filter((r) => r.itemId !== itemId);
+      const left = of(w) ? w.items.filter((i) => gone(i.itemId)) : [];
+      if (!left.length) continue;
+      w.items = w.items.filter((i) => !gone(i.itemId));
+      w.replies = w.replies.filter((r) => !gone(r.itemId));
       if (!w.replies.length) {
         w.ready = null;
         delete w.readyAt;
+        delete w.rungAt;
       }
-      this.callOff(w, itemId);
+      if (!w.auto && w.items.length === 1) w.handle = w.items[0].handle;
+      for (const i of left) this.callOff(w, i.itemId);
       changed = true;
       if (!w.items.length) {
-        this.log(`wait ${w.conversationId}: nothing starred left to wait for`);
+        this.log(`wait ${w.conversationId}: nothing left to wait for`);
         this.drop(w.conversationId);
       } else this.save(w);
     }
-    if (changed) this.notify();
+    return changed;
   }
 
   /** The user stayed on the call after all: this conversation's wait is dropped, and the session watches instead. */

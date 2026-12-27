@@ -292,16 +292,29 @@ export type ThreadPurpose = {
 /** One day's spend on one operation, on Driver's key or the account's own (`own`). */
 export type CostDay = { day: string; op: string; own: boolean; usd: number; requests: number; seconds: number };
 
+/** The rules, reach-outs and deliveries as `Store.asOne` first read them, `by`: each fact's deliveries. */
+type Shared = { rules?: { id: string; rule: string }[]; reachOuts?: ReachOut[]; deliveries?: Delivery[]; by?: Map<string, Delivery[]> };
+const WRITES_SHARED = /^(?!\s*SELECT\b)[^]*\b(rules|reach_outs|deliveries)\b/i;
+
 export class Store {
   readonly db: SqlDb;
+  /** Set only while `asOne` runs, until it's misused (`unshare`); `asking`: how many are running, one in another. */
+  private shared: Shared | null = null;
+  private asking = 0;
+  private misuseSaid = false;
+  private misuseLog: (m: string) => void = () => {};
 
   /** A file (or `:memory:`) opened with `node:sqlite`, or a database already open (a Durable Object's). */
   constructor(path: string | SqlDb) {
-    if (typeof path === "string") {
-      if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-      this.db = nodeSql(new DatabaseSync(path));
-      this.db.exec("PRAGMA journal_mode = WAL;");
-    } else this.db = path;
+    if (typeof path === "string" && path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    const db = typeof path === "string" ? nodeSql(new DatabaseSync(path)) : path;
+    // Every statement, the store's own and any other through `db`, so no write can leave `asOne` with old rows.
+    const checked = (sql: string) => {
+      if (this.shared && WRITES_SHARED.test(sql)) this.unshare(`a write (${sql.slice(0, 60)})`);
+      return sql;
+    };
+    this.db = { ...db, exec: (sql) => db.exec(checked(sql)), prepare: (sql) => db.prepare(checked(sql)) };
+    if (typeof path === "string") this.db.exec("PRAGMA journal_mode = WAL;");
     // Before the first release the proposals table changed shape; proposals are short-lived, so drop it.
     const cols = (this.db.prepare("PRAGMA table_info(proposals)").all() as any[]).map((c) => c.name);
     if (cols.length && !cols.includes("created_from")) this.db.exec("DROP TABLE proposals");
@@ -919,6 +932,10 @@ export class Store {
   reads(): Map<string, string> {
     return new Map((this.db.prepare("SELECT item_id, reply_at FROM reads").all() as any[]).map((r) => [r.item_id, r.reply_at]));
   }
+  /** `reads`, for one item. */
+  readReply(itemId: string): string | undefined {
+    return (this.db.prepare("SELECT reply_at FROM reads WHERE item_id = ?").get(itemId) as any)?.reply_at;
+  }
   /** Replies heard or answered that the system hasn't been told about yet. */
   pendingVisits(): { itemId: string; runId: string | null; messageId: string; watermark: string }[] {
     return (this.db.prepare("SELECT item_id, run_id, message_id, watermark FROM reads WHERE visit_pending = 1").all() as any[])
@@ -1175,8 +1192,40 @@ export class Store {
   saveObservation(itemId: string, obs: string) {
     this.db.prepare("INSERT INTO observations VALUES (?, ?) ON CONFLICT(item_id) DO UPDATE SET obs = excluded.obs").run(itemId, obs);
   }
+  /**
+   * Runs `fn` over one read of the rules, reach-outs and deliveries, each read when it's first asked for: for a
+   * working-out that asks for them many times and changes nothing (`Engine.times`). What was read goes when `fn` is
+   * over, thrown or not. `fn` writes none of them, doesn't await, and changes nothing it's given. Should it write or
+   * await all the same, `log` is told once and it reads the tables as it would without this (`unshare`): every request
+   * asks what's due, so a throw here would fail them all. The tests fail on it (one-read.ts).
+   */
+  asOne<T>(fn: () => T, log: (m: string) => void): T {
+    if (!this.asking++) this.shared = {};
+    this.misuseLog = log;
+    try {
+      const out = fn();
+      // What follows its await runs after this, over the tables as they are then.
+      if (out instanceof Promise) this.unshare("an await");
+      return out;
+    } finally {
+      if (!--this.asking) this.shared = null;
+    }
+  }
+  /**
+   * From here to the end of the outermost `asOne`, every question reads the tables. Not only the rows read so far go:
+   * ones read after a write that's then rolled back would be wrong too.
+   */
+  private unshare(why: string) {
+    this.shared = null;
+    if (this.misuseSaid) return;
+    this.misuseSaid = true;
+    this.misuseLog(`store: ${why} inside asOne, which only reads: it read the tables again for the rest`);
+  }
   /** Every rule row, as written: each is checked where it's read (engine.ts), so one bad row loses only itself. */
   ruleRows(): { id: string; rule: string }[] {
+    return this.shared ? (this.shared.rules ??= this.readRuleRows()) : this.readRuleRows();
+  }
+  private readRuleRows(): { id: string; rule: string }[] {
     return (this.db.prepare("SELECT id, rule FROM rules").all() as any[]).map((r) => ({ id: r.id, rule: r.rule }));
   }
   saveRule(id: string, rule: unknown) {
@@ -1202,6 +1251,9 @@ export class Store {
   }
   /** The reach-outs, oldest first; a row that doesn't parse is skipped and told to `bad`. */
   reachOuts(bad?: (key: string, why: string) => void): ReachOut[] {
+    return this.shared && !bad ? (this.shared.reachOuts ??= this.readReachOuts()) : this.readReachOuts(bad);
+  }
+  private readReachOuts(bad?: (key: string, why: string) => void): ReachOut[] {
     return (this.db.prepare("SELECT key, reach FROM reach_outs ORDER BY at, key").all() as any[]).flatMap((r) => {
       try {
         const o = JSON.parse(r.reach);
@@ -1239,6 +1291,11 @@ export class Store {
   }
   /** Every delivery, or one fact's. */
   deliveries(key?: string): Delivery[] {
+    if (!this.shared) return this.readDeliveries(key);
+    const all = (this.shared.deliveries ??= this.readDeliveries());
+    return key === undefined ? all : ((this.shared.by ??= Map.groupBy(all, (d) => d.key)).get(key) ?? []);
+  }
+  private readDeliveries(key?: string): Delivery[] {
     const rows = (key === undefined ? this.db.prepare("SELECT * FROM deliveries ORDER BY at").all() : this.db.prepare("SELECT * FROM deliveries WHERE key = ? ORDER BY at").all(key)) as any[];
     return rows.map((r) => ({
       key: r.key, channel: r.channel, state: r.state, at: r.at,

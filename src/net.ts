@@ -61,3 +61,33 @@ export function linkAgent(url: string, env = process.env): http.Agent | undefine
   const options = { proxyEnv: env } as http.AgentOptions;
   return url.startsWith("wss:") ? new https.Agent(options) : new http.Agent(options);
 }
+
+/**
+ * How long 10 & 2 at the link's address takes to answer a new connection, or null for not within `ms`. It's dialled as
+ * the link is, and the link isn't touched. `/health` says the way there is good: it's answered without waking a cloud
+ * brain, and isn't counted against its limits. `/connector/me` is answered by the object that holds the link, or a brain
+ * of your own says it has none. Any other answer (a captive portal, a proxy, "slow down") is null.
+ */
+export function answers(brain: string, path: "/health" | "/connector/me", token: string | null, ms: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    const asked = performance.now();
+    const url = new URL(path, brain.replace(/^ws/, "http"));
+    const done = (ok: boolean) => { clearTimeout(timer); resolve(ok ? performance.now() - asked : null); };
+    const timer = setTimeout(() => { done(false); req.destroy(); }, ms);
+    const req = (url.protocol === "https:" ? https : http).get(url, { agent: linkAgent(brain) ?? false, ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}) }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => { if (body.length < 65_536) body += chunk; });
+      res.on("error", () => done(false));
+      res.on("end", () => {
+        let said: any = null;
+        try { said = JSON.parse(body); } catch { /* not 10 & 2 */ }
+        if (!said || typeof said !== "object") done(false);
+        // `ready`: Enterprise's.
+        else if (path === "/health") done(res.statusCode === 200 && typeof (said.ok ?? said.ready) === "boolean");
+        else done(res.statusCode === 200 || (res.statusCode === 404 && said.error === "not found"));
+      });
+    });
+    req.on("error", () => done(false));
+  });
+}

@@ -25,6 +25,7 @@ import { fakeBun } from "./fixtures/opencode/bun.ts";
 import { assertPrivate, nodeCommand, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
+import { named } from "../src/wording.ts";
 
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 3000 * SLOW) {
@@ -324,7 +325,7 @@ test("new work starts in 10 & 2's own server, or in a terminal open in that proj
   assert.equal(there.body.agent, "plan"); assert.equal(there.body.title, undefined, "no title: OpenCode names it");
   assert.equal(fake.writes().find((w) => w.path.endsWith("/prompt_async"))!.body.agent, "plan");
   // Refused in words: more than the ceiling, and a model (it lists none to 10 & 2 yet).
-  assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: { ...profile, runtimeMode: "full-access" } }), "The Normal profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json.");
+  assert.equal(named((await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile: { ...profile, runtimeMode: "full-access" } }))!), "The Normal profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json.");
   assert.deepEqual(h.adapter.places()[0]!.models, []);
   assert.equal(await h.adapter.check({ kind: "start_work", placeId: place, message: "x", profile, model: "anthropic/claude-opus-5-5" }), "OpenCode can't start on a chosen model through 10 & 2 yet.");
 });

@@ -1,4 +1,4 @@
-// What 10 & 2 for Mac (mac/) runs: `10and2 app`, and setup and agents with `--events` and `--choice`.
+// What 10 & 2 Connect (mac/) runs: `10and2 app`, and setup and agents with `--events` and `--choice`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -17,7 +17,7 @@ import { NODE, removeDir, WINDOWS } from "./fixtures/platform.ts";
 
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const credential = `dc1.${Buffer.from("user_abc123").toString("base64url")}.${"d".repeat(22)}.${"s".repeat(43)}`;
-const APP = "/Applications/10 & 2 for Mac.app/Contents";
+const APP = "/Applications/10 & 2 Connect.app/Contents";
 const script = `${APP}/Resources/node_modules/10and2/bin/10and2.js`, node = `${APP}/Helpers/Connector.app/Contents/MacOS/10and2`;
 
 function temp(t: { after: (f: () => void) => void }) {
@@ -34,9 +34,9 @@ test("the copy in the app is known by where it is, and its login service runs th
   assert.ok(!checkout({ program: [node, script], path: "/usr/bin" }));
   const plist = launchAgent({ program: [node, script], path: "/usr/bin" }, "/tmp/log");
   assert.match(plist, new RegExp(`<key>AssociatedBundleIdentifiers</key><string>${MAC_APP_ID}</string>`));
-  assert.ok(plist.includes("/Applications/10 &amp; 2 for Mac.app/"));
+  assert.ok(plist.includes("/Applications/10 &amp; 2 Connect.app/"));
   assert.doesNotMatch(launchAgent({ program: ["/opt/homebrew/bin/10and2"], path: "/usr/bin" }, "/tmp/log"), /AssociatedBundle/);
-  assert.match(privacyHelp("Documents Folder", "10 & 2 for Mac"), /turn on Documents Folder under “10 & 2 for Mac”/);
+  assert.match(privacyHelp("Documents Folder", "10 & 2 Connect"), /turn on Documents Folder under “10 & 2 Connect”/);
 });
 
 test("npm's 10and2 on PATH isn't what the app's login service runs", { skip: WINDOWS }, (t) => {
@@ -141,7 +141,7 @@ test("the app's setup: only events on standard output, the browser left to the a
 });
 
 test("the app in the Trash: its connector takes out what it added and stops; put back, the hooks return", { skip: WINDOWS }, async (t) => {
-  const dir = temp(t), app = join(dir, "10 & 2 for Mac.app"), pkg = join(app, "Contents", "Resources", "node_modules", "10and2");
+  const dir = temp(t), app = join(dir, "10 & 2 Connect.app"), pkg = join(app, "Contents", "Resources", "node_modules", "10and2");
   // Where the app has it, running these sources: the test doesn't need a build.
   mkdirSync(join(pkg, "bin"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), `{"type":"module"}`);
@@ -167,7 +167,7 @@ test("the app in the Trash: its connector takes out what it added and stops; put
   };
   const hooks = start("hooks", "install");
   assert.equal(await hooks.ended, 0, hooks.out());
-  assert.ok(settings().includes("10 & 2 for Mac.app"));
+  assert.ok(settings().includes("10 & 2 Connect.app"));
 
   const first = start("run");
   await until("it never started", () => first.out().includes("linking to"), first.out);
@@ -178,7 +178,7 @@ test("the app in the Trash: its connector takes out what it added and stops; put
 
   renameSync(join(dir, "Trash"), app);
   const second = start("run");
-  await until("the hooks never came back", () => settings().includes("10 & 2 for Mac.app"), second.out);
+  await until("the hooks never came back", () => settings().includes("10 & 2 Connect.app"), second.out);
   second.child.kill("SIGTERM");
   assert.equal(await second.ended, 0);
 });

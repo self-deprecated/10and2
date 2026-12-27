@@ -24,7 +24,7 @@ export const norm = (s: string) => s.normalize("NFC").toLowerCase()
   .replace(/\b0?(\d{1,2})(?::(\d\d))?(?=\s*(?:am|pm)\b)/g, (_, hour, minute) => minute && minute !== "00" ? hour + " " + Number(minute) : hour)
   .match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu)?.join(" ") ?? "";
 
-const STOP = new Set(
+export const STOP = new Set(
   "a an and the to of in on for with then that this these those it its is be by at from one ones thread threads please just".split(" "),
 );
 /** Crude stem so "settle"/"settles"/"settled"/"settling" and "rollouts"/"rollout" meet. */
@@ -369,7 +369,10 @@ export function mentions(said: string | Heard, name: string): boolean {
 
 export type Named = { id: string; handle: string; group: string; title: string };
 
-/** Makes every handle sound distinct (`sayKey`): a duplicate gets "in <group>", then a number if still clashing. */
+/**
+ * Makes every handle sound distinct (`sayKey`): a duplicate gets "in <group>", then "number 2" after its name if it still
+ * clashes. Never after the group: "in shop, on Laptop 2" reads as a second computer.
+ */
 export function uniqueHandles(items: Named[]): Map<string, string> {
   const out = new Map<string, string>();
   const byHandle = new Map<string, Named[]>();
@@ -383,14 +386,14 @@ export function uniqueHandles(items: Named[]): Map<string, string> {
   const next = new Map<string, number>();
   for (const group of byHandle.values()) {
     for (const it of group) {
-      let h = it.handle.trim() || it.title;
-      if (group.length > 1) h = `${h} in ${it.group}`;
-      const base = h;
-      const key = sayKey(base);
+      const name = it.handle.trim() || it.title;
+      const place = group.length > 1 ? ` in ${it.group}` : "";
+      let h = name + place;
+      const key = sayKey(h);
       let candidate = key;
       let n = next.get(key) ?? 2;
       while (taken.has(candidate)) {
-        h = `${base} ${n++}`;
+        h = `${name} number ${n++}${place}`;
         candidate = sayKey(h);
       }
       if (candidate !== key) next.set(key, n);
@@ -399,6 +402,21 @@ export function uniqueHandles(items: Named[]): Map<string, string> {
     }
   }
   return out;
+}
+
+/**
+ * What `uniqueHandles` made of a thread's name, as keys: the name itself, without the place it added, and the number it
+ * was given, if any. A place or number that's in the thread's own title is part of its name.
+ */
+function ownName(n: Named): { name: string; number: string | null } {
+  const title = sayKey(spokenTitle(n.title));
+  const handle = sayKey(n.handle);
+  if (handle === title) return { name: handle, number: null };
+  // As one key: "in No project" is said "with no project".
+  const place = ` ${sayKey(`in ${n.group}`)}`;
+  const name = handle.endsWith(place) ? handle.slice(0, -place.length) : handle;
+  const [, base, number] = (name !== title && /^(.+) number (\d+)$/.exec(name)) || [];
+  return base ? { name: base, number: number! } : { name, number: null };
 }
 
 /** Where a thread is, as said after its name: "in driver", "in expo, on Quartz", "with no project, on Lattice". */
@@ -537,13 +555,22 @@ export function pickAction(spoken: string, open: Named[], settled: Named[] = [],
     const group = sayKey(n.group);
     const [, base, machine] = /^(.*), on (.+)$/i.exec(n.group) ?? [];
     const project = base ? sayKey(base) : group;
-    // A generated “in project 2” is part of the exact handle only. It never gives the title extra words.
-    const names = handle === title || handle.startsWith(title + " in " + group) ? [title] : [title, handle];
-    const inName = (q: string) => names.some((name) => shortened(q, name));
+    // A generated “in project” is part of the exact handle only. It never gives the title extra words.
+    const { name: named, number } = ownName(n);
+    const names = [title, named];
+    // Its generated number counts only after words of its name: "page number 2", or "page 2" where the name has no
+    // number of its own ("bug 2" isn't the second "Fix bug 3"). "Number 2" alone is a place in a rundown, never a thread,
+    // and a name with no letters ("2026") has to be said whole.
+    const numbered = (q: string) => {
+      const [, words, said] = /^(.+?)( number)? \d+$/.exec(q) ?? [];
+      return number !== null && !!words && q.endsWith(` ${number}`)
+        && (words.split(" ").some((w) => /\p{L}/u.test(w) && !STOP.has(w) && w !== "number") || (!!said && names.includes(words))) && names.some((name) => (!!said || !/\p{N}/u.test(name)) && shortened(words, name));
+    };
+    const inName = (q: string) => names.some((name) => shortened(q, name)) || numbered(q);
     const place = bare.replace(/ project$/, "");
     if (place && (place === project || place === group)) return true;
     if (inName(bare)) return true;
-    for (const suffix of [" in " + group, " in " + project, ...(machine ? [" on " + sayKey(machine)] : [])]) {
+    for (const suffix of [` ${sayKey(`in ${n.group}`)}`, ...(base ? [` ${sayKey(`in ${base}`)}`] : []), ...(machine ? [" on " + sayKey(machine)] : [])]) {
       if (bare.endsWith(suffix) && inName(bare.slice(0, -suffix.length))) return true;
     }
     return !!filler && !/\p{N}/u.test(title) && inName(filler);
@@ -582,7 +609,11 @@ export function resolve(spoken: string, items: Named[]): Resolution {
       const h = new Set(keyWords(it.handle));
       const t = new Set(keyWords(it.title));
       const g = new Set(keyWords(it.group));
-      const named = q.filter((w) => h.has(w) || t.has(w)).length;
+      // A number the brain gave it says which of two, never what it's called: "number 2" alone names nothing.
+      // Nor does the place in its handle, for either of the two: "on Laptop" isn't the one without a number.
+      const { name, number } = ownName(it);
+      const own = number === null && !items.some((o) => o !== it && o.title === it.title && o.group === it.group) ? h : new Set(keyWords(name));
+      const named = q.filter((w) => own.has(w) || t.has(w)).length;
       const covered = q.filter((w) => h.has(w) || t.has(w) || g.has(w)).length;
       const score = q.reduce((s, w) => s + (h.has(w) ? 2 : t.has(w) ? 1 : 0), 0);
       // Words in the candidate's handle the user didn't say: fewer means a tighter match.

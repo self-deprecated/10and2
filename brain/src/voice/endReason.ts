@@ -89,6 +89,16 @@ const ENDS_CALL: ReadonlySet<string> = new Set<EndReason["kind"]>([
   "max_duration", "connection_closed", "closed", "goodbye", "idle", "out_of_credits", "demo_over", "ended_by_staff", "shutdown", "stopped_before_start", "tools_refused",
 ]);
 
+/**
+ * The phone may still be busy with the call, or on its way back to it: it reads a reply out, records one, or opens the
+ * next session. It would drop a ring (Ring.swift `busy`, Ring.kt `isActive`). When it's over without another session, it
+ * says so with a stop. Not a hold: the brain sees that by the phone's asks.
+ */
+export function phoneGoesOn(kind: string): boolean {
+  return GOES_ON.has(kind);
+}
+const GOES_ON: ReadonlySet<string> = new Set<EndReason["kind"]>(["reading", "dictating", "rollover", "replaced", "connection_closed"]);
+
 /** The user was on the line for these endings, so what Driver had said counts as heard. */
 export function deliberate(reason: EndReason): boolean {
   return reason.kind === "goodbye" || reason.kind === "paused" || reason.kind === "waiting" || reason.kind === "reading" || reason.kind === "dictating" || reason.kind === "idle" ||

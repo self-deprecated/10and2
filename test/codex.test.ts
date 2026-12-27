@@ -17,6 +17,7 @@ import { FakeCodex, HANG } from "./fixtures/codex/fake-daemon.ts";
 import { NODE, removeDir, SLOW } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
+import { named } from "../src/wording.ts";
 
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(test: () => boolean | Promise<boolean>, ms = 3000) {
@@ -399,7 +400,8 @@ test("new work: plan profiles start in plan mode; more than the ceiling is refus
   assert.deepEqual(fake.last("turn/start").collaborationMode, { mode: "plan", settings: { model: "mock-model", reasoning_effort: null, developer_instructions: null } });
   assert.deepEqual({ a: fake.last("thread/start").approvalPolicy, s: fake.last("thread/start").sandbox }, { a: "untrusted", s: "read-only" });
   const full: LaunchProfile = { name: "Full", workspace: "root", runtimeMode: "full-access", interactionMode: "default" };
-  assert.deepEqual(await adapter.execute({ kind: "start_work", placeId: place, message: "x", profile: full }, "full"),
+  const refused = await adapter.execute({ kind: "start_work", placeId: place, message: "x", profile: full }, "full");
+  assert.deepEqual(refused.ok ? refused : { ...refused, error: named(refused.error) },
     { ok: false, error: "The Full profile (full-access) asks for more access than this machine allows (permission ceiling: auto). Run `10and2 agents` on this computer or raise `maxRuntimeMode` in connector.json." });
   assert.equal(fake.count("thread/start"), 1);
 });

@@ -977,7 +977,14 @@ type Arrival = {
    */
   back?: (() => void)[];
   stuck?: true;
+  /** Lines of its own the call must have said (`ownLine`): a hold's, a send for later's. Each with what's heard with it. */
+  lines?: Map<string, (() => void)[]>;
 };
+
+/** `s`, sentence by sentence, one utterance run on to the next too ("on Quartz.API replied"), without splitting mid-word dots ("Node.js", "ASP.NET"). */
+const sentencesOf = (s: string) => s.replaceAll(UTTERANCE, " ").split(/(?<=[?!。！？।؟])|(?<=\.)(?=\s|$)|(?<=[\p{Ll}\p{N}]\.)(?=\p{Lu})/u);
+/** Letters and digits alone, for a language written without spaces. */
+const squashed = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
 /** A source's way back for an arrival (`Arrival.back`), or that it has none. */
 const wayBack = (back?: () => void): Pick<Arrival, "back" | "stuck"> => (back ? { back: [back] } : { stuck: true });
@@ -1681,54 +1688,89 @@ export class VoiceSession {
   }
 
   /**
-   * The opening's hold lines (`deps.held`) the voice has now said, all but a quarter of their words: told in this call
-   * from now on (`heldHere`), and a hold's fact that waited for one is heard once the user could hear it (`told`). Never
-   * before: 28 November (Sol's review), a hold's fact was marked told with nothing said at all.
+   * The lines of its own the call has yet to say (`heldPending`: the opening's holds, `deps.held`, a hold's or a send for
+   * later's news) that the voice has now said, all but a quarter of the words that matter: told in this call from now on (`heldHere`), and what waited for one is
+   * heard once the user could hear it (`told`). Never before, nor by its thread's name alone: 28 November (Sol's review),
+   * a hold's fact was marked told with nothing said at all.
    */
   private heldDelivered() {
     const spoken = this.deps.conversations.spoken(this.ids.conversationId);
-    const rawWords = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean);
-    const allSubjects = [
-      ...[...this.heldPending.keys(), ...this.heldHere]
-        .map((k) => k.split(/\s+wants to run\b/i)[0]?.trim())
-        .filter((s): s is string => !!s),
-      ...namedItems(this.deps.briefing).map((n) => n.handle),
-    ]
-      .map(rawWords)
-      .filter((w) => w.length > 0);
-    const endsWith = (hay: string[], needle: string[]) =>
-      needle.length > 0 && hay.length >= needle.length && needle.every((w, i) => hay[hay.length - needle.length + i] === w);
     const busy = this.backendBusy || this.toolsRunning > 0 || this.pending.size > 0;
     for (const [line, entry] of this.heldPending) {
       if (busy && entry.after?.length) continue;
       const slice = spoken.slice(entry.from);
-      const subject = line.split(/\s+wants to run\b/i)[0]?.trim();
-      let checkFrom = entry.from;
-      if (subject) {
-        // Require the exact word sequence IMMEDIATELY before "wants to run" / "is waiting to run" (without breaking
-        // mid-word dots like "Node.js", ignoring optional trailing ", in <project>") to end with `subject`, and not
-        // also end with a longer pending hold subject (e.g. "Build and Deploy" must not satisfy "Deploy").
-        const subWords = rawWords(subject);
-        let matchedOffset = -1;
-        const re = /((?:[^.?!]|\.(?=\S))+?)\b(?:wants? to run|is waiting to run)\b/gi;
-        for (const m of slice.matchAll(re)) {
-          const pre = m[1].replace(/,\s*in\s+[^,]+,?\s*$/i, "").trim();
-          const preWords = rawWords(pre);
-          if (endsWith(preWords, subWords) && !allSubjects.some((other) => other.length > subWords.length && endsWith(preWords, other))) {
-            const at = m[1].toLowerCase().lastIndexOf(subject.toLowerCase());
-            matchedOffset = (m.index ?? 0) + (at >= 0 ? at : Math.max(0, m[1].length - subject.length - 8));
-            break;
-          }
-        }
-        if (matchedOffset < 0) continue;
-        checkFrom = entry.from + matchedOffset;
-      }
-      const words = keyWords(line, true).length;
-      if (!this.saidLine(line, checkFrom, words - Math.floor(words / 4), spoken)) continue;
+      const [, subject, rest] = /^(.*?)\s+wants to run\s+(.*)$/is.exec(line) ?? [];
+      // What it would run, without its computer and "It's waiting for you on your phone.": said, the hold is told, though
+      // the user talked over the rest.
+      const command = rest === undefined ? [] : keyWords(rest.slice(0, rest.lastIndexOf(". ") + 1 || undefined).replace(/, on [^,]+$/, ""), true);
+      const said = subject && !this.language ? this.saidHold(line, subject, command, slice) : this.saidNamed(line, entry.handle ?? subject, command, slice);
+      if (!said) continue;
       this.heldPending.delete(line);
       this.heldHere.add(line);
       for (const said of entry.waiting) this.told.push({ said });
     }
+  }
+
+  /** All but a quarter of `words` are in `said`: in another language, however it's written ("terraform applyを"). */
+  private mostOf(words: string[], said: string): boolean {
+    const all = new Set(keyWords(said, true)), run = this.language ? squashed(said) : "";
+    return words.filter((w) => all.has(w) || (!!run && run.includes(w))).length >= words.length - Math.floor(words.length / 4);
+  }
+
+  /** In English: `slice` says that `subject`, by its whole name, wants to run what the hold is of (`command`). */
+  private saidHold(line: string, subject: string, command: string[], slice: string): boolean {
+    // A name's own "?" or "." ends no sentence ("Why is CI red? wants to run …").
+    if (/[.?!]/.test(subject)) slice = slice.replace(new RegExp(subject.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), subject.replace(/[.?!]/g, " "));
+    // Require the exact word sequence IMMEDIATELY before "wants to run" / "is waiting to run" (without breaking
+    // mid-word dots like "Node.js", ignoring optional trailing ", in <project>" and "thread") to end with `subject`, and
+    // not also end with a longer name (e.g. "Build and Deploy" must not satisfy "Deploy").
+    const rawWords = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(" ").filter(Boolean);
+    const endsWith = (hay: string[], needle: string[]) =>
+      needle.length > 0 && hay.length >= needle.length && needle.every((w, i) => hay[hay.length - needle.length + i] === w);
+    const subWords = rawWords(subject);
+    const asks = [...slice.matchAll(/((?:[^.?!]|\.(?=\S))+?)\b(?:wants? to run|(?:is|['’]s) (?:waiting|asking) to run|would like to run|needs (?:your )?(?:ok|okay|approval|permission) to run)\b/gi)];
+    let longer: string[][] | undefined;
+    return asks.some((m, i) => {
+      // "API also wants to run", "API is waiting for you: it wants to run".
+      const pre = rawWords(m[1].replace(/,\s*in\s+[^,]+,?\s*$/i, "").replace(/(?:\s+(?:also|now|still|just))+\s*$/i, "").replace(/\s+(?:is waiting for you|needs you)\s*[:,;\u2014-]+\s*(?:and\s+)?it\s*$/i, ""));
+      // A name with no letters at all ("🚀") is any that isn't another thread's.
+      const named = !subWords.length || endsWith(pre, subWords) ? pre : pre.at(-1) === "thread" && endsWith(pre.slice(0, -1), subWords) ? pre.slice(0, -1) : null;
+      if (!named) return false;
+      // "I'll call you when API wants to run …" tells no hold.
+      if (/^(?:when|whenever|if|once|until|unless)$/.test(named.slice(0, named.length - subWords.length).filter((w) => w !== "the" && w !== "your").at(-1) ?? "")) return false;
+      longer ??= [
+        ...[...this.heldPending.keys(), ...this.heldHere].flatMap((k) => (/\s+wants to run\b/i.test(k) ? [k.split(/\s+wants to run\b/i)[0]] : [])),
+        ...namedItems(this.deps.briefing).map((n) => n.handle),
+      ].map(rawWords).filter((w) => w.length > subWords.length);
+      if (longer.some((other) => endsWith(named, other))) return false;
+      // Up to the next one that wants to run something, or a sentence that begins about this thread again.
+      const next = asks[i + 1];
+      const [first, ...more] = sentencesOf(slice.slice(m.index + m[0].length, next && next.index + next[1].length));
+      const again = more.findIndex((s) => mentions(s, subject));
+      const after = [first, ...more.slice(0, again < 0 ? undefined : again)].join("");
+      if (command.length) return this.mostOf(command, after);
+      const words = keyWords(line, true).length;
+      return this.saidLine(line, 0, words - Math.floor(words / 4), `${m[0]}${after}`);
+    });
+  }
+
+  /**
+   * `slice` tells `line` from a sentence naming `handle` on, up to one that names another thread whose line is still to be
+   * said: a hold's in another language, where only its names and its command are said as they're written, or a send for
+   * later's in any.
+   */
+  private saidNamed(line: string, handle: string | undefined, command: string[], slice: string): boolean {
+    const names = (s: string, name: string) => mentions(s, name) || (!!this.language && !!squashed(name) && squashed(s).includes(squashed(name)));
+    const words = keyWords(line, true).length;
+    const tells = (s: string) => (command.length ? this.mostOf(command, s) : this.saidLine(line, 0, words - Math.floor(words / 4), s));
+    if (!handle || !names(line, handle)) return tells(slice);
+    const others = [...this.heldPending].map(([l, e]) => e.handle ?? l.split(/\s+wants to run\b/i)[0]).filter((x) => nameKey(x) !== nameKey(handle));
+    const sentences = sentencesOf(slice);
+    return sentences.some((s, i) => {
+      if (!names(s, handle)) return false;
+      const next = sentences.findIndex((o, j) => j > i && !names(o, handle) && others.some((x) => names(o, x)));
+      return tells(sentences.slice(i, next < 0 ? undefined : next).join(""));
+    });
   }
 
   /** A call that waits for the user (`waitForUser`) and hasn't heard any spoken words of theirs yet (ignoring noise markers like `[sniff]`). */
@@ -1774,10 +1816,11 @@ export class VoiceSession {
    */
   private readonly heldHere = new Set<string>();
   /**
-   * The opening's hold lines not yet said (`heldDelivered`), each with the facts of the same hold that wait for it, and
-   * where in what's said the session began.
+   * The lines of its own this call has to say and hasn't yet (`heldDelivered`): the opening's holds, and a hold's or a
+   * send for later's news told since (`ownLine`, about `handle`). Each with the facts that wait for it, and where in
+   * what's said to look from.
    */
-  private readonly heldPending = new Map<string, { from: number; waiting: (() => void)[]; after?: { source: DeferredNews; done: () => void }[] }>();
+  private readonly heldPending = new Map<string, { from: number; waiting: (() => void)[]; after?: { source: DeferredNews; done: () => void }[]; handle?: string }>();
   private heldFrom = 0;
   /**
    * The opening's news the voice model has in its note, not yet watched for (`arm`): the quiet opening's (`quiet`) and
@@ -1795,13 +1838,25 @@ export class VoiceSession {
    * and said); false if no opening holds it. A deferred hold's waiter goes on its source (`heldWaiting`), so the
    * backend's work and a batch item read back hold it too.
    */
-  private onHoldLine(line: string, fn: () => void): boolean {
+  private onHoldLine(line: string, fn: () => void, back?: () => void): boolean {
     const pending = this.heldPending.get(line);
     const deferred = pending ? undefined : this.deferred.find((n) => n.held?.includes(line));
+    const queued = pending || deferred ? undefined : this.arrived.find((a) => a.lines?.has(line));
+    if (queued) {
+      queued.lines!.get(line)!.push(fn);
+      if (back) (queued.back ??= []).push(back);
+      else queued.stuck = true;
+      return true;
+    }
     if (pending?.after?.length) (pending.after[0].source.heldWaiting ??= []).push(fn);
     else if (pending) pending.waiting.push(fn);
     else if (deferred) (deferred.heldWaiting ??= []).push(fn);
     return !!pending || !!deferred;
+  }
+
+  /** Whether the call has `line` to say and hasn't yet (`onHoldLine`). */
+  private holdsLine(line: string): boolean {
+    return this.heldPending.has(line) || this.deferred.some((n) => n.held?.includes(line)) || this.arrived.some((a) => a.lines?.has(line));
   }
   /** Receipt/status lines returned by `dictate_batch` on the current turn so saying them never consumes unrelated news. */
   private batchLines: string[] = [];
@@ -2078,26 +2133,27 @@ export class VoiceSession {
       if (this.ownLines.length > 20) this.ownLines.shift();
     }
     if (f.kind === "later" && f.said) {
-      this.arrived.push({ itemId: `later:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact: fill("call.arrival.later", { line: f.said }), thread: f.itemId });
+      this.arrived.push({ itemId: `later:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact: fill("call.arrival.later", { line: f.said }), thread: f.itemId, lines: new Map([[f.said, []]]) });
       this.tellArrivals();
       return true;
     }
     // A command the thread holds for the user's tap (Commands that wait; Fable's 4-H3): told as a question is, its line
     // word for word, marking no reply heard. A reply of the same thread queued meanwhile isn't merged into it.
     if (f.kind === "held" && f.said) {
-      // Told in this call already (the opening, or a watch's status line): heard with it, not said again.
+      // The call tells it, and hasn't said it yet (the opening's, kept until armed too, or a watch's status line's): heard
+      // once it's said.
+      if (this.onHoldLine(f.said, said, back)) return true;
+      // Said in this call already: heard with it, not said again.
       if (this.heldHere.has(f.said)) {
         said();
         return true;
       }
-      // The opening tells it, and hasn't yet (or keeps it, quiet or deferred, until armed): heard once it's said.
-      if (this.onHoldLine(f.said, said)) return true;
       this.heldHere.add(f.said);
       const line = f.said;
       // Handed back untold, its line is still to be told.
       const give = back;
       const undo = give && (() => (this.heldHere.delete(line), give()));
-      this.arrived.push({ itemId: `held:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(undo), fact: fill("call.arrival.held", { line: f.said }), thread: f.itemId });
+      this.arrived.push({ itemId: `held:${f.key ?? f.itemId}`, handle: f.handle, group: f.group, at: new Date(this.clock.now()).toISOString(), summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(undo), fact: fill("call.arrival.held", { line: f.said }), thread: f.itemId, lines: new Map([[f.said, []]]) });
       this.tellArrivals();
       return true;
     }
@@ -2116,7 +2172,7 @@ export class VoiceSession {
       // A thread's hold this call told already (or keeps in a quiet opening) isn't told again (Fable's ruling on pass B1's review);
       // with nothing left to say, it's heard with that. Any pending/quiet holds in this status must ALSO be spoken
       // before `said()` fires, even when other non-held lines or a completion count remain.
-      const opening = (l: StatusFact["lines"][number]) => l.state === "held" && !!l.said && !this.heldHere.has(l.said) && (this.heldPending.has(l.said) || this.deferred.some((n) => n.held?.includes(l.said!)));
+      const opening = (l: StatusFact["lines"][number]) => l.state === "held" && !!l.said && this.holdsLine(l.said);
       const lines = f.status.lines.filter((l) => !(l.state === "held" && l.said && this.heldHere.has(l.said)) && !opening(l));
       const unseen = f.status.lines.filter(opening);
       const hasRest = lines.length > 0 || !!f.status.done;
@@ -2124,7 +2180,7 @@ export class VoiceSession {
         let left = unseen.length + (hasRest ? 1 : 0);
         const after = said;
         const one = () => { if (--left === 0) after(); };
-        for (const l of unseen) this.onHoldLine(l.said!, one);
+        for (const l of unseen) this.onHoldLine(l.said!, one, back);
         if (!hasRest) return true;
         said = one;
       } else if (!hasRest) {
@@ -2167,7 +2223,7 @@ export class VoiceSession {
       }
       const at = one && f.at ? f.at : new Date(this.clock.now()).toISOString();
       if (one) this.arrive({ itemId: f.itemId, handle: statusHandle, group: f.group, at, summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact, ...(expectParts?.length ? { expectParts } : {}) });
-      else this.arrived.push({ itemId: `status:${f.key ?? f.itemId}`, handle: statusHandle, group: f.group, at, summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact, thread: f.itemId, ...(expectParts?.length ? { expectParts } : {}) });
+      else this.arrived.push({ itemId: `status:${f.key ?? f.itemId}`, handle: statusHandle, group: f.group, at, summary: null, report: null, ask: null, seen: null, said: [said], ...wayBack(back), fact, thread: f.itemId, ...(expectParts?.length ? { expectParts } : {}), ...(added.length ? { lines: new Map(added.map((line) => [line, []])) } : {}) });
       this.tellArrivals();
       return true;
     }
@@ -2321,7 +2377,10 @@ export class VoiceSession {
     }
     // Taken in before a mode was opened (queued while the user spoke): it waits here, with its callbacks, until the user
     // is back where it's news. A computer's going offline or coming back is about no thread: it's told.
+    // Nor does one the user asked to hear about (`wait_for` staying on): taking it in ended that watch, so `outside` no
+    // longer knows (26 December: it waited for the end of the rundown).
     const waits = (a: Arrival) => {
+      if (a.asked) return false;
       const thread = a.thread ?? (/^(?:offline|back):/.test(a.itemId) ? null : a.itemId);
       return !!wall && !!thread && this.outside(thread, wall);
     };
@@ -2363,6 +2422,9 @@ export class VoiceSession {
     this.laterLine = null;
     this.log(`told the voice model ${arrived.map((a) => a.itemId).join(" and ")} replied`);
     for (const a of arrived) {
+      const own = /^(?:held|later):/.test(a.itemId);
+      // A status's hold is heard as the rest of it is; the hold's own fact, with it, only once its line is said.
+      if (!own) for (const [line, waiting] of a.lines ?? []) this.ownLine(line, waiting);
       const seen = a.seen;
       if (!seen && !a.said?.length) continue;
       const told = { at: a.at, question: seen?.question ?? null, said: [...(a.said ?? [])], heard: false };
@@ -2386,10 +2448,20 @@ export class VoiceSession {
         let left = a.expectParts.length;
         const partDone = () => { if (--left === 0) finish(); };
         for (const p of a.expectParts) this.expect(p.handle, partDone, undefined, undefined, p.tells ? "" : undefined, p.allWords ? true : undefined);
+      } else if (own) {
+        // Only its own line, said: on 26 December "Hi, I'm here. API has news." had a hold told, so its call never came.
+        for (const [line, waiting] of a.lines!) this.ownLine(line, [finish, ...waiting], a.handle);
       } else {
         this.expect(a.handle, finish);
       }
     }
+  }
+
+  /** From now on, `line` (about `handle`, which a hold's line names itself) is heard once it's said (`heldDelivered`), and `waiting` with it. */
+  private ownLine(line: string, waiting: (() => void)[], handle?: string) {
+    const had = this.heldPending.get(line);
+    if (had) had.waiting.push(...waiting);
+    else this.heldPending.set(line, { from: this.deps.conversations.spoken(this.ids.conversationId).length, waiting, handle });
   }
 
   /**
@@ -2423,6 +2495,7 @@ export class VoiceSession {
     // The user was there for what was said; nothing said from now on counts as telling them anything.
     if (deliberate(reason)) this.heard();
     this.expected = [];
+    this.heldPending.clear();
     this.whyHeld.clear();
     this.told = [];
     this.deps.record?.({ type: "close", reason: reasonText(reason) });
@@ -2736,7 +2809,7 @@ export class VoiceSession {
         // Before the claim check: a settle the app carries out now makes "Settled …" true.
         if (/[.?!]/.test(delta)) this.settleUnheeded();
         if (/[.?!]/.test(delta)) this.heardClaims();
-        if (this.heldPending.size && /[.?!]/.test(delta)) this.heldDelivered();
+        if (this.heldPending.size && /[.?!。！？।؟]/.test(delta)) this.heldDelivered();
         // Judge a mention only once its sentence is over: "Agent Reel" may yet go on to "… Dashboard".
         if (this.expected.length && /[.?!]/.test(delta)) {
           const spoken = this.deps.conversations.spoken(conversationId);

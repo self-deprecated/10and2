@@ -303,8 +303,8 @@ export function changedNames(targets: ProposalTarget[], items: WorkItem[], settl
     if (!item || item.settled !== settled) continue;
     const title = spokenTitle(item.title);
     const handle = handles.get(item.id);
-    // Custom aliases can differ from a unique title. A generated suffix, once added or removed, changes the name.
-    const numbered = handle !== title || t.handle.startsWith(title + " in ");
+    // Custom aliases can differ from a unique title. A generated place or number, once added or removed, changes the name.
+    const numbered = handle !== title || t.handle.startsWith(title + " in ") || t.handle.startsWith(title + " number ");
     if (t.title!.normalize() !== item.title.normalize() || t.group?.normalize() !== item.group.normalize() ||
       t.machine !== item.machine || item.parentId !== null || (numbered && handle !== t.handle)) changed.add(t.itemId);
   }

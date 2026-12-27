@@ -148,7 +148,7 @@ function repliesOf(rows: Row[]): PastReply[] {
     if (r.role === "user") { prompt = r; continue; }
     const text = replyText(r.content ?? "");
     if (r.role !== "assistant" || !text) continue;
-    out.push({ runId: prompt?.message_id ?? null, messageId: r.message_id, at: r.created_at, text: cut(text), prompt: prompt?.content ?? null });
+    out.push({ runId: prompt?.message_id ?? null, messageId: r.message_id, at: r.created_at, text: cut(text), prompt: typeof prompt?.content === "string" ? cut(prompt.content) : null });
   }
   return out.reverse();
 }

@@ -169,7 +169,8 @@ test("the hook fails closed: with a list, a call too long, cut short, slow or no
   assert.equal(await run(preToolUse(session, root, "ls -la"), () => null), deny(GATE_UNREADABLE));
   assert.equal(await run(preToolUse(session, root, "ls -la"), () => { throw new Error("EACCES"); }), deny(GATE_UNREADABLE));
   // Anything going wrong while checking it: refused.
-  assert.equal(await run(preToolUse(session, root, "terraform apply"), () => [42 as unknown as string]), deny(GATE_UNCHECKED));
+  const broken = { length: 1, get 0(): string { throw new Error("broken"); } } as unknown as string;
+  assert.equal(await run(preToolUse(session, root, "terraform apply"), () => [broken]), deny(GATE_UNCHECKED));
   // With no list, nothing is held, whatever the call; and other events stay best effort, deciding nothing.
   assert.equal(await run(whole.slice(0, 30), () => []), "");
   assert.equal(await run(`{"hook_event_name": "Notification", "session_id": "${session}"`), "");

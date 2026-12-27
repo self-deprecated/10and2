@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { applyChoice, applyFlags, capsFor, choiceOf, chooseDocuments, defaultChoice, DOCS_WORDS, policyFields, startingChoice, summary, type Choice } from "../src/choose.ts";
-import { describeFound, detect, type Found } from "../src/agents.ts";
+import { describeFound, detect, type Found, openGeminis } from "../src/agents.ts";
+import { sharedProcesses } from "../src/acp/processes.ts";
+import { isGemini } from "../src/gemini/source.ts";
 import { allows, answers, ceilingFor, parsePolicy, steers } from "../src/policy.ts";
 import { drawList, listStep, marks, wrappedRows, type ListState } from "../src/ui.ts";
 import { NODE, removeDir, SLOW, WINDOWS } from "./fixtures/platform.ts";
@@ -210,6 +212,11 @@ test("an agent is found by its command on PATH or by its own folder; T3 Code by 
   assert.equal((await detect(env)).find((f) => f.agent === "vscode")!.installed, false);
   mkdirSync(process.platform === "darwin" ? join(dir, "Library", "Application Support", "Code") : join(dir, ".config", "Code"), { recursive: true });
   assert.equal((await detect(env)).find((f) => f.agent === "vscode")!.installed, true);
+  // Gemini CLIs open now, where a command lists what runs (macOS, Windows), and when it can't.
+  const running = async () => [["gemini"], ["notepad.exe"], ["node", "/usr/bin/gemini"]].map((args, pid) => ({ pid, args, startMs: 0 }));
+  assert.equal(await openGeminis(sharedProcesses([isGemini], "win32", 10_000, Date.now, running)), 2);
+  assert.equal(await openGeminis(sharedProcesses([isGemini], "win32", 10_000, Date.now, async () => { throw new Error("blocked"); })), null);
+  assert.equal(typeof await openGeminis(), "number", "and here");
   // Asked about some agents only (the connector, about those it uses), the others' commands aren't run.
   assert.deepEqual((await detect(env, 4000, false, (a) => a === "cursor")).filter((f) => f.version).map((f) => f.agent), ["cursor"]);
 });

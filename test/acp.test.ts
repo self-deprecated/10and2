@@ -117,7 +117,7 @@ test("a Gemini session too old to list is let go, and read whole again once it's
   mkdirSync(chats, { recursive: true }); writeFileSync(join(dir, "tmp", "project", ".project_root"), dir);
   writeFileSync(path, lines({ sessionId: "abcdef12-0000-4000-8000-000000000000", projectHash: "h", startTime: at(0), kind: "main" },
     { id: "u1", timestamp: at(1), type: "user", content: "Hello" }, { id: "g1", timestamp: at(2), type: "gemini", content: "Hi." }));
-  const source = new GeminiSource({ dir, processes: () => [] }), held = () => source["readers"].size, since = Date.now() - 60_000;
+  const source = new GeminiSource({ dir, processes: () => ({ procs: [], failed: false }) }), held = () => source["readers"].size, since = Date.now() - 60_000;
   const wrote = (ms: number) => utimesSync(path, ms / 1000, ms / 1000);
   assert.equal(source.sessions(since, new Set()).length, 1); assert.equal(held(), 1);
   wrote(since - 60_000);
@@ -253,8 +253,8 @@ test("processes on Linux: a process's start from its start ticks and the compute
   const marker = `acp-start-${randomUUID()}`, spawnedAt = Date.now();
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", marker], { stdio: "ignore" });
   t.after(() => child.kill());
-  await until(() => processes((args) => args.includes(marker), "linux").length > 0);
-  const [p] = processes((args) => args.includes(marker), "linux");
+  await until(() => !!processes((args) => args.includes(marker))?.length);
+  const [p] = processes((args) => args.includes(marker)) ?? [];
   assert.equal(p?.pid, child.pid);
   // btime is in whole seconds.
   assert.ok(Math.abs(p!.startMs - spawnedAt) < 1500, `started ${p!.startMs - spawnedAt} ms from when it was spawned`);
@@ -262,14 +262,14 @@ test("processes on Linux: a process's start from its start ticks and the compute
 
 test("processes are listed at most once in a while, and not at all when there's no Gemini session to tell open", () => {
   let clock = 0, lists = 0;
-  const procs: Proc[] = [{ pid: 7, args: ["gemini"], cwd: "/p", startMs: 0 }];
+  const procs: Proc[] = [{ pid: process.pid, args: ["gemini"], cwd: "/p", startMs: 0 }];
   const recent = recentProcesses(() => { lists++; return procs; }, 10_000, () => clock);
-  assert.equal(recent(isGemini), procs); assert.equal(recent(isGemini), procs);
+  assert.equal(recent(isGemini).procs, procs); assert.equal(recent(isGemini).procs, procs);
   assert.equal(lists, 1, "a burst of scans lists once");
   clock = 10_000; recent(isGemini);
   assert.equal(lists, 2, "listed again once it's old");
   let asked = 0;
-  const source = new GeminiSource({ dir: "/nonexistent", processes: () => { asked++; return procs; } });
+  const source = new GeminiSource({ dir: "/nonexistent", processes: () => { asked++; return { procs, failed: false }; } });
   assert.deepEqual([...source.open([], new Set())], []);
   assert.equal(asked, 0, "no sessions: no process listing");
 });
@@ -284,7 +284,7 @@ function harness(t: TestContext, opts: Opts = {}) {
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access",
     claude: false, t3: false, codex: false, opencode: false, pi: false, gemini: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   const procs = opts.procs ?? [];
-  const source = new GeminiSource({ dir: gemini, command: nodeCommand(agentScript), processes: () => procs });
+  const source = new GeminiSource({ dir: gemini, command: nodeCommand(agentScript), processes: () => ({ procs, failed: false }) });
   const logs: string[] = [];
   const adapter = new AcpAdapter({ policy, source, db: join(root, "gemini.db"), stateDir: join(root, "state"), nodeBin, entryScript: runner, readCacheMs: 0,
     log: (s) => logs.push(s), acceptanceTimeoutMs: 8000 * SLOW });

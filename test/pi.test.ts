@@ -17,6 +17,7 @@ import { loadExtension, openPi } from "./fixtures/pi/extension.ts";
 import { assertPrivate, WINDOWS } from "./fixtures/platform.ts";
 import { Local } from "../src/local.ts";
 import { ANSWERED } from "../src/util.ts";
+import { named } from "../src/wording.ts";
 
 const build: LaunchProfile = { name: "Build", runtimeMode: "full-access", workspace: "worktree", interactionMode: "default" };
 const plan: LaunchProfile = { name: "Plan", runtimeMode: "full-access", workspace: "worktree", interactionMode: "plan" };
@@ -295,10 +296,10 @@ test("a missing pi is said plainly, and nothing counts as sent", async (t) => {
 
 test("continuing a closed session needs the extension, and a ceiling that allows Pi's full access", async (t) => {
   const bare = harness(t, { extension: false }), b = bare.completed(); await bare.adapter.start();
-  assert.match((await bare.adapter.check(follow(b.id, "x")))!, /10and2 pi install/);
+  assert.match(named((await bare.adapter.check(follow(b.id, "x")))!), /10and2 pi install/);
 
   const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }), c = capped.completed(); await capped.adapter.start();
-  assert.equal(await capped.adapter.check(follow(c.id, "x")), "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
+  assert.equal(named((await capped.adapter.check(follow(c.id, "x")))!), "Pi runs its tools without asking, so this computer's settings don't allow continuing it while it's closed. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
   const limited = harness(t, { policy: { limits: { pi: { maxRuntimeMode: "approval-required" } } } }), l = limited.completed(); await limited.adapter.start();
   assert.match((await limited.adapter.check(follow(l.id, "x")))!, /runs its tools without asking/);
   assert.equal(capped.calls().length + limited.calls().length + bare.calls().length, 0);
@@ -475,7 +476,7 @@ test("new work is refused for plan mode, a profile short of full access, or a ce
 
   const capped = harness(t, { policy: { maxRuntimeMode: "auto" } }); capped.completed(); await capped.adapter.start();
   const cappedPlace = capped.adapter.places()[0]!.id;
-  assert.equal(await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: build }), "Pi runs its tools without asking, so this computer's settings don't allow starting it. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
+  assert.equal(named((await capped.adapter.check({ kind: "start_work", placeId: cappedPlace, message: "x", profile: build }))!), "Pi runs its tools without asking, so this computer's settings don't allow starting it. Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json).");
   assert.equal(h.calls().length + capped.calls().length, 0);
 
   const noStart = harness(t, { policy: { limits: { pi: { actions: ["follow_up"] } } } }); noStart.completed(); await noStart.adapter.start();

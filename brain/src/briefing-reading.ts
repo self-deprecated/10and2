@@ -94,7 +94,7 @@ function suggestion(t: BriefInput): string {
     case "follow_up":
       return t.ask ? "I'd answer it when you can." : t.state === "ready_to_apply" ? "It's ready for you to apply." : "It could use a reply.";
     case "settle":
-      return "If you're happy with it, I'd mark it done.";
+      return "If you're happy with it, I'd settle it.";
     case "snooze":
       return "I'd snooze it for now.";
     case "archive":
@@ -735,7 +735,7 @@ const SCHEMA = {
 const INSTRUCTIONS = (greeting: string, heard: number, elsewhere: number, unchecked: number) => `You write Ten and Two's spoken briefing: what a developer hears about their coding-agent threads, read aloud word for word by a text-to-speech voice, often while they drive.
 Write an intro and then one part per thread, for every thread given, in the order given, each part with its thread's threadId.
 - The intro: one or two short sentences. ${greeting ? `Start with "${greeting}" ` : ""}Say how many threads need the user (state needs_decision or blocked) and how many more have news, then lead into them ("here they are"). Don't name the threads.${heard ? ` Before that, say that ${heard} other ${heard === 1 ? "thread has" : "threads have"} nothing new since the user last heard.` : ""}${elsewhere ? ` Also before that, say that ${elsewhere} ${elsewhere === 1 ? "thread that needs the user isn't" : "threads that need the user aren't"} in this briefing and ${elsewhere === 1 ? "is" : "are"} on Home, so never say nothing needs them.` : ""}${unchecked ? ` Also before that, say that ${unchecked} ${unchecked === 1 ? "thread may need the user, but its question" : "threads may need the user, but their questions"} couldn't be checked, so never say nothing needs them.` : ""}
-- Each part: two to four short sentences. Start with the thread's name exactly as given, and its project when there is one. Then what happened (from summary), what it's asking the user (from ask, when there is one; a stale thread's ask is only what it asked a while ago), and what you suggest, in the first person ("I'd answer it", "I'd mark it done", "I'd snooze it"), from suggested and state: follow_up means answer it or tell it to go ahead; settle, mark it done; snooze, snooze it; archive, archive it; none, nothing to do while it runs. followed: the user follows the thread.
+- Each part: two to four short sentences. Start with the thread's name exactly as given, and its project when there is one. Then what happened (from summary), what it's asking the user (from ask, when there is one; a stale thread's ask is only what it asked a while ago), and what you suggest, in the first person ("I'd answer it", "I'd settle it", "I'd snooze it"), from suggested and state: follow_up means answer it or tell it to go ahead; settle, settle it; snooze, snooze it; archive, archive it; none, nothing to do while it runs. followed: the user follows the thread.
 - Plain spoken sentences: no markdown, lists, headings, links, IDs, hashes, paths or code. Round numbers. Never mention what kind of AI or model anyone uses.
 - Say only what the threads' data says; don't invent progress, numbers or decisions.
 - A summary may end with something the thread offers to do ("It offers to …"): that's optional, so tell it as an offer, never as something waiting on the user.

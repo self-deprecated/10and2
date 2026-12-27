@@ -7,7 +7,7 @@ import { docMessageId, latestParts, masked, prepareDocument, prepareReply, range
 import type { Speech } from "./speech.ts";
 import { briefedMark, headTail, isWorkingNoReply, offlineOf, reportOf, type Briefing, type BriefCard } from "../briefing.ts";
 import { offlineAgo, offlineRefusal } from "../offline.ts";
-import { nameKey, olderNote, pick, pickAction, sayKey, spokenTitle, withGroup, type Named } from "../handles.ts";
+import { nameKey, olderNote, pick, pickAction, sayKey, spokenTitle, stem, STOP, withGroup, type Named } from "../handles.ts";
 import { START_GRACE_MS } from "../waits.ts";
 import type { WatchRequest } from "./watch-consent.ts";
 import { dictatedParts, isNewThread, newThreadName, newThreadTarget } from "../drafts.ts";
@@ -37,7 +37,7 @@ import { DECK_GOES, detectMultiDecisions } from "../decisions.ts";
 import type { DecisionModel } from "../decisions-extract.ts";
 import { briefMe, lastCallOrBriefing, zoneFor } from "../brief-me.ts";
 import { BRIEFING_ITEM, prepareReplyWalkReading, prepareWalkReading, type WalkReadingEntry } from "../briefing-reading.ts";
-import { cleanTodoNote, cleanTodoProject, cleanTodoTitle, filterTodosByQuery, isGenericTodoRef, matchTodo, normTodoRef, parseTodoKind, projectFromThread, spokenTodoLabel, threadTodoClause, TODO_VOICE_PAGE, todoProjects, type TodoCallEvent, type TodoItem } from "../todos.ts";
+import { cleanTodoNote, cleanTodoProject, cleanTodoTitle, filterTodosByQuery, isGenericTodoRef, matchTodo, normTodoRef, parseTodoKind, projectFromThread, spokenTodoLabel, threadTodoClause, TODO_QUOTE_MAX, TODO_VOICE_PAGE, todoProjects, type TodoCallEvent, type TodoItem } from "../todos.ts";
 import { effectiveSkills, findSkill, type LoopSkill, type WalkSkill } from "../skills.ts";
 import { backNote, deckAllThreads, enterBrainDump, enterMode, focusedThread, haltDeckCommits, leaveMode, loadModes, modesNow, openDecisionWalk, openReplyWalk, popTo, saveModes, spoken, type FrameKind } from "../modes.ts";
 import {
@@ -657,6 +657,40 @@ const inTodoDialog = (ctx: { saidFrom?: (turn: number) => string[]; turnCount?: 
   const questions = ctx.voiceSince(from + ask).split(/(?<=[.!?])\s+/).filter((s) => /\?[\s"'”’)\]]*$/.test(s.trim()));
   return questions.some((q) => /\b(your list|to[- ]?dos?|tasks?|notes?)\b/i.test(q));
 };
+const QUOTE_LOOKBACK_TURNS = 4;
+const QUOTE_WORDS = new Intl.Segmenter("en", { granularity: "word" });
+/**
+ * The words that say what a turn is about, in any language the segmenter splits: those of four letters or more, and any
+ * written in characters. Shorter ones ("the", "det", "を") are in every turn, so they match nothing.
+ */
+const topicWords = (text: string) => new Set([...QUOTE_WORDS.segment(text.normalize("NFKC").toLowerCase())].flatMap(({ segment: w, isWordLike }) =>
+  isWordLike && !STOP.has(w) && (w.length >= 4 || /[\p{sc=Han}\p{sc=Katakana}\p{sc=Hangul}]/u.test(w)) ? [stem(w)] : []));
+/**
+ * What the user said that a new to-do came from ("What you said" on its page): their latest turn. Only one that merely
+ * points back ("No, sorry, put that down as a task": a few words, none of them the to-do's) gives way, to the turn just
+ * before it that has at least three quarters of the title's words, and two. With none that clear it stays the latest, so
+ * a remark that only shares a word is never kept. One turn, never several joined; a long one is kept from the sentence
+ * nearest the title.
+ */
+function todoQuote(ctx: { saidFrom?: (turn: number) => string[]; turnCount?: () => number; lastSaid?: () => string }, title: string): string | null {
+  const wanted = topicWords(title);
+  const shared = (text: string) => [...topicWords(text)].filter((w) => wanted.has(w)).length;
+  const latest = ctx.lastSaid?.() ?? "";
+  let quote = latest;
+  if (!shared(latest) && topicWords(latest).size <= 4) {
+    const earlier = ctx.saidFrom?.(Math.max(0, (ctx.turnCount?.() ?? 0) - 1 - QUOTE_LOOKBACK_TURNS)).slice(0, -1) ?? [];
+    let most = Math.max(2, Math.ceil(wanted.size * 0.75));
+    for (const turn of earlier) if (shared(turn) >= most) [quote, most] = [turn, shared(turn)];
+  }
+  quote = asWritten(quote).trim();
+  if (quote.length > TODO_QUOTE_MAX) {
+    const sentences = quote.split(/(?<=[.!?]\s|[。！？])/);
+    const found = sentences.map(shared);
+    const from = found.indexOf(Math.max(...found));
+    quote = sentences.slice(from).join("");
+  }
+  return quote || null;
+}
 /** Affirmative move/file phrasing for changing a resolved To do item's project ("Move the demo one to site"). */
 const MOVE_PROJECT_ASK = /\b(?:move|assign|file|put)\b.+\b(?:to|under|into|in)\b/i;
 const MOVE_PROJECT_NEGATED = /\b(?:don'?t|do not|never|not)\s+(?:move|assign|file|put|change|set|clear|update)\b/i;
@@ -3466,7 +3500,7 @@ export async function runTool(
             project = resolved?.canonical ?? null;
           }
         }
-        const quote = asWritten(lastUser).trim() || null;
+        const quote = todoQuote(ctx, title);
         const added = deps.store.addTodo({
           title, note, kind,
           threadId: linked.threadId, threadName: linked.threadName, project,

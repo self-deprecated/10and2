@@ -24,6 +24,7 @@ import { folderOf } from "./work.ts";
 import { versionWarning } from "./versions.ts";
 import { applyChoice, applyFlags, applyGiven, capsFor, CAP_SHORT, CEILING_LABEL, chooseDocuments, chooseInteractively, chooseWaiting, choiceOf, DOCUMENTS_LABEL, effectiveCaps, openSessionsNote, RULES_LABEL, startingChoice, summary, WAIT_WORDS, waitKinds, type Choice } from "./choose.ts";
 import { VERSION } from "./protocol.ts";
+import { named, nameCommands } from "./wording.ts";
 import { proxyAdvice, useSystemNetwork } from "./net.ts";
 import { BRAIN, checkout, connectorJob, connectorRunning, launchFor, NO_SYSTEMD, Service, temporary, type ServiceState } from "./service.ts";
 import { pidState } from "./claude/registry.ts";
@@ -119,6 +120,14 @@ const flags = new Map(argv.filter((a) => a.startsWith("--")).map((a) => { const 
 const positional = argv.filter((a) => !a.startsWith("--"));
 const [command, sub] = positional;
 const claudeDir = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+/** Why Claude Code's hooks can't be added here, or null (`hooksUnavailable`). */
+const noHooks = () => { const why = hooksUnavailable(claudeDir()); return why && named(why); };
+/** Adds Claude Code's hooks, or says why it can't. `gate`: with the one that holds a command on the list. */
+const addHooks = async (gate = (readGuard() ?? ["?"]).length > 0) => {
+  const why = noHooks();
+  if (why) throw new Error(why);
+  await installHooks(claudeDir(), hookCommand(), gate);
+};
 const statusFile = () => join(stateDirectory(), "status.json");
 const fail = (s: string, code = 1) => { console.error(s); process.exitCode = code; };
 /** The default account's host is left out of what's shown: it's the only one most people ever use. */
@@ -182,7 +191,7 @@ function unread(): string | null {
 }
 
 /**
- * `--events`: 10 & 2 for Mac runs this (mac/Sources/Connector.swift). Standard output is then only events, one JSON
+ * `--events`: 10 & 2 Connect runs this (mac/Sources/Connector.swift). Standard output is then only events, one JSON
  * object a line, and what a person would read at a terminal goes to standard error.
  */
 const events = flags.has("events");
@@ -222,7 +231,7 @@ try {
   switch (wantsHelp ? "help" : command) {
     case "setup": await setup(); break;
     case "agents": await agentsCommand(); break;
-    case "app": await appState(); break; // 10 & 2 for Mac runs this
+    case "app": await appState(); break; // 10 & 2 Connect runs this
     case "project": await projectCommand(); break;
     case "features": await featuresCommand(); break;
     case "run": await runConnector(); break;
@@ -775,13 +784,13 @@ async function offerHelpers(choice: Choice) {
   // A list that can't be read is taken as one, so the hook that holds it stays (it fails closed).
   const hooked = await hooksStatus(claudeDir()).catch(() => null), gate = (readGuard() ?? ["?"]).length > 0;
   // Where Claude Code can't run them (no Git Bash on Windows), they're never added, and setup says why.
-  const unavailable = hooksUnavailable(claudeDir());
+  const unavailable = noHooks();
   if (wants("claude") && !hooked?.installed) {
     if (unavailable) note(dim(unavailable));
-    else helpers.push({ name: "Claude Code hooks", undo: "10and2 hooks uninstall", add: () => installHooks(claudeDir(), hookCommand(), gate) });
+    else helpers.push({ name: "Claude Code hooks", undo: "10and2 hooks uninstall", add: () => addHooks(gate) });
   } else if (hooked?.installed && hooked.gate !== gate && !unavailable) {
     // Commands that wait: the hook that holds one, only while the list has something on it.
-    await installHooks(claudeDir(), hookCommand(), gate);
+    await addHooks(gate);
     ok(gate ? "Claude Code's commands on your list now wait for you" : "Claude Code's commands no longer wait");
   }
   if (wants("pi") && piExtensionStatus(piAgentDir()).state !== "installed") {
@@ -848,7 +857,7 @@ async function approve(origin: string, name: string) {
           say(`  Approve ${bold(name)} in your browser, signed in to 10 & 2:`);
           say(`    ${accent(p.verificationUrl)}`);
           say(`    The page should show the code ${bold(p.userCode)}.\n`);
-          // 10 & 2 for Mac opens the page itself, and has a button that opens it again.
+          // 10 & 2 Connect opens the page itself, and has a button that opens it again.
           if (events) emit("approve", { url: p.verificationUrl, code: p.userCode, name });
           else openBrowser(p.verificationUrl);
           waiting = `Waiting for you to approve it ${dim(!process.stdin.isTTY ? "" : opener(p.verificationUrl) ? "· Enter opens the page again · Ctrl-C cancels" : "· Ctrl-C cancels")}`;
@@ -1067,7 +1076,7 @@ async function runConnector() {
     builders.push(new BuilderAdapter({ policy, builder: builderFor(agent, tokens, VERSION, store), db: join(stateDirectory(), `${agent}.db`), log }));
   }
   const { adapter, t3, claude, start } = createAdapters({
-    directory: stateDirectory(), policy, ledger, log, entryScript: process.argv[1],
+    directory: stateDirectory(), policy, ledger, log: (s) => log(named(s)), entryScript: process.argv[1],
     label: "10and2-connector", client: { name: "10and2", title: "10 & 2", version: VERSION },
     hooks: { configDir: claudeDir(), path: process.platform === "win32" ? undefined : hookSocket()?.path },
     onT3Error: (t3Error) => record({ t3Error }),
@@ -1075,6 +1084,7 @@ async function runConnector() {
     onUnheld: () => record({ unheld: state.unheld + 1, unheldAt: new Date().toISOString() }),
     extra: builders.map((b) => ({ prefix: b.name, adapter: b })),
   });
+  nameCommands(adapter);
   let privacyAsking = false;
   // Sends and starts set up for later, held here and run at their time while the link says nothing was stopped since.
   const schedules = new Schedules({ ledger, local: adapter, policy, device: deviceOf(token, parseCredential(token)?.deviceId), gate: () => link?.fireable() ?? false, log });
@@ -1303,7 +1313,7 @@ async function status() {
   if (later.length) note(`Holding ${later.length} for later: ${later.map(heldText).join("; ")}`);
   if (policy.claude) {
     const h = await hooksStatus(claudeDir()).catch(() => null);
-    if (!h?.installed) note(dim(hooksUnavailable(claudeDir()) ?? `${cmd("10and2 hooks install")} ${answers(policy, "claude") ? "lets 10 & 2 answer Claude Code's questions, and " : ""}makes updates instant`));
+    if (!h?.installed) note(dim(noHooks() ?? `${cmd("10and2 hooks install")} ${answers(policy, "claude") ? "lets 10 & 2 answer Claude Code's questions, and " : ""}makes updates instant`));
     // Commands that wait (Fable's 4-H1): how many kinds are on, and what waits now.
     const kinds = effective?.waiting ?? waitKinds(policy.guard ?? []);
     if (kinds) {
@@ -1344,7 +1354,7 @@ async function whoIs(origin: string, secret: string, ms: number): Promise<{ emai
 }
 
 /**
- * `10and2 app [agents]`: what 10 & 2 for Mac shows (mac/Sources/Connector.swift reads it), as one JSON object. `agents`
+ * `10and2 app [agents]`: what 10 & 2 Connect shows (mac/Sources/Connector.swift reads it), as one JSON object. `agents`
  * adds what's on this computer and the choice setup would start from, which takes seconds: each agent is asked its version.
  */
 async function appState() {
@@ -1535,7 +1545,7 @@ function watchApp(log: (s: string) => void, stop: () => Promise<void>) {
 function removedFile() { return join(stateDirectory(), "removed-with-app.json"); }
 function appHelpers(): Record<string, { there: () => Promise<boolean>; add: () => unknown; remove: () => unknown }> { return {
   claude: { there: async () => (await hooksStatus(claudeDir())).events.length > 0, remove: () => uninstallHooks(claudeDir()),
-    add: () => installHooks(claudeDir(), hookCommand(), (readGuard() ?? ["?"]).length > 0) },
+    add: () => addHooks() },
   pi: { there: async () => ["installed", "outdated"].includes(piExtensionStatus(piAgentDir()).state), remove: () => uninstallPiExtension(piAgentDir()), add: () => installPiExtension(piAgentDir()) },
   opencode: { there: async () => (await openCodePluginStatus()).installed, remove: () => uninstallOpenCodePlugin(), add: () => installOpenCodePlugin() },
   copilot: { there: async () => ["installed", "outdated", "off"].includes(copilotExtensionStatus(copilotDir()).state), remove: () => uninstallCopilotExtension(copilotDir()), add: () => installCopilotExtension(copilotDir()) },
@@ -1580,7 +1590,7 @@ async function autostart() {
 async function hooks() {
   // Hooks edit the user's own Claude Code settings, so they're only ever installed or removed when asked (here, or by
   // setup's question).
-  if (sub === "install") await installHooks(claudeDir(), hookCommand(), (readGuard() ?? ["?"]).length > 0);
+  if (sub === "install") await addHooks();
   else if (sub === "uninstall") await uninstallHooks(claudeDir());
   else if (sub !== "status") throw new Error(`${cmd("10and2 hooks")} takes install, uninstall or status.`);
   const s = await hooksStatus(claudeDir());

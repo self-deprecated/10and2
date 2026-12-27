@@ -1,6 +1,6 @@
 // One work system's brain: its briefing, conversations, proposals and waits, over one adapter and one store. The real
 // brain has one (main.ts); demo mode makes a fresh one for each demo (demo/world.ts).
-import type { Adapter, LaunchProfile } from "./adapter.ts";
+import type { Adapter, LaunchProfile, RemovedComputer } from "./adapter.ts";
 import type { Track } from "./analytics.ts";
 import { Briefing, type Classifier, type OpenerWriter } from "./briefing.ts";
 import { Proposals } from "./proposals.ts";
@@ -56,6 +56,17 @@ export function wire(o: { adapter: Adapter; store: Store; classify: Classifier; 
     later,
   });
   return { briefing, conversations, proposals, waits, later };
+}
+
+/**
+ * A computer removed from the account takes with it everything here that was for it: sends and starts set up for later,
+ * the call-backs watching its threads, news not yet told, and its threads. The next one paired may have its name.
+ */
+export function forgetComputer(c: RemovedComputer, w: { briefing: Pick<Briefing, "forget">; waits: Pick<Waits, "forget">; later?: Pick<Later, "forget">; engine?: Pick<Engine, "forget"> }) {
+  w.briefing.forget(c.prefix);
+  w.later?.forget(c);
+  w.waits.forget(c.prefix);
+  w.engine?.forget(c);
 }
 
 /**

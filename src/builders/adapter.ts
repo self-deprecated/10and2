@@ -39,6 +39,8 @@ const STALE_MS = 5 * 60_000;
 const RECENT_MS = 24 * 3600_000;
 /** How long a reading is good for a report. */
 const REPORT_MS = 5_000;
+/** How many earlier replies a report counts, as T3 Code's does. */
+const EARLIER_MAX = 9;
 
 export class BuilderAdapter implements Adapter {
   readonly name: string;
@@ -48,6 +50,8 @@ export class BuilderAdapter implements Adapter {
   private readonly store: Store;
   private readonly now: () => number;
   private rows = new Map<string, Row>();
+  /** Threads being read from the builder just now (`fresh`). */
+  private reading = new Map<string, Promise<Row>>();
   private placeList: BuilderPlace[] = [];
   private touched = new Map<string, number>();
   private listeners = new Set<(ids: string[], urgent: boolean) => void>();
@@ -179,6 +183,12 @@ export class BuilderAdapter implements Adapter {
   private async fresh(id: string): Promise<Row> {
     const row = this.rowOf(id);
     if (this.now() - row.readAt < REPORT_MS) return row;
+    // Its report and its replies are asked for at once: one read of the builder answers both.
+    let reading = this.reading.get(id);
+    if (!reading) this.reading.set(id, (reading = this.readAgain(id, row).finally(() => this.reading.delete(id))));
+    return reading;
+  }
+  private async readAgain(id: string, row: Row): Promise<Row> {
     try {
       const next = this.row(row.thread, await this.builder.read(row.thread), this.now());
       this.rows.set(id, next);
@@ -199,6 +209,9 @@ export class BuilderAdapter implements Adapter {
       text: last?.text ?? "", progress: r.item.status === "running" ? r.reading.progress : null,
       question: ask?.question ?? null, choices: ask?.kind === "input" && answers(this.opts.policy, this.builder.agent) ? ask.choices : null,
       reply: last ? { runId: last.runId, messageId: last.messageId, at: last.at } : null,
+      // The times `replies` gives, from the same reading: the brain reads nothing of a thread whose replies lack one
+      // counted here. So none from an older reading (the builder couldn't be read just now), and no time that isn't one.
+      ...(this.now() - r.readAt < REPORT_MS ? { earlier: r.reading.replies.slice(1, 1 + EARLIER_MAX).map((e) => e.at).filter((at) => Number.isFinite(Date.parse(at))) } : {}),
       ...(r.reading.runningSince && r.item.status === "running" ? { runningSince: r.reading.runningSince } : {}),
     };
   }

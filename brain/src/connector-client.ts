@@ -54,9 +54,9 @@ const MODES: Mode[] = ["approval-required", "auto-accept-edits", "auto", "full-a
  * question then. Absent or false, the brain refuses the answer before dispatch.
  * `schedules`: it lists `set_schedules` (stage 4a's connector on); `rules` and `held`: its view's `rules` and
  * `schedules` (null and none from a connector without them), what sends and starts for later may do there and what it
- * holds (stage 4b).
+ * holds (stage 4b). `version`: the 10and2 it runs, as `serverInfo` said it; absent from a view saved before 25 December.
  */
-export type Saved = { checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; findsDocuments?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; hasSignals?: boolean; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
+export type Saved = { version?: string; checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; findsDocuments?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; hasSignals?: boolean; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
 /** The socket, as the host carries it. `lastSeen`: when the connector was last heard from (a frame or a ping). */
 export type Wire = { send(text: string): void; close(code: number, reason: string): void; lastSeen(): number };
 
@@ -69,6 +69,8 @@ class RpcFailure extends Error {
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 
 const str = (v: unknown) => typeof v === "string";
+/** A release's number, "0.16.0" or "0.17.0-beta.1": the only form that's shown or compared. */
+export const isVersion = (v: unknown): v is string => typeof v === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[\w.]{1,20})?$/.test(v);
 const reportedReach = (value: unknown) => REACH_MODES.find((mode) => mode === value);
 const validItem = (i: any) => i && str(i.id) && str(i.title) && str(i.group) && str(i.updatedAt) && ["running", "waiting", "completed", "failed", "cancelled", "idle"].includes(i.status) &&
   typeof i.settled === "boolean" && typeof i.pendingQuestion === "boolean" && (i.parentId === null || str(i.parentId)) && (i.snoozedUntil === null || str(i.snoozedUntil));
@@ -228,6 +230,8 @@ export class RemoteAdapter implements Adapter {
     this.markReady();
   }
   get saved(): Saved { return structuredClone(this.state); }
+  /** The rows as they are, for a host's list, which copies each: nobody changes what's in one (`gate`, `typed`). */
+  get items(): readonly Readonly<WorkItem>[] { return this.state.items; }
 
   /** Applies equally to a read and a hibernated link, which resumes without a handshake. */
   private indexGroups() {
@@ -273,6 +277,7 @@ export class RemoteAdapter implements Adapter {
       if (init?.protocolVersion !== MCP_VERSION) throw new RpcFailure(-32600, `the connector speaks MCP ${init?.protocolVersion}, not ${MCP_VERSION}`);
       // Saved with the tool list, next.
       this.state.timeZone = validZone(init?.serverInfo?.timeZone);
+      this.state.version = isVersion(init?.serverInfo?.version) ? init.serverInfo.version : undefined;
       this.notify("notifications/initialized", wire);
       await this.listTools(wire);
       await this.request("resources/subscribe", { uri: WORK_URI }, wire);
@@ -469,10 +474,20 @@ export class RemoteAdapter implements Adapter {
   private connectionOf(itemId: string): Connection | undefined {
     return connectionFor(this.state.connections, itemId);
   }
-  /** Which threads this computer lists; undefined from a connector that doesn't say what it leaves out. */
+  /**
+   * Whether this computer has commands that wait for the user (its list isn't empty), as it last said. Undefined when it
+   * hasn't said, or said none and is offline: a list made there meanwhile isn't known here yet.
+   */
+  holdsCommands(): boolean | undefined { return this.state.holds || (this.linked() ? this.state.holds : undefined); }
+  /** The 10and2 this computer ran when it last linked; undefined until it links and says. */
+  get version(): string | undefined { return this.state.version; }
+  /**
+   * Which threads this computer lists; undefined until it has sent any. One from before 0.17.0 doesn't say what it leaves
+   * out: it lists every settled thread, so that's none, however old.
+   */
   threadsListed(): ListedThreads | undefined {
-    const { older, items } = this.state;
-    if (!older) return undefined;
+    const { older = { days: null, left: 0 }, items, rev } = this.state;
+    if (rev === null && !items.length) return undefined;
     const top = items.filter((i) => i.parentId === null);
     const settled = top.filter((i) => i.settled).length;
     return { ...older, open: top.length - settled, settled };
@@ -483,7 +498,7 @@ export class RemoteAdapter implements Adapter {
       void this.ready.then(() => { clearTimeout(timer); resolve(); });
     });
     await this.firstList;
-    return this.state.items.map((i) => ({ ...i }));
+    return this.items.map((i) => ({ ...i }));
   }
   /**
    * Each place with its models, from the catalog it names (none named: none offered); a connector that sends no

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PiAdapter } from "../../src/pi/adapter.ts";
+import { readRegistry } from "../../src/pi/bridge.ts";
 import { installPiExtension, piExtensionStatus } from "../../src/pi/extension.ts";
 import type { Action, LaunchProfile } from "../../src/contract.ts";
 import { ANSWERED } from "../../src/util.ts";
@@ -44,6 +45,11 @@ test("Pi: list, read, steer idle and busy, answer a question, continue a closed 
   // Each feature is its own subtest, so an older Pi can pass some and fail others (src/versions.ts).
   let id = "";
   const follow = (key: string, message: string): Promise<any> => adapter.execute({ kind: "follow_up", itemId: id, message } as Action, key);
+  // 10 & 2's own headless run is over once its runner has ended too, a moment after its Pi took its entry out of the
+  // registry: in between, the adapter goes by the runner, so the session counts as running again. The registry is read
+  // first: with no entry, `check` refuses a follow-up for as long as the runner is there.
+  const runOver = (ms?: number) => until("10 & 2's own run to end", async () => !registry().some((r) => r.sessionId === id)
+    && await adapter.check({ kind: "follow_up", itemId: id, message: "x" }) === null, ms);
 
   await t.test("read: a session open in its terminal is listed and read", async () => {
     // Pi writes no file before the first message.
@@ -58,7 +64,8 @@ test("Pi: list, read, steer idle and busy, answer a question, continue a closed 
     assert.equal((await adapter.list()).find((i) => i.id === id)!.title, "First words PIONE");
   });
 
-  await t.test("follow up: an idle open session gets a new turn in its terminal", async () => {
+  await t.test("follow up: an idle open session refuses a stop, and gets a new turn in its terminal", async () => {
+    assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
     assert.equal(await adapter.check({ kind: "follow_up", itemId: id, message: "x" }), null);
     assert.deepEqual(await follow("idle", "Idle words IDLEONE"), { ok: true });
     await until("the terminal to show the reply", () => tui.screen().includes("ACK Idle words IDLEONE"));
@@ -101,13 +108,17 @@ test("Pi: list, read, steer idle and busy, answer a question, continue a closed 
   });
 
   await t.test("continue: a closed session is continued headless through the runner", async () => {
+    const { pid } = registry().find((r) => r.sessionId === id);
     tui.stop();
-    await until("the terminal's registry entry to go", () => !registry().some((r) => r.sessionId === id));
+    await until(`the terminal's Pi (${pid}) to end`, () => { try { process.kill(pid, 0); return false; } catch { return true; } });
+    // A Pi that was drawing as its terminal went ends at once and leaves its entry behind, so the connector's own reading
+    // of the registry says it's closed, not the file.
+    assert.equal(readRegistry(agent).has(id), false, "a Pi that has ended isn't open");
     assert.equal(await adapter.check({ kind: "follow_up", itemId: id, message: "x" }), null);
     assert.deepEqual(await follow("closed", "Closed words CLOSEDONE"), { ok: true });
     await until("the model to get it", () => mock.saw("Closed words CLOSEDONE"), 60_000);
     await until("its reply to be read", async () => (await adapter.report(id)).text === "ACK Closed words CLOSEDONE", 30_000);
-    await until("the headless run to end", () => !registry().some((r) => r.sessionId === id), 30_000);
+    await runOver();
   });
 
   await t.test("start: new work in the checkout", async () => {
@@ -160,7 +171,7 @@ test("Pi: list, read, steer idle and busy, answer a question, continue a closed 
   });
 
   await t.test("stop: a running Pi session is aborted early and an idle one is refused", async () => {
-    await until("it to be idle", async () => (await adapter.list()).find((x) => x.id === id)?.status !== "running", 60_000);
+    await runOver(60_000);
     assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
     assert.deepEqual(await follow("stop-slow", "Slow work SLOW45 STOPPI"), { ok: true });
     await until("the slow turn to start", () => mock.saw("STOPPI"), 60_000);
@@ -169,6 +180,7 @@ test("Pi: list, read, steer idle and busy, answer a question, continue a closed 
     assert.deepEqual(await adapter.execute({ kind: "stop", itemId: id } as Action, "stop-pi"), { ok: true });
     await until("it to stop running", async () => (await adapter.list()).find((x) => x.id === id)?.status !== "running", 25_000);
     assert.ok(Date.now() - t0 < 20_000, `stopped in ${Date.now() - t0} ms (expected well before SLOW45)`);
+    await runOver();
     assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
   });
 });

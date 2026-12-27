@@ -12,6 +12,7 @@ import type { Purposes } from "./purposes.ts";
 import { limiter, mapLimit, describe, redactWhole } from "./util.ts";
 import { FORBIDDEN } from "./user-text.ts";
 import { offlineSince } from "./offline.ts";
+import { heldAsk } from "./reach.ts";
 import { currentGroup } from "./thread-groups.ts";
 
 export type ClassifyInput = {
@@ -97,7 +98,7 @@ export type BriefingView = {
 export const DONE = new Set(["completed", "idle", "failed", "cancelled"]);
 const QUIET_MS = 30_000;
 const CAP_MS = 90_000;
-/** While nobody looks: two notices from a computer come at least 1 s apart, so a turn's end and its new title are one read. */
+/** While nobody looks, and for `peek`: two notices from a computer come at least 1 s apart, so a turn's end and its new title are one read. */
 const UNWATCHED_MS = 2_000;
 /** Reports asked for, none back for this long and a ping missed: their computer isn't answering (`Briefing.answered`). */
 export const SILENT_MS = 1_500;
@@ -130,11 +131,12 @@ export const FIRST_REPLY = "Working on its first reply.";
 const HELD = new Set(["ready_to_apply", "running"]);
 
 /**
- * How many days a question may wait on the user before its card is stale (Settings, per account): one of these, or
- * null for never. Kept in the brain's store (`staleAfterDays`), `STALE_AFTER_DEFAULT` until the user picks.
+ * How many days a question may wait on the user before its card is stale (Settings, per account): any whole number from
+ * 1 to `STALE_AFTER_MAX`, or null for never. Kept in the brain's store (`staleAfterDays`), `STALE_AFTER_DEFAULT` until
+ * the user picks.
  */
-export const STALE_AFTER_CHOICES = [3, 7, 14, 30] as const;
-export type StaleAfter = (typeof STALE_AFTER_CHOICES)[number] | null;
+export const STALE_AFTER_MAX = 365;
+export type StaleAfter = number | null;
 export const STALE_AFTER_DEFAULT: StaleAfter = 7;
 const STALE_AFTER_KEY = "staleAfterDays";
 
@@ -142,18 +144,19 @@ const STALE_AFTER_KEY = "staleAfterDays";
 export function staleAfterDays(store: Pick<Store, "get">): StaleAfter {
   const kept = store.get(STALE_AFTER_KEY);
   if (kept === "never") return null;
-  return STALE_AFTER_CHOICES.find((d) => String(d) === kept) ?? STALE_AFTER_DEFAULT;
+  return staleAfterOf({ days: Number(kept ?? NaN) }) ?? STALE_AFTER_DEFAULT;
 }
 
 export function setStaleAfterDays(store: Pick<Store, "set">, days: StaleAfter) {
   store.set(STALE_AFTER_KEY, days === null ? "never" : String(days));
 }
 
-/** `PUT /api/account/stale-after`'s `days`, or undefined when the body doesn't give one of the choices (or null). */
+/** `PUT /api/account/stale-after`'s `days`, or undefined when the body doesn't give a whole number in range (or null). */
 export function staleAfterOf(body: unknown): StaleAfter | undefined {
   if (!body || typeof body !== "object" || !("days" in body)) return undefined;
   const days = (body as { days: unknown }).days;
-  return days === null ? null : STALE_AFTER_CHOICES.find((d) => d === days);
+  if (days === null) return null;
+  return typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= STALE_AFTER_MAX ? days : undefined;
 }
 
 /**
@@ -177,6 +180,8 @@ export function aged<C extends Pick<Card, "state" | "suggested" | "reply">>(c: C
 /** Items per classifier request, and requests at once: two at a time answer in about 10 s (cost-tracking.md). */
 const CLASSIFY_BATCH = 2;
 const CLASSIFY_AT_ONCE = 6;
+/** Open questions worded ahead at once (`prepare`): eight asked together never take every request the host allows. */
+const PREPARE_AT_ONCE = 3;
 
 /** What the backend can tell from a thread's latest report, held only while this brain is awake. */
 type BriefReport = { text: string; question: string | null; checks?: Checks; docs?: DocSummary[] };
@@ -200,6 +205,10 @@ type Latest = {
   /** A touch raced a paid summary. Publish it only if the next read confirms the exact same content. */
   pending?: Card;
 };
+/** A thread whose summary waits for quiet: its reply as last peeked at (`glance`). */
+type Sooner = { said?: Pick<Latest, "ranAt" | "earlier"> & { reply: ReplyRef | null }; changed: boolean; peeks: number };
+/** What the phone's list shows of such a thread in place of its card's (`ahead`): no state or words once it has moved on. */
+export type Ahead = Pick<BriefCard, "status" | "updatedAt" | "unread" | "unheard"> & { state: Card["state"] | null; summary: string | null };
 const madeOf = ({ status, held }: Latest): Card["madeOf"] => ({ status, held });
 type ToSummarize = { input: ClassifyInput & Pick<WorkItem, "status">; latest: Latest };
 
@@ -428,6 +437,12 @@ export class Briefing {
   /** An open question changed. Withhold its old summary, options and report until a read confirms what it asks. */
   private readonly checkingQuestions = new Set<string>();
   private listing = 0;
+  /** What the phone's list alone shows sooner (`ahead`), by thread. Nothing else reads it: all else is as last briefed. */
+  private readonly sooner = new Map<string, Sooner>();
+  /** The newest listing asked for, by whatever asked (`list`), so a row of it is never older than the briefing's own. */
+  private newest = { asked: 0, items: [] as WorkItem[] };
+  private lists = 0;
+  private peekTimer: NodeJS.Timeout | null = null;
   /** A look during the initial read can start summaries before the last report arrives. */
   private startSummaries?: () => void;
   /** When the phone last asked for the briefing, and the calls on now (`looking`, `watching`). */
@@ -444,6 +459,8 @@ export class Briefing {
   /** Reports asked for and not back yet, and who waits on them: told as each is asked for and comes back (`answered`). */
   private readonly reading = new Set<string>();
   private readonly reads = new Set<() => void>();
+  /** Reports this pass found changed that nothing had said were. */
+  private unsaid = 0;
   private readonly deps: {
     adapter: Adapter;
     store: Store;
@@ -497,6 +514,75 @@ export class Briefing {
     const wait = Math.max(0, Math.min(QUIET_MS, this.firstPendingAt + CAP_MS - now));
     this.timer = setTimeout(() => this.flush(), wait);
     this.timer.unref();
+    for (const id of this.pendingIds) {
+      const s = this.sooner.get(id);
+      if (!s) this.sooner.set(id, { changed: true, peeks: 0 });
+      else s.changed ||= ids.includes(id);
+    }
+    void this.glance().catch((e) => this.deps.log(`briefing: list failed: ${describe(e)}`));
+  }
+
+  /** Every listing is asked for here: `newest` is right whoever asks, and in whatever order they come back. */
+  private async list(): Promise<WorkItem[]> {
+    const asked = ++this.lists;
+    const items = await this.deps.adapter.list();
+    if (asked > this.newest.asked) this.newest = { asked, items };
+    return items;
+  }
+
+  /** The threads that wait for quiet, listed now, and a peek at any that may have replied, `UNWATCHED_MS` later. */
+  private async glance() {
+    await this.list();
+    const items = new Map(this.newest.items.map((i) => [i.id, i]));
+    for (const [id, s] of this.sooner) s.changed &&= this.mayHaveReplied(items.get(id), s);
+    if (this.peekTimer || ![...this.sooner.values()].some((s) => s.changed)) return;
+    this.peekTimer = setTimeout(() => {
+      this.peekTimer = null;
+      const due = [...this.sooner].filter(([, s]) => s.changed);
+      for (const [, s] of due) s.changed = false;
+      void mapLimit(due, this.deps.concurrency ?? 6, ([id, s]) => this.peek(id, s));
+    }, UNWATCHED_MS);
+    this.peekTimer.unref();
+  }
+
+  /** Never one still on the turn it was on, however often it changes, nor one hidden until its question is checked. */
+  private mayHaveReplied(item: WorkItem | undefined, { said }: Sooner): boolean {
+    const read = item && this.latest.get(item.id);
+    if (!read || !briefable(item) || this.checkingQuestions.has(item.id)) return false;
+    return item.lastRunAt ? item.lastRunAt !== (said ?? read).ranAt : item.status !== "running";
+  }
+
+  /** One that can't be read is told when it's read to be summarized. */
+  private async peek(id: string, s: Sooner) {
+    if (!this.deps.adapter.connected(id)) return;
+    const peek = ++s.peeks, ranAt = this.newest.items.find((i) => i.id === id)?.lastRunAt ?? null;
+    const rep = await this.deps.adapter.report(id).catch(() => null);
+    if (rep && peek === s.peeks) s.said = { ranAt, reply: rep.reply ?? null, earlier: rep.earlier ?? [] };
+  }
+
+  /**
+   * What the phone's list shows of `view`'s threads sooner than the next briefing, for those whose summary is on its way:
+   * waiting for quiet or being made, with someone looking and summaries allowed. A new reply only while its computer is
+   * there: hearing it reads and summarizes it at once (reads.ts), which clears it. Any other thread is as `view` has it.
+   */
+  ahead(view = this.view(), live?: WorkItem[]): Map<string, Ahead> {
+    const out = new Map<string, Ahead>();
+    if (!this.sooner.size || !this.summarizing() || this.deps.canRun?.() === false) return out;
+    const reads = this.deps.store.reads(), items = new Map(this.newest.items.map((i) => [i.id, i]));
+    for (const c of view.cards) {
+      const s = this.sooner.get(c.itemId), item = items.get(c.itemId), read = this.latest.get(c.itemId);
+      if (!s || !item || !read) continue;
+      const { said } = s;
+      const reply = said?.reply && this.deps.adapter.connected(c.itemId) && (!c.reply || Date.parse(said.reply.at) > Date.parse(c.reply.at)) ? said.reply : null;
+      const movedOn = !!reply || !!c.newer || (item.lastRunAt ?? null) !== read.ranAt || (c.state === "running" && DONE.has(item.status));
+      const heard = reads.get(c.itemId), visited = (live?.find((i) => i.id === c.itemId) ?? item).visitedAt;
+      const unread = reply ? isNew(reply, heard, visited) : c.unread;
+      out.set(c.itemId, {
+        status: item.status, updatedAt: item.updatedAt, unread, unheard: reply && unread ? unheardCount(reply, said!.earlier, heard, visited) : unread ? c.unheard : 0,
+        state: movedOn ? null : item.status === "running" ? "running" : c.state, summary: movedOn ? null : c.summary,
+      });
+    }
+    return out;
   }
 
   /**
@@ -527,6 +613,7 @@ export class Briefing {
   /** After detaching the adapter, cancel the debounce and join any queued refresh. */
   async close() {
     this.takePending();
+    if (this.peekTimer) clearTimeout(this.peekTimer);
     while (this.running || this.catchingUp) await Promise.allSettled([this.running, this.catchingUp]);
   }
 
@@ -668,16 +755,24 @@ export class Briefing {
    */
   private readonly provisional = new Map<string, WorkItem>();
 
+  /** A computer was removed: its threads leave the list now, not at the next refresh, which a listing already on its way can't undo. */
+  forget(prefix: string) {
+    this.listing++;
+    for (const id of this.provisional.keys()) if (id.startsWith(prefix)) this.provisional.delete(id);
+    for (const id of this.sooner.keys()) if (id.startsWith(prefix)) this.sooner.delete(id);
+    this.items = this.items.filter((i) => !i.id.startsWith(prefix));
+  }
+
   /** The list as the briefing keeps it: what the work system says, plus the stand-ins for what it doesn't list yet. */
   private listed(items: WorkItem[], now = Date.now()): WorkItem[] {
     for (const [id, p] of this.provisional) if (items.some((i) => i.id === id) || now - Date.parse(p.updatedAt) > PROVISIONAL_MS) this.provisional.delete(id);
     return this.provisional.size ? [...items, ...this.provisional.values()] : items;
   }
 
-  /** Preserve the newest listing when a prompt changes while an earlier refresh is still asking for its list. */
-  private async relist() {
+  /** The threads listed again, with nothing read. Preserve the newest listing when a prompt changes while an earlier refresh is still asking for its list. */
+  async relist() {
     const revision = ++this.listing;
-    const items = this.listed(await this.deps.adapter.list());
+    const items = this.listed(await this.list());
     if (revision === this.listing) this.items = items;
     return items;
   }
@@ -688,7 +783,7 @@ export class Briefing {
    * the list has it. Returns the name the work system gave it, as Driver says it, once the list has it; else null.
    */
   async added(id: string, started?: { title: string; group: string }): Promise<string | null> {
-    const items = await this.deps.adapter.list();
+    const items = await this.list();
     const listed = items.some((i) => i.id === id);
     if (started && !listed) {
       this.provisional.set(id, { id, title: started.title, group: started.group, status: "running", updatedAt: new Date().toISOString(), settled: false, snoozedUntil: null, parentId: null, pendingQuestion: false });
@@ -772,6 +867,55 @@ export class Briefing {
     return !this.deps.onDemand || this.calls > 0 || now - this.lookedAt < LOOKING_MS;
   }
 
+  /** Open questions being worded ahead (`prepare`), by thread: once its call began, what it's of and its answer. */
+  private readonly prepared = new Map<string, { key?: string; answer?: Promise<ClassifyOutput | null>; made?: ClassifyOutput }>();
+  private readonly preparing = limiter(PREPARE_AT_ONCE);
+
+  /**
+   * An open question's classifier call begun before its check (`needsYou`) needs it: that check goes as it always has,
+   * and only takes this answer in place of its own call's (`classified`), if it's of the very same content. Nothing else
+   * sees it. Not for a question the check would make no call for, nor while someone looks, whose refresh makes the card.
+   */
+  prepare(id: string): Promise<void> {
+    const { adapter, store, log } = this.deps, mine: { key?: string; answer?: Promise<ClassifyOutput | null>; made?: ClassifyOutput } = {};
+    this.prepared.set(id, mine);
+    return this.preparing(async () => {
+      // Its check came first, or the thread asked something else, while this waited its turn.
+      const wanted = () => this.prepared.get(id) === mine && !this.summarizing() && this.deps.canRun?.() !== false;
+      if (!wanted()) return;
+      const item = (await adapter.list()).find((i) => i.id === id);
+      if (!item?.pendingQuestion || !briefable(item) || this.provisional.has(id)) return;
+      const rep = await adapter.report(id);
+      if (heldAsk(rep.question, rep.choices)) return;
+      const report = await reportOf(adapter, id, rep), purpose = store.purposeLines().get(id) ?? null, key = contentKey(item, report, rep.question, purpose);
+      if (!wanted() || store.cards().some((c) => c.itemId === id && c.contentKey === key)) return;
+      const input = { id, title: item.title, group: item.group, status: item.status, updatedAt: item.updatedAt, report, question: rep.question, purpose };
+      mine.key = key;
+      mine.answer = this.deps.classify([masked(input)], new Date()).then((out) => (mine.made = out.find((o) => o.id === id)) ?? null)
+        .catch((e) => (log(`briefing: couldn't word a question ahead: ${describe(e)}`), null));
+      await mine.answer;
+    });
+  }
+
+  /**
+   * The classifier's answer for `batch`. One made ahead of that content stands in for its call; one still on its way is
+   * answered by whichever comes first, it or a call made now, so that it's never waited for longer than that call.
+   */
+  private async classified(batch: ToSummarize[], now: Date): Promise<ClassifyOutput[]> {
+    const ahead = new Map(batch.flatMap((b) => {
+      const p = this.prepared.get(b.input.id);
+      this.prepared.delete(b.input.id); // One not begun yet never begins.
+      return p?.key === b.latest.key ? [[b.input.id, p] as const] : [];
+    }));
+    const made = batch.flatMap((b) => ahead.get(b.input.id)?.made ?? []);
+    const left = batch.filter((b) => !ahead.get(b.input.id)?.made);
+    if (!left.length) return made;
+    // Never pass credentials quoted in a report or the brain's own cache metadata to the model.
+    const call = this.deps.classify(left.map((b) => masked(b.input)), now);
+    const coming = left.length === 1 ? ahead.get(left[0].input.id)?.answer : undefined;
+    return [...made, ...await (coming ? Promise.race([call, coming.then((o) => (o ? [o] : call))]) : call)];
+  }
+
   /**
    * Whether a thread's turn left it waiting on you (stage 3.5, "needs my input"'s judged half; docs/launch/engine.md
    * §7, Cost): its card, made now if it's behind (one classifier call for that thread alone, background spend inside
@@ -784,6 +928,7 @@ export class Briefing {
     const check = this.run(this.doRefresh([id], true, "only"));
     const pass = this.pass;
     await check;
+    this.prepared.delete(id);
     const card = this.deps.store.cards().find((c) => c.itemId === id);
     if (!card || this.failedReads.has(id) || this.latest.get(id)?.pass !== pass || this.behind(id, card)) return null;
     return { yes: ASKS.has(card.state), reason: card.ask };
@@ -821,19 +966,25 @@ export class Briefing {
       const queued = () => this.running ?? undefined;
       return this.running.then(queued, queued);
     }
-    return this.run(this.doRefresh(ids, summarize));
+    return this.run(this.doRefresh(ids, summarize), summarize === "read");
   }
 
-  /** `refreshing` as the one refresh under way; what was asked for meanwhile runs after it. */
-  private run(refreshing: Promise<void>): Promise<void> {
+  /** `refreshing` as the one refresh under way; what was asked for meanwhile runs after it. `read`: it summarizes nothing. */
+  private run(refreshing: Promise<void>, read = false): Promise<void> {
     this.running = refreshing.finally(() => {
       this.running = null;
       this.previewing = false;
       this.startSummaries = undefined;
       const next = this.again;
       this.again = undefined;
-      if (next) this.run(this.doRefresh([...next.ids], next.summarize, next.full ? "verify" : undefined))
+      if (next) this.run(this.doRefresh([...next.ids], next.summarize, next.full ? "verify" : undefined), next.summarize === "read")
         .catch((e) => this.deps.log(`briefing: refresh failed: ${describe(e)}`));
+      // Briefed now, or as well as can be: the list shows these as everything else does. Those a call's start only read
+      // are summarized as it begins (`watching`): only the ones due that, or a row would wait for words not on their way.
+      else {
+        const due = new Set(read ? this.due() : []);
+        for (const id of this.sooner.keys()) if (!this.pendingIds.has(id) && !due.has(id)) this.sooner.delete(id);
+      }
     });
     return this.running;
   }
@@ -875,8 +1026,7 @@ export class Briefing {
   private async summarize(batch: ToSummarize[], now: Date): Promise<number> {
     const current = batch.filter((b) => !this.superseded.has(b.input.id));
     if (!current.length) return 0;
-    // Never pass credentials quoted in a report or the brain's own cache metadata to the model.
-    const out = await this.deps.classify(current.map((b) => masked(b.input)), now);
+    const out = await this.classified(current, now);
     let written = 0, question = false;
     for (const o of out) {
       const source = current.find((b) => b.input.id === o.id);
@@ -924,6 +1074,8 @@ export class Briefing {
       report: { text: report, question: rep.question, ...(rep.checks ? { checks: rep.checks } : {}), ...(rep.docs?.length ? { docs: rep.docs } : {}) },
     };
     this.latest.set(item.id, latest);
+    // Taken as unchanged, on a wake or since, its card would have stayed as it was with no error: the log says so.
+    if (previous?.pass && previous.snapshot === latest.snapshot && previous.key !== key) this.unsaid++;
     if (card?.contentKey === key) {
       if (!card.madeOf || JSON.stringify(card.reply ?? null) !== JSON.stringify(reply)) store.putCard({ ...card, reply, madeOf: madeOf(latest) });
       // On wake a saved question was hidden until this read. It's usable again even with no new classification.
@@ -979,6 +1131,7 @@ export class Briefing {
   private async doRefresh(ids: string[] | undefined, force: boolean | "read", mode?: "only" | "verify" | "resume") {
     const { adapter, store, log } = this.deps;
     const previousPass = this.pass++;
+    this.unsaid = 0;
     const only = mode === "only";
     if (mode === "verify") ids = [...(ids ?? []), ...this.takePending()];
     this.superseded.clear();
@@ -1134,7 +1287,7 @@ export class Briefing {
       this.updatedAt = now.toISOString();
       store.set("briefedAt", this.updatedAt);
     }
-    log(`briefing: ${visible.length} items, ${reads} read, ${changed} changed, ${summarized} summarized${changed > summarized && !summarize ? " (the rest once someone looks)" : ""}`);
+    log(`briefing: ${visible.length} items, ${reads} read, ${changed} changed${this.unsaid ? ` (${this.unsaid} unannounced)` : ""}, ${summarized} summarized${changed > summarized && !summarize ? " (the rest once someone looks)" : ""}`);
     if (canRun && !only) this.purpose();
     this.notify(this.refreshed);
   }

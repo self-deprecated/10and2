@@ -21,6 +21,9 @@ export const ELEVEN_VOICES = { female: { name: "sarah", id: "EXAVITQu4vr4xnSDxMa
 /** The ElevenLabs voice a reading voice is read in: the one of its sex. */
 export const elevenVoice = (voice: string) => (MALE_READING_VOICES.includes(voice) || voice === ELEVEN_VOICES.male.name ? ELEVEN_VOICES.male : ELEVEN_VOICES.female);
 
+/** Each reading voice's sex: all that's left of it when `Speech.twoVoices`. */
+export const readingSexes = (voices: readonly string[]) => Object.fromEntries(voices.map((v) => [v, elevenVoice(v) === ELEVEN_VOICES.male ? "male" : "female"]));
+
 /**
  * What every reading voice's sample says (`GET /api/voices/sample`) by default, so voices are heard side by side: a
  * reply as the reader would read one. Ops can change it (`sampleText` in settings.ts); new words make each sample

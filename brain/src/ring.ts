@@ -75,8 +75,18 @@ export type Push = { caller: string; conversationId?: string; reachOut?: string;
  */
 export type RingSend = (phone: Phone, push: Push) => Promise<"sent" | "gone" | "failed">;
 
-/** Apple's answer to a push says to send it again later (429, 5xx). */
-export class RetryablePush extends Error {}
+/**
+ * Apple's answer to a push says to send it again later (429, 5xx). `after`: the answer says itself that the push wasn't
+ * taken (cloud/src/apns.ts `REFUSED`), so a notification may go again too (engine.ts `nextTry`), in this many ms at the
+ * soonest (0: Apple named no time). Without it, the push may be on the phone.
+ */
+export class RetryablePush extends Error {
+  readonly after?: number;
+  constructor(message: string, after?: number) {
+    super(message);
+    this.after = after;
+  }
+}
 
 /** How many times a wait's ring is tried again after pushes that may go through, before it counts as failed. */
 export const RING_RETRIES = 3;
@@ -682,6 +692,15 @@ export class Ringer {
       }
       this.soon();
     }));
+  }
+
+  /**
+   * The host's alarm came, for this or anything else: a tick only when something here is due. A ring being tried again
+   * waits out its backoff (`Stuck`), and alarms for other things (a notification's next try) would use up its few tries.
+   */
+  async alarm() {
+    if ((this.due() ?? Infinity) <= this.clock.now()) await this.tick();
+    else this.soon();
   }
 
   private async ring(now: number) {

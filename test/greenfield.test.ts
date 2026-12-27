@@ -13,6 +13,7 @@ import { which } from "../src/command.ts";
 import { cursorCliWarning, describeFound, detect } from "../src/agents.ts";
 import type { Policy } from "../src/policy.ts";
 import { Local } from "../src/local.ts";
+import { nameCommands } from "../src/wording.ts";
 import { ClaudeAdapter } from "../src/claude/adapter.ts";
 import { CodexAdapter } from "../src/codex/adapter.ts";
 import { CursorAdapter } from "../src/cursor/adapter.ts";
@@ -478,6 +479,7 @@ test("Local and adapters return actionable maxRuntimeMode ceiling refusal errors
     cursorCommand: [join(dir, "no-cursor")], readCacheMs: 0, readModels: false, openChats: () => new Set(), log: () => {},
   });
   const local = new Local([{ prefix: "claude", adapter: claude }, { prefix: "cursor", adapter: cursor }], policy);
+  nameCommands(local);
   t.after(async () => { await local.close(); removeDir(dir); });
   await Promise.all([claude.start(), cursor.start()]);
 
@@ -489,12 +491,12 @@ test("Local and adapters return actionable maxRuntimeMode ceiling refusal errors
   assert.match(whyLocal, /10and2 agents/);
   assert.match(whyLocal, /maxRuntimeMode/);
 
-  const cursorPlace = cursor.places()[0]!;
-  const whyCursor = await cursor.check({ kind: "start_work", placeId: cursorPlace.id, message: "Go", profile: buildWorktree });
+  const cursorPlace = local.places().find((p) => p.id.startsWith("cursor:"))!;
+  const whyCursor = await local.check({ kind: "start_work", placeId: cursorPlace.id, message: "Go", profile: buildWorktree });
   assert.ok(whyCursor);
   assert.match(whyCursor, /10and2 agents/);
   assert.match(whyCursor, /maxRuntimeMode/);
-  const whyCursorNoAsk = await cursor.check({ kind: "start_work", placeId: cursorPlace.id, message: "Go", profile: { ...buildWorktree, runtimeMode: "approval-required" } });
+  const whyCursorNoAsk = await local.check({ kind: "start_work", placeId: cursorPlace.id, message: "Go", profile: { ...buildWorktree, runtimeMode: "approval-required" } });
   assert.ok(whyCursorNoAsk);
   assert.match(whyCursorNoAsk, /10and2 agents/);
   assert.match(whyCursorNoAsk, /maxRuntimeMode/);

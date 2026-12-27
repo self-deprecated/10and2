@@ -16,7 +16,7 @@ import { piAgentDir } from "./pi/extension.ts";
 import { t3Home } from "./t3/adapter.ts";
 import { geminiDir, isGemini } from "./gemini/source.ts";
 import { copilotDir } from "./copilot/source.ts";
-import { processes } from "./acp/processes.ts";
+import { agentProcesses } from "./acp/processes.ts";
 import { cursorConfigDir, cursorDataDir } from "./cursor/paths.ts";
 import { openChats } from "./cursor/open.ts";
 import { antigravityDir } from "./antigravity/source.ts";
@@ -95,6 +95,13 @@ function openCopilots(dir: string): number {
   } catch { return 0; }
 }
 
+/** Gemini CLIs running now, or null when this computer couldn't list what runs: macOS and Windows take a command for that. */
+export async function openGeminis(list = agentProcesses([isGemini])): Promise<number | null> {
+  if ("begin" in list) await list.begin();
+  const { procs, failed } = list(isGemini);
+  return failed ? null : procs.length;
+}
+
 /**
  * The agents here. Each command has `answerMs` to say its version: Windows starts a Node-based command (`codex.cmd`)
  * several times slower, and scans it, so longer there. One still running then is found, its version unknown, and stopped
@@ -131,7 +138,7 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
     { agent: "opencode", name: NAMES.opencode, installed: opencode !== null || existsSync(opencodeData), version: opencode || null, sessions: oc?.sessions ?? null, open: oc?.open ?? null },
     // Gemini CLI keeps no record of what's open: its running processes are counted instead.
     { agent: "gemini", name: NAMES.gemini, installed: geminiV !== null || existsSync(join(gemini, "tmp")), version: geminiV || null,
-      sessions: recentFiles(join(gemini, "tmp"), /^session-.*\.jsonl?$/, 2), open: (only && !only("gemini")) || (geminiV === null && !existsSync(join(gemini, "tmp"))) ? null : processes(isGemini).length },
+      sessions: recentFiles(join(gemini, "tmp"), /^session-.*\.jsonl?$/, 2), open: (only && !only("gemini")) || (geminiV === null && !existsSync(join(gemini, "tmp"))) ? null : await openGeminis() },
     { agent: "copilot", name: NAMES.copilot, installed: copilotV !== null || existsSync(join(copilot, "session-state")), version: copilotV || null,
       sessions: recentFiles(join(copilot, "session-state"), /^events\.jsonl$/, 1), open: openCopilots(join(copilot, "session-state")) },
     { agent: "antigravity", name: NAMES.antigravity, installed: agy !== null || existsSync(antigravity), version: agy || null, sessions: recentFiles(antigravity, /\.db$/, 0), open: null },

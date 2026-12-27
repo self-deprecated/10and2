@@ -23,7 +23,7 @@
 // tail ("call me when that's done") is a call-back started then, on the last step's thread, ringing only as Call me back
 // allows. A step not sent drops the rest, and the tail with it.
 import { createHash, randomUUID } from "node:crypto";
-import { replyPromptOf, sameReplyPrompt, type Action, type Adapter, type Held, type LaterLink, type LaunchProfile, type ReplyPrompt, type Report, type Schedule, type SetAnswer, type WorkItem } from "./adapter.ts";
+import { replyPromptOf, sameReplyPrompt, type Action, type Adapter, type Held, type LaterLink, type LaunchProfile, type RemovedComputer, type ReplyPrompt, type Report, type Schedule, type SetAnswer, type WorkItem } from "./adapter.ts";
 import { newThreadTarget } from "./drafts.ts";
 import { followNewOf } from "./follow.ts";
 import { keyWords, nameKey } from "./handles.ts";
@@ -720,11 +720,15 @@ export class Later {
     return st.running;
   }
 
+  /** How often a computer of each name was removed: an answer on its way from one says nothing of the next. */
+  private readonly removals = new Map<string, number>();
+
   private async syncOnce(link: LaterLink): Promise<SetAnswer | null> {
     if (!link.tool || !link.linked()) return null;
-    const now = this.now();
+    const now = this.now(), removals = this.removals.get(link.machine);
     const set = this.setFor(link.machine, now);
     const answer = await link.set(this.nextSeq(now), set, now);
+    if (this.removals.get(link.machine) !== removals) return answer;
     if ("lost" in answer) {
       this.d.log(`later: a computer's set was lost on the wire; the reconnect's first set decides`);
       return answer;
@@ -1157,6 +1161,55 @@ export class Later {
       }
     }
     return [...new Set(out)];
+  }
+
+  // --- a computer removed from the account ---
+
+  /**
+   * What can never go once a computer is removed, by rule: what it was to send or start, a step waiting for a thread of
+   * its, and the steps after that one. A step whose thread has finished no longer needs that thread's computer.
+   */
+  private tiedTo(c: Pick<RemovedComputer, "machine" | "prefix">): { rule: LaterRule; targets: LaterTarget[] }[] {
+    return this.rules().flatMap((rule) => {
+      let cut = false;
+      const targets = rule.targets.filter((t) => {
+        if (t.state === "done") return false;
+        const its = t.machine === c.machine || (!!t.step && t.step.met === undefined && t.step.after.itemId.startsWith(c.prefix));
+        cut ||= its;
+        return rule.chain ? cut : its;
+      });
+      return targets.length ? [{ rule, targets }] : [];
+    });
+  }
+
+  /** How many scheduled messages removing that computer would call off: what its Remove says first. */
+  tied(c: Pick<RemovedComputer, "machine" | "prefix">): number {
+    return this.tiedTo(c).reduce((n, { rule, targets }) => n + (rule.stopped ? 0 : targets.length), 0);
+  }
+
+  /**
+   * That computer was removed: what's tied to it is cancelled now, with no answer to wait for (it sends nothing without a
+   * link to this brain, and cancels what it holds once it's refused), so a computer paired later under its name is never
+   * handed it. The rest of a send to several goes on.
+   */
+  forget(c: Pick<RemovedComputer, "machine" | "prefix">) {
+    const now = this.now();
+    this.removals.set(c.machine, (this.removals.get(c.machine) ?? 0) + 1);
+    // A chain whose last step already went there starts no call-back on it, one being started included (`tail`).
+    for (const rule of this.rules()) {
+      const last = rule.targets.at(-1);
+      if (!rule.chain?.tail || rule.chain.tailed || last?.state !== "done" || !(last.machine === c.machine || (last.done?.newItem ?? last.itemId)?.startsWith(c.prefix))) continue;
+      rule.chain.tailed = now;
+      this.save(rule);
+    }
+    for (const { rule, targets } of this.tiedTo(c)) {
+      for (const t of targets) this.over(rule, t, { state: "cancelled", at: now });
+      if (rule.targets.every((t) => t.state === "done")) rule.stopped ??= now;
+      this.save(rule);
+    }
+    const { [c.machine]: _, ...syncs } = this.syncs();
+    this.d.store.set(SYNC_KEY, JSON.stringify(syncs));
+    this.told();
   }
 
   // --- Stop (4-E) ---

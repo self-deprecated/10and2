@@ -205,6 +205,7 @@ export const ROUTES: Route[] = [
   { method: "GET", path: "/api/agent-ring", access: "signed_in", by: "brain", where: "both" },
   { method: "PUT", path: "/api/agent-ring", access: "signed_in", by: "brain", where: "both", body: { cliEnabled: false } },
   { method: "POST", path: "/api/agent-ring/resume", access: "signed_in", by: "brain", where: "both", body: {} },
+  { method: "POST", path: "/api/agent-ring/missed", access: "signed_in", by: "brain", where: "both", body: { reachOut: "sig:none" } },
   // The lock screen's board (docs/launch/engine.md §11, stage 5): the call's Live Activity left there at End on hold, and
   // taken back. Each replaces or forgets the one activity, so sent again it has the same effect.
   { method: "POST", path: "/api/activity", access: "signed_in", by: "brain", where: "both", body: { token: "cd".repeat(40), env: "sandbox" } },

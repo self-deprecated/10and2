@@ -9,7 +9,9 @@ npm install -g 10and2
 10and2 setup
 ```
 
-Setup finds the coding agents on this computer (and Lovable or v0, if you've signed in) and lets you switch off any you don't want 10 & 2 to reach. You can let 10 & 2 follow up, steer a session that's open, answer an agent's questions, start new work, and settle, snooze or archive. Each permission applies to every agent, and you can narrow it for one. Then setup opens your browser so you can approve this computer while signed in to your 10 & 2 account. The connector dials out and nothing dials in. For your computer's agents, your code stays on your computer.
+Setup finds the coding agents on this computer (and Lovable or v0, if you've signed in) and lets you switch off any you don't want 10 & 2 to reach. You can let 10 & 2 follow up, steer a session that's open, answer an agent's questions, start new work, and settle, snooze or archive. Each permission applies to every agent, and you can narrow it for one. Then setup opens your browser so you can approve this computer while signed in to your 10 & 2 account. The connector dials out and nothing dials in.
+
+The connector reads threads from the projects you allow. Replies and linked documents you let it read can contain code. AI and speech providers can process that text. See [what leaves your computer](https://10and2.app/privacy/).
 
 Finish the prompts in the terminal. With 10 & 2 Cloud, run `10and2 check` or tap **Check a reply** on your phone’s setup screen. Both show whether 10 & 2 could read one real reply. This leaves your threads unchanged and uses no minutes. If this computer doesn’t appear on your phone, run `10and2 whoami` and compare the accounts.
 
@@ -49,6 +51,8 @@ Without a terminal (a script, Nix), every agent found is connected with everythi
 ## Updating
 
 Run `npm install -g 10and2` again, then `10and2 status`. Your computer stays paired. If an older version is still running, use `10and2 autostart on` to restart the login service. If you run the connector in a terminal, stop it and start `10and2 run` again.
+
+Direct [Antigravity CLI](#antigravity) access and GitHub Copilot in VS Code need connector 0.17.0 or later. After upgrading, run `10and2 agents` to enable them.
 
 ## Starting at login
 
@@ -128,13 +132,15 @@ What you tell it reaches a Copilot session open in a terminal as if you'd typed 
 
 ## Cursor
 
-Chats in the Cursor editor are read, and sent to once they've finished, through 10and2's Cursor hook, which setup offers to add (`10and2 cursor install` adds it later, `10and2 cursor uninstall` removes it). It goes beside your own hooks in `~/.cursor/hooks.json`, and keeps a private log of those chats in `~/.cursor/10and2`, each for a month after its last message. 10 & 2 knows a chat from the next thing you say in it, and can send to your 6 latest for 8 hours after each finishes. One that's working takes nothing until it's done, and what Cursor asks you partway isn't seen.
+Chats in the Cursor editor need connector 0.17.0 or later. Setup offers to add 10and2's Cursor hook (`10and2 cursor install` adds it later, `10and2 cursor uninstall` removes it). It goes beside your own hooks in `~/.cursor/hooks.json`, and keeps a private log of those chats in `~/.cursor/10and2`, each for a month after its last message. 10 & 2 knows a chat from the next thing you say in it, and can send to your 6 latest for 8 hours after each finishes. One that's working takes nothing until it's done, and what Cursor asks you partway isn't seen.
 
 10 & 2 also works with Cursor's CLI agent (`cursor-agent`): it reads your chats, continues one that's closed within what this computer allows, and starts new work in the project or a worktree inside it. A chat open in a terminal can't be sent to yet: say it there. Needs cursor-agent 2026.11.19 or newer.
 
 ## Antigravity
 
-10 & 2 works with Google's Antigravity CLI (`agy`): it reads your conversations, continues one you've closed, and starts new work in the project or a worktree inside it, within what this computer allows. It never grants a permission, so give new work full access for it to run things. If Antigravity itself is set to run every command without asking, work allowed less than full access isn't started. One that's open anywhere is read, not sent to. Conversations in the Antigravity app or editor aren't reachable. Needs Antigravity CLI 1.6.3 or newer.
+**Through T3 Code (connector 0.16.0 or later).** Enable Antigravity in T3 Code under Settings → Providers, sign in and check that it's available in your project. Keep T3 Code running and select it in `10and2 agents`. This connects the threads you use inside T3 Code.
+
+**Directly (connector 0.17.0 or later).** Set up Google's Antigravity CLI (`agy` 1.6.3 or newer). 10 & 2 reads open conversations, continues conversations you've closed and starts work in a project or worktree within the permissions you set on that computer. It never grants permissions. If Antigravity runs every command without asking, 10 & 2 won't start work that has less than full access. The Antigravity desktop app and editor aren't supported.
 
 ## VS Code
 
@@ -146,7 +152,11 @@ Chats in the Cursor editor are read, and sent to once they've finished, through 
 
 ## Your own brain
 
-10 & 2's brain (what keeps track of your threads and talks with you) normally runs in your 10 & 2 account. You can run it on your own computer instead, with your own AI API key. Your computer then keeps track of your threads and holds your conversations, not 10 & 2's servers. It's for people comfortable running a small server. It needs no account, and nothing is billed through 10 & 2.
+Run the 10 & 2 server on your computer with your own AI key. Your server tracks your threads and stores your conversation history. Your threads bypass 10 & 2 Cloud.
+
+Your AI provider processes selected thread content for briefings and calls, and your voice on calls. If you choose a cloud voice, your speech provider receives the text it reads. You pay your providers directly.
+
+A one-time in-app purchase unlocks self-hosting ($9.99 in the US). You don't need a 10 & 2 account or subscription. Callbacks aren't available. Using your own AI key on a weekly plan still uses 10 & 2 Cloud.
 
 ```sh
 10and2 brain setup

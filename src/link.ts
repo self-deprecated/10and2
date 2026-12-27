@@ -1,14 +1,15 @@
 // One outbound socket to the brain, serving MCP down it (docs/launch/contracts.md §2). The brain is the client: it
 // initializes, lists tools, reads `tenandtwo://work` and calls tools. The connector speaks first only to say the view
-// changed, and otherwise sends nothing but a keep-alive every 30 s, so a brain with nothing to do can sleep.
+// changed, and otherwise sends nothing but a keep-alive every 30 s (and one when a notice has had nothing back), so a
+// brain with nothing to do can sleep.
 import { WebSocket } from "ws";
 import { readReplyPrompt, type Older, type PastReply, type Receipt } from "./contract.ts";
 import type { Ledger } from "./ledger.ts";
 import type { Local } from "./local.ts";
 import { actionOf, CLOSE, reportOut, ERR, MAX_DOC_QUERY, MAX_FRAME, MAX_REQUESTS, MAX_TTL_MS, MCP_VERSION, PING, PING_MS, PONG, SILENCE_MS, SUBPROTOCOL, text, tools, TOOL_ACTIONS, VERSION, WORK_URI } from "./protocol.ts";
-import { linkAgent } from "./net.ts";
+import { answers, linkAgent } from "./net.ts";
 import { defaultPolicyPath, ORG_REFUSAL, type PolicyCeiling } from "./policy.ts";
-import { redactOutbound } from "./redact.ts";
+import { redactOutbound, redactText } from "./redact.ts";
 import { describe } from "./util.ts";
 import { encodeRead, newest, Sent, type View } from "./view.ts";
 import type { Schedules } from "./schedules.ts";
@@ -66,14 +67,22 @@ export function refusedByBrain(status: number, body: string): boolean {
 export const REPLIES_BYTES = 2 << 20;
 const size = (r: PastReply) => Buffer.byteLength(JSON.stringify(r));
 
+/** The most of a prompt that's sent when a thread's replies don't all fit: what a phone shows of one. */
+const PROMPT_CHARS = 20_000;
+/** Masked before it's cut, from a little more than is kept: a cut could leave part of a credential no mask knows. */
+const shortPrompt = (r: PastReply): PastReply => r.prompt && r.prompt.length > PROMPT_CHARS
+  ? { ...r, prompt: `${redactText(r.prompt.slice(0, 2 * PROMPT_CHARS)).slice(0, PROMPT_CHARS)}…` } : r;
+
 /**
- * Replies (newest first) within `max` bytes: the newest that fit, older ones dropped. The newest is always given, its
- * text and prompt cut short (marked "…") when it alone is over.
+ * Replies (newest first) within `max` bytes. When they don't all fit, long prompts are cut first: a pasted log mustn't
+ * cost the replies before it, without which the brain won't read the thread out (`earlier`). Then the newest that fit,
+ * older ones dropped. The newest is always given, its text and prompt cut short (marked "…") when it alone is over.
  */
 export function capReplies(replies: PastReply[], max = REPLIES_BYTES): PastReply[] {
   const out: PastReply[] = [];
   let bytes = 0;
-  for (const r of replies) {
+  const fit = replies.reduce((n, r) => n + size(r), 0) <= max;
+  for (const r of fit ? replies : replies.map(shortPrompt)) {
     const n = size(r);
     if (bytes + n > max) { if (!out.length) out.push(clip(r, max)); break; }
     out.push(r); bytes += n;
@@ -97,9 +106,42 @@ const VIEW_BYTES = MAX_FRAME - (64 << 10);
 const frameBytes = (text: string) => Buffer.byteLength(JSON.stringify(text));
 const fits = (text: string) => text.length < VIEW_BYTES / 8 || frameBytes(text) <= VIEW_BYTES;
 
+/** How long after a dial is given up it may still reach the brain: the system goes on sending what was already written. */
+const LATE_MS = 300_000;
+const recent = (at: number) => performance.now() - at < LATE_MS;
+/** The most lost dials kept, and the most times one may answer for a 4002 in `LATE_MS`, so two copies soon come to rest. */
+const LATE_MAX = 3;
 const BACKOFF_MS = 1000;
 /** A link up this long was accepted, even by a brain that sends no `set_schedules` to say so. */
 const STEADY_MS = 60_000;
+
+/**
+ * A link that has gone without closing is noticed before `SILENCE_MS` when a notice or a ping has had not a byte back
+ * and the brain answers elsewhere (docs/launch/connector.md, "A link that has gone"). Never one that may only have been
+ * cut off for a while, by this: when a ping is answered, all that either side sent before it has arrived, so nothing
+ * still being tried again on the link was sent before that ping. TCP doubles its wait at each try. So if the network
+ * has been good since `good` after that ping, each side has tried again on it by twice `good`, and its first wait.
+ */
+const DOUBT_MS = 1000;
+/** The network is good while each new connection is answered within `QUICK_MS`, and within `EVEN_MS` of the quickest: most lost packets cost at least TCP's shortest wait, 200 ms. */
+const QUICK_MS = 2000;
+const EVEN_MS = 200;
+/** This many in a row at least, and on until the link is given up. */
+const ANSWERS = 10;
+/** TCP's first wait, and the way there and back with `UPLOAD_BYTES` still to send. */
+const RETRY_MS = 5000;
+/** One silence is asked about this often at most, and the brain itself once: its limit is shared with everyone's dials. */
+const QUESTIONS = 45;
+const BRAIN_MS = 5000;
+/** The brain answered, so it's awake: this long for what it had still to say on the link. */
+const GRACE_MS = 2000;
+/** With more sent since the last answered ping, silence may only be the upload. */
+const UPLOAD_BYTES = 32 << 10;
+/** One link is given up early in this long, so nothing between here and the brain can make it go round. */
+const EARLY_MS = 600_000;
+/** A moment, and the time since it: with the time the computer slept, which one of the clocks leaves out. */
+const mark = () => ({ ran: performance.now(), wall: Date.now() });
+const since = (m: ReturnType<typeof mark>) => Math.max(performance.now() - m.ran, Date.now() - m.wall);
 
 /** A JSON-RPC error answered to the brain. `-32602`/`-32601` mean nothing was done. */
 class RpcError extends Error {
@@ -138,7 +180,18 @@ export class Link {
   private backoff = BACKOFF_MS;
   /** How many threads fit in one message, once a list hasn't. Kept across links, so the next one starts within it. */
   private most = Infinity;
+  /** When a link was last given up before `SILENCE_MS` (`performance.now()`). */
+  private early = -Infinity;
   private readonly startedAt = Date.now();
+  /**
+   * When each dial that was sent but never opened was given up (`performance.now()`). The brain takes the last link to
+   * arrive, so each may replace a newer one of ours, once: even in the next process, which `close` leaves them to.
+   */
+  private late: number[] = [];
+  /** When each was last taken to be what replaced the link. */
+  private taken: number[] = [];
+  /** The current dial was sent and hasn't opened. */
+  private unanswered = false;
   /**
    * Whether a schedule may fire now (docs/launch/engine.md §5, "Stop always wins"): the link is up and initialized, a
    * frame came in the last 75 s, and the last `set_schedules` the brain sent on it was applied (`synced`, cleared the
@@ -146,7 +199,15 @@ export class Link {
    */
   fireable: () => boolean = () => false;
 
-  constructor(opts: Options) { this.opts = opts; }
+  constructor(opts: Options) {
+    this.opts = opts;
+    // Anything wrong here (a full disk, a damaged file) means none were left: it never keeps the connector from starting.
+    try {
+      const db = opts.ledger.handle;
+      db.exec("CREATE TABLE IF NOT EXISTS lost_dials (at INTEGER NOT NULL)");
+      this.late = db.prepare("DELETE FROM lost_dials RETURNING at").all().map((r) => performance.now() - Math.max(0, Date.now() - Number(r.at)));
+    } catch (e) { opts.log(`connector: couldn't read its lost dials (${describe(e)})`); }
+  }
   /**
    * Dials once every work system has loaded (or the grace is over), so the brain's first read is answered at once
    * rather than held past its request timeout while T3 loads.
@@ -162,7 +223,8 @@ export class Link {
   private connect() {
     // Through the company's proxy (HTTPS_PROXY), when there is one: pairing's fetch already goes through it (net.ts).
     const agent = linkAgent(this.opts.url);
-    const ws = new WebSocket(this.opts.url, SUBPROTOCOL, { headers: { authorization: `Bearer ${this.opts.token}` }, maxPayload: MAX_FRAME, handshakeTimeout: 10_000, ...(agent ? { agent } : {}) });
+    const ws = new WebSocket(this.opts.url, SUBPROTOCOL, { headers: { authorization: `Bearer ${this.opts.token}` }, maxPayload: MAX_FRAME, handshakeTimeout: 10_000, ...(agent ? { agent } : {}),
+      finishRequest: (req) => { req.once("finish", () => { this.unanswered = true; }); req.end(); } });
     this.ws = ws;
     let sent = new Sent();
     let awaitingCeiling = !!this.opts.requireCeiling;
@@ -180,6 +242,14 @@ export class Link {
     let checkQueued = false;
     let trailing: NodeJS.Timeout | undefined;
     let synced = false;
+    /** Bytes sent; and when each ping still unanswered went, and the last one answered (at first, the dial), with the bytes then. */
+    let out = 0, heard = { out: 0, at: mark() };
+    /** The longest a ping took to be answered on this link: TCP on either side may have learnt to wait that long, and an eighth, at first. */
+    let late = 0;
+    const pings: (typeof heard)[] = [];
+    /** What had arrived on the socket when a notice or a ping began to wait for an answer; null when none waits. */
+    let doubt: { read: number } | null = null;
+    let looking: NodeJS.Timeout | undefined;
     this.fireable = () => this.ws === ws && ws.readyState === WebSocket.OPEN && initialized && synced && Date.now() - lastFrame <= SILENCE_MS;
 
     const send = (frame: object | string) => {
@@ -204,6 +274,55 @@ export class Link {
       }
       if (ws.bufferedAmount > MAX_FRAME) { ws.close(1009, "the brain isn't reading"); return; }
       ws.send(data);
+      out += bytes;
+      if (data === PING) pings.push({ out, at: mark() });
+    };
+    // Bytes, not only whole messages: one big message on a slow network is minutes of life. Where the socket doesn't say, whole messages.
+    const arrived = () => (ws as unknown as { _socket?: { bytesRead?: number } })._socket?.bytesRead ?? 0;
+    /** A notice or a ping was sent: looks into it if nothing comes back. */
+    const expect = async (pinged: boolean) => {
+      if (doubt || out - heard.out > UPLOAD_BYTES || performance.now() - this.early < EARLY_MS) return;
+      const d = doubt = { read: arrived() };
+      const silent = () => {
+        if (doubt === d && arrived() !== d.read) doubt = null; // A later ping may ask again.
+        return doubt === d && this.ws === ws && ws.readyState === WebSocket.OPEN;
+      };
+      const wait = (ms: number) => new Promise<void>((r) => { looking = setTimeout(r, ms); });
+      await wait(DOUBT_MS);
+      if (!silent()) return;
+      // The brain answers a notice once it's awake; a ping needs nothing of it.
+      if (!pinged) send(PING);
+      let row = 0, good = 0, quickest = Infinity, gap = 500;
+      for (let asked = 1; ; asked++) {
+        const step = mark();
+        const took = await answers(this.opts.url, "/health", null, QUICK_MS);
+        // Out of questions, `doubt` stays: this silence is left to `SILENCE_MS`.
+        if (!silent() || asked === QUESTIONS) return;
+        gap = took === null ? Math.min(gap * 2, 8000) : 500;
+        if (took === null || took > quickest + EVEN_MS) row = 0;
+        else {
+          if (took < quickest - EVEN_MS) row = 0;
+          if (!row++) good = since(heard.at);
+          quickest = Math.min(quickest, took);
+        }
+        const left = 2 * good + RETRY_MS + 1.25 * late - since(heard.at);
+        if (row >= ANSWERS && left <= GRACE_MS) break;
+        const pause = row >= ANSWERS ? Math.min(left - GRACE_MS, 2000) : gap;
+        await wait(pause);
+        if (!silent()) return;
+        // The computer slept, or was too busy to look: the network may have been away meanwhile.
+        if (since(step) > pause + QUICK_MS + 1000) row = 0;
+      }
+      const last = mark();
+      if (await answers(this.opts.url, "/connector/me", this.opts.token, BRAIN_MS) === null) return;
+      await wait(Math.max(GRACE_MS, 2 * good + RETRY_MS + 1.25 * late - since(heard.at)));
+      // After a stall here, whatever has arrived is read first.
+      setImmediate(() => {
+        if (!silent() || out - heard.out > UPLOAD_BYTES || since(last) > BRAIN_MS + GRACE_MS + 1000) return;
+        this.early = performance.now();
+        this.opts.log(`connector: nothing back on the link for ${Math.round(since(heard.at) / 1000)} s, though 10 & 2 answers a new connection; reconnecting`);
+        ws.terminate();
+      });
     };
     const ready = () => this.ready();
     const stateMs = this.opts.stateMs ?? this.opts.adapter.pollMs;
@@ -274,6 +393,7 @@ export class Link {
         if (!urgent && remaining() > 0) { later(); return; }
         notified = true; lastNotice = performance.now();
         send({ jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: WORK_URI } });
+        void expect(false);
       }).catch((e) => this.opts.log(`connector: reading this machine failed (${describe(e)})`));
     };
 
@@ -359,17 +479,19 @@ export class Link {
     };
 
     ws.on("open", () => {
+      this.unanswered = false;
       // Not time since opening, measured at the close: a socket can spend 30 s closing.
       this.timers.push(setTimeout(() => { if (ws.readyState === WebSocket.OPEN) this.backoff = BACKOFF_MS; }, STEADY_MS));
       this.timers.push(setInterval(() => {
         if (Date.now() - lastFrame > SILENCE_MS || (!initialized && Date.now() - openedAt >= 10_000)) ws.terminate();
-        else send(PING);
+        else { send(PING); void expect(true); }
       }, this.opts.pingMs ?? PING_MS));
     });
     ws.on("message", (data, binary) => {
       lastFrame = Date.now();
+      if (doubt) { doubt = null; clearTimeout(looking); }
       const raw = String(data);
-      if (raw === PONG) return;
+      if (raw === PONG) { heard = pings.shift() ?? heard; late = Math.max(late, since(heard.at)); return; }
       let m: any;
       try { if (binary) throw new Error("binary frame"); m = JSON.parse(raw); } catch { ws.close(1002, "invalid frame"); return; }
       if (!m || typeof m !== "object" || m.jsonrpc !== "2.0" || typeof m.method !== "string") {
@@ -420,6 +542,7 @@ export class Link {
     ws.on("unexpected-response", (_req, res) => {
       // Read what answered first (a little of it): only the brain's own refusal stops this computer for good.
       const status = res.statusCode ?? 0;
+      this.unanswered = false;
       let body = "";
       let decided = false;
       const decide = () => {
@@ -446,6 +569,7 @@ export class Link {
     // What answered the upgrade says more than the error its closing then gives.
     ws.on("error", (e) => { failure ??= describe(e); this.opts.log(`connector: link failed (${describe(e)})`); });
     ws.on("close", (code, reason) => {
+      clearTimeout(looking);
       if (this.ws !== ws) return;
       if (initialized) this.opts.log(`connector: link closed (${code}${reason.length ? ` ${reason}` : ""})`);
       this.opts.onState?.({ linked: false, error: failure ?? (code === CLOSE.protocol ? "the brain closed the link (protocol)" : undefined) });
@@ -453,7 +577,9 @@ export class Link {
       this.ws = null;
       this.clear();
       if (this.stopped) return;
-      if (code === CLOSE.revoked || code === CLOSE.replaced) {
+      this.countLost();
+      if (code === CLOSE.replaced && this.maybeOurs()) this.opts.log("connector: a newer link took over, maybe this connector's own earlier try arriving late; reconnecting");
+      else if (code === CLOSE.revoked || code === CLOSE.replaced) {
         this.opts.log(code === CLOSE.revoked ? "connector: this machine was revoked; stopping" : "connector: another copy of this connector took over; stopping");
         if (code === CLOSE.revoked) this.opts.onRevoked?.();
         this.fatal(); return;
@@ -596,6 +722,25 @@ export class Link {
     return result(receipt, receipt.ok ? "Done." : receipt.error, !receipt.ok);
   }
 
+  private countLost() {
+    if (this.unanswered) this.late.push(performance.now());
+    this.unanswered = false;
+    this.late = this.late.filter(recent).slice(-LATE_MAX);
+  }
+  /** Whether a lost dial of ours may be what replaced the link. Each answers for one: with none left, it was another copy. */
+  private maybeOurs() {
+    this.taken = this.taken.filter(recent);
+    if (this.taken.length >= LATE_MAX || this.late.shift() === undefined) return false;
+    this.taken.push(performance.now());
+    return true;
+  }
+  private leaveLost() {
+    this.countLost();
+    try {
+      const left = this.opts.ledger.handle.prepare("INSERT INTO lost_dials (at) VALUES (?)");
+      for (const at of this.late) left.run(Math.round(Date.now() - (performance.now() - at)));
+    } catch (e) { this.opts.log(`connector: couldn't keep its lost dials (${describe(e)})`); }
+  }
   private clear() {
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
@@ -603,6 +748,7 @@ export class Link {
   }
   private fatal() { if (this.stopped) return; this.close(); this.opts.onFatal(78); }
   close() {
+    if (!this.stopped) this.leaveLost();
     this.stopped = true;
     if (this.retry) clearTimeout(this.retry);
     this.clear();

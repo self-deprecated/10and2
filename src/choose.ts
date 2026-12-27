@@ -196,7 +196,7 @@ export function applyFlags(c: Choice, flags: Map<string, string>, found: Found[]
 }
 
 /**
- * `--choice=<JSON>`: a whole choice, as 10 & 2 for Mac's window has it. Unlike the flags above it can widen as well as
+ * `--choice=<JSON>`: a whole choice, as 10 & 2 Connect's window has it. Unlike the flags above it can widen as well as
  * narrow, since it's what a person ticked. Anything it doesn't say stays as `c` has it, and an agent that isn't here
  * can't be switched on.
  */

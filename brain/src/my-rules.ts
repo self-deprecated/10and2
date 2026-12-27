@@ -2,7 +2,8 @@
 // markdown file per account, kept in the account's brain store (kv `rules_file`, Jordan, 20 November), edited in the app.
 // Each line that isn't a heading is one rule in the user's own words. An example runs at once: each has a fixed reading
 // built here. Stage 3.5 (reader.ts): a line in your own words is read once by the rules reader, where the brain has one,
-// and runs once you say Use these rules; without a reader it's kept and shown "Not read yet", as in 3.4.
+// and runs once you say Use these rules; without a reader it's kept and shown "Does nothing yet" (Jordan, 25 December:
+// "Not read yet" wasn't understood).
 //
 // A line becomes a rule where it's stored (table `rules`, `made.via: "file"`, keyed by its normalised text), so an
 // unchanged line keeps its rule and state across saves, a new one is a new rule from then (no catch-up), and a removed
@@ -275,7 +276,7 @@ export function validLine(x: unknown): x is LineRule {
 const DAYS_ALL = "Saturday and Sunday";
 
 /** What a line's row says under it, before its detail (Fable, topic 1). */
-export type Status = "Tells you" | "Holds back" | "Can call you" | "Not read yet" | "Not in use yet" | "Needs one step" | "Needs Ring Me Back" | "Needs an answer" | "Needs your OK to call" | "Can't call you" | "Can't do yet" | "Paused" | `Same as line ${number}`;
+export type Status = "Tells you" | "Holds back" | "Can call you" | "Does nothing yet" | "Not read yet" | "Not in use yet" | "Needs one step" | "Needs Ring Me Back" | "Needs an answer" | "Needs your OK to call" | "Can't call you" | "Can't do yet" | "Paused" | `Same as line ${number}`;
 
 /**
  * How I read your rules' sections (Fable, topics 7 and 11): in use (`tells`, `holds`, `calls`); stage 3.5's read but not
@@ -319,7 +320,8 @@ export const NO_CALL_ME_BACK_CAR = "Ring Me Back is off in Settings → Calls, s
 /** The Focus filter's one step, with its switch (Fable, the reviews of 3.4: as the iPhone's sheet says it). */
 export const ONE_STEP = "One step first: on iPhone, in Settings → Focus, choose a Focus, tap Add Filter, choose 10 & 2 and turn on Tell my rules.";
 export const NO_ZONE_YET = "Open 10 & 2 on your phone once so it knows your time zone.";
-export const NOT_READ = "10 & 2 can follow the examples for now. This line is kept, and does nothing yet.";
+export const NO_READER: Status = "Does nothing yet";
+export const NOT_READ = "It's kept. For now, 10 & 2 can only follow the examples in Add a rule.";
 /** Stage 3.5, with a reader: a line it couldn't read yet (failed, timed out, or past today's reads). */
 export const NOT_READ_YET = "Not read yet. It's kept, and does nothing until it's read.";
 /** A line read but not in use yet (Fable, topic 11): it runs once you say Use these rules. */
@@ -396,8 +398,8 @@ export function holdDetail(ex: Example): string | null {
   return null;
 }
 
-/** "3 in the last day" (Fable, topic 1): none for 0, or a rule under a day old (null). */
-export const countDetail = (n: number | null) => (n ? `${n} in the last day` : null);
+/** "3 times in the last day" (Jordan, 25 December: "3 in the last day" wasn't understood): none for 0, or a rule under a day old (null). */
+export const countDetail = (n: number | null) => (n ? `${n === 1 ? "once" : `${n} times`} in the last day` : null);
 
 /**
  * One line as Settings → Notifications and How I read show it: a heading, or a rule with its number (`n`, rules only),

@@ -10,11 +10,13 @@ import { approve, fakeBuilder, type Fake, type Tools } from "./fixtures/builders
 import { login, refresh, revoke, SignedOut, type Tokens } from "../src/builders/oauth.ts";
 import { McpClient, Unknown } from "../src/builders/mcp.ts";
 import { BuilderAdapter } from "../src/builders/adapter.ts";
+import { capReplies } from "../src/link.ts";
 import { Local } from "../src/local.ts";
 import { LovableSource, replyText } from "../src/builders/lovable.ts";
 import { answerTo, V0Source } from "../src/builders/v0.ts";
 import type { Policy } from "../src/policy.ts";
 import type { Action, LaunchProfile } from "../src/contract.ts";
+import { unheardCount } from "../brain/src/briefing.ts";
 import { removeDir } from "./fixtures/platform.ts";
 
 const NOW = Date.UTC(2026, 10, 29, 12, 0, 0);
@@ -422,3 +424,96 @@ test("a builder thread older than the 14-day visibility window is left out until
   const { adapter } = await harness(t, "lovable", tools, { now: () => NOW + 15 * 86_400_000 });
   assert.deepEqual(await adapter.list(), []);
 });
+
+test("a thread's report and replies asked for at once are one read of the builder", async (t) => {
+  let now = NOW, reads = 0;
+  const at = new Date(NOW - 60_000).toISOString();
+  const reply = { runId: "r", messageId: "m", at, text: "Done.", prompt: null };
+  const builder = {
+    agent: "lovable", name: "Lovable", places: async () => [{ id: "p", name: "P" }], threads: async () => [{ id: "t", title: "T", place: "p", createdAt: at, updatedAt: at }],
+    read: async () => { reads++; await new Promise((r) => setTimeout(r, 5)); return { status: "completed", replies: [reply], progress: null, ask: null, first: null }; }, followUpRefusal: () => null,
+  } as any;
+  const dir = mkdtempSync(join(tmpdir(), "10and2-once-"));
+  const adapter = new BuilderAdapter({ policy: policyFor("lovable"), builder, db: join(dir, "b.db"), log: () => {}, now: () => now, busyMs: 3_600_000, idleMs: 3_600_000 });
+  t.after(async () => { await adapter.close(); removeDir(dir); });
+  await adapter.start();
+  for (const _ of [1, 2]) {
+    now += 60_000; reads = 0;
+    const [report, replies] = await Promise.all([adapter.report("t"), adapter.replies("t")]);
+    assert.deepEqual([report.reply?.messageId, replies[0]?.messageId, reads], ["m", "m", 1]);
+  }
+});
+
+/** `n` finished turns of each builder, newest first, as its server lists them. */
+const turns = {
+  lovable: (n: number) => {
+    const { tools, state } = lovable();
+    const at = (k: number) => new Date(NOW - (n - k) * 600_000).toISOString().replace(".000", "");
+    state.messages = Array.from({ length: n }, (_, i) => n - i).flatMap((k) => [
+      { message_id: `a${k}`, role: "assistant", status: "completed", created_at: at(k), content: `Reply ${k}.` },
+      { message_id: `u${k}`, role: "user", status: "accepted", created_at: at(k), content: `Ask ${k}` },
+    ]);
+    for (let k = 1; k <= n; k++) state.turns.set(`u${k}`, { status: "completed", completion_reason: "finished", message_id: `a${k}` });
+    return { tools, id: "p1", rows: () => state.messages, noTime: (m: any) => { delete m.created_at; } };
+  },
+  v0: (n: number) => {
+    const { tools, state } = v0(null);
+    const at = (k: number) => new Date(NOW - (n - k) * 600_000).toISOString();
+    state.messages = Array.from({ length: n }, (_, i) => n - i).flatMap((k) => [
+      { id: `a${k}`, role: "assistant", content: `Reply ${k}.`, createdAt: at(k), finishReason: "stop", parts: [] },
+      { id: `u${k}`, role: "user", content: `Ask ${k}`, createdAt: at(k), finishReason: null },
+    ]);
+    return { tools, id: "c1", rows: () => state.messages, noTime: (m: any) => { delete m.createdAt; } };
+  },
+};
+for (const agent of ["lovable", "v0"] as const) {
+  test(`${agent}: a report counts the replies before its latest with the very times the replies have, through edits`, async (t) => {
+    for (const [n, counted] of [[1, 0], [3, 2], [7, 6], [12, 9]] as const) {
+      let now = NOW;
+      const b = turns[agent](n), { adapter } = await harness(t, agent, b.tools, { now: () => now });
+      const local = new Local([{ prefix: agent, adapter }], policyFor(agent)), id = `${agent}:${b.id}`;
+      const both = async () => {
+        now += 60_000;
+        const [report, replies] = await Promise.all([local.report(id), local.replies(id)]);
+        assert.equal(report.reply?.messageId, replies[0]!.messageId);
+        assert.deepEqual(report.earlier, replies.slice(1, 10).map((r) => r.at));
+        return { report, replies };
+      };
+      const { report, replies } = await both();
+      assert.deepEqual([replies.length, report.earlier!.length], [n, counted]);
+      assert.equal(unheardCount(report.reply!, report.earlier!, undefined, null), counted + 1, "what Home counts");
+      // Edited in the builder: a reply rewritten in place, then the newest turn taken back.
+      b.rows()[0]!.content = "Rewritten.";
+      assert.equal((await both()).replies[0]!.text, "Rewritten.");
+      if (n === 1) continue;
+      b.rows().splice(0, 2);
+      assert.equal((await both()).replies.length, n - 1);
+    }
+  });
+
+  test(`${agent}: a report from an older reading, or of a reply with no time, counts nothing the replies might lack`, async (t) => {
+    let now = NOW;
+    const b = turns[agent](3), { adapter, builder } = await harness(t, agent, b.tools, { now: () => now });
+    assert.equal((await adapter.report(b.id)).earlier?.length, 2);
+    const read = builder.read.bind(builder);
+    builder.read = async () => { throw new Error("offline"); };
+    now += 60_000;
+    const old = await adapter.report(b.id);
+    assert.equal(old.text, "Reply 3.");
+    assert.equal("earlier" in old, false);
+    assert.equal((await adapter.replies(b.id)).length, 3);
+    builder.read = read;
+    assert.equal((await adapter.report(b.id)).earlier?.length, 2, "again once it can be read");
+    b.noTime(b.rows()[2]);
+    now += 60_000;
+    assert.deepEqual((await adapter.report(b.id)).earlier, [(await adapter.replies(b.id))[2]!.at]);
+  });
+  test(`${agent}: every reply a report counts is in the answer to the replies, whatever was asked for`, async (t) => {
+    const b = turns[agent](10);
+    for (const m of b.rows() as any[]) if (m.role === "user") m.content = "x".repeat(250 << 10);
+    const { adapter } = await harness(t, agent, b.tools), report = await adapter.report(b.id), given = capReplies(await adapter.replies(b.id));
+    assert.deepEqual(given.slice(1).map((r) => r.at), report.earlier);
+    assert.equal(given.length, 10);
+    assert.ok(given[0]!.prompt!.startsWith("xxx"));
+  });
+}

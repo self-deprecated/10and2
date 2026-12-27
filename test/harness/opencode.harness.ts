@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCodeAdapter } from "../../src/opencode/adapter.ts";
+import { messages, nothingKept, sessions, withDb, type Kept } from "../../src/opencode/db.ts";
 import { installOpenCodePlugin } from "../../src/opencode/plugin.ts";
 import type { Action, LaunchProfile } from "../../src/contract.ts";
 import { ANSWERED } from "../../src/util.ts";
@@ -38,7 +39,26 @@ test("OpenCode: list, read, steer idle and busy, answer a question, continue a c
   let typedFrom = 0, typedTo = 0;
   const starts: string[] = [];
   const tui = new Terminal("opencode");
-  t.after(async () => { tui.stop(); Terminal.stopAll(); await adapter.close(); });
+  // A changed session is read by the times OpenCode gives its rows (db.ts `Kept`). All through this test, those rows are
+  // compared with every row: a release that rewrote one and left its time alone would have an old reply read, unnoticed.
+  const rows = new Map<string, { signature: string; kept: Kept }>(), missed: string[] = [];
+  let changes = 0;
+  const comparing = setInterval(() => {
+    try {
+      withDb(join(xdg.XDG_DATA_HOME, "opencode", "opencode.db"), (db) => {
+        db.exec("BEGIN"); // One moment of the database for both reads.
+        for (const s of sessions(db, 0)) {
+          const had = rows.get(s.id), kept = had?.kept ?? nothingKept();
+          const same = JSON.stringify(messages(db, s.id, kept)) === JSON.stringify(messages(db, s.id));
+          if (!same) missed.push(`${s.id} at ${new Date().toISOString()}`);
+          if (had && had.signature !== s.signature) changes++;
+          rows.set(s.id, { signature: s.signature, kept: same ? kept : nothingKept() });
+        }
+        db.exec("COMMIT");
+      });
+    } catch {} // Not there yet, or locked: the next look has it.
+  }, 25);
+  t.after(async () => { clearInterval(comparing); tui.stop(); Terminal.stopAll(); await adapter.close(); });
 
   // Each feature is its own subtest, so an older OpenCode can pass some and fail others (src/versions.ts).
   let id = "";
@@ -78,8 +98,7 @@ test("OpenCode: list, read, steer idle and busy, answer a question, continue a c
     await until("the question to be asked", async () => /Which one\? Options: Alpha \/ Beta/.test((await adapter.report(id)).question ?? ""));
     assert.equal((await adapter.list())[0]!.status, "waiting");
     assert.deepEqual(await follow("answer", "Beta, please"), { ok: true });
-    await until("the answer to come back from the model", () => tui.screen().includes("ACK RESULT"), 60_000);
-    assert.match(tui.screen(), /"Which one\?"="Beta"/);
+    await until("the answer to come back from the model", () => /"Which one\?"="Beta"/.test(tui.screen()), 60_000);
   });
 
   await t.test("tap: its question is input, its own options its choices; a stale questionId sends nothing, and an option's label answers it", async () => {
@@ -162,5 +181,11 @@ test("OpenCode: list, read, steer idle and busy, answer a question, continue a c
     await until("it to stop running", async () => (await adapter.list()).find((x) => x.id === id)?.status !== "running", 25_000);
     assert.ok(Date.now() - t0 < 20_000, `stopped in ${Date.now() - t0} ms (expected well before SLOW45)`);
     assert.match((await adapter.check({ kind: "stop", itemId: id })) ?? "", /isn't running/);
+  });
+
+  await t.test("rows: every write moved its row's time, so reading what's new by it was always the same as reading it all", () => {
+    t.diagnostic(`${changes} changes to ${rows.size} sessions compared`);
+    assert.ok(changes > 20, `${changes} changes compared`);
+    assert.deepEqual(missed, []);
   });
 });

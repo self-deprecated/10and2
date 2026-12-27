@@ -15,7 +15,7 @@ type Later = {
 export type Machine = {
   /** Its configured machine name, which is also how it's said: "on Quartz". */
   name: string;
-  adapter: Adapter & { readonly isLoaded?: boolean; orgRefusal?(action: Action): string | null; threadsListed?(): ListedThreads | undefined } & Partial<Later>;
+  adapter: Adapter & { readonly isLoaded?: boolean; orgRefusal?(action: Action): string | null; threadsListed?(): ListedThreads | undefined; readonly version?: string } & Partial<Later>;
   /** The brain's own machine: its ids are kept as they are, and its failures are the brain's failures. */
   local?: boolean;
   /** How it's said when it isn't its name: the brain's own machine, by its host name ("Lattice"). */
@@ -23,11 +23,14 @@ export type Machine = {
 };
 
 const SEP = "|";
-/** Which threads a computer lists, for the phone; nothing from one that doesn't say (an older connector). */
-export const listedBy = (m: Machine): { threads?: ListedThreads } => {
-  const threads = m.adapter.threadsListed?.();
-  return threads ? { threads } : {};
+/** Which threads a computer lists and the 10and2 it runs, for the phone; nothing it hasn't said yet. */
+export const listedBy = (m: Pick<Machine, "adapter">): { threads?: ListedThreads; version?: string } => {
+  const threads = m.adapter.threadsListed?.(), { version } = m.adapter;
+  return { ...(threads ? { threads } : {}), ...(version ? { version } : {}) };
 };
+/** Whether any computer has commands that wait: one does; none does; or undefined, when none says so and one can't be known. */
+export const anyHolds = (says: (boolean | undefined)[]): boolean | undefined =>
+  says.includes(true) || (says.includes(undefined) ? undefined : false);
 const spoken = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 export class Machines implements Adapter {
@@ -97,8 +100,12 @@ export class Machines implements Adapter {
     return this.route(itemId).m.local === true;
   }
 
-  connectionStatus(): { name: string; connected: boolean; threads?: ListedThreads }[] {
+  connectionStatus(): { name: string; connected: boolean; threads?: ListedThreads; version?: string }[] {
     return this.machines.map((m) => ({ name: m.name, connected: m.adapter.connected(), ...listedBy(m) }));
+  }
+
+  holdsCommands(): boolean | undefined {
+    return anyHolds(this.machines.map((m) => m.adapter.holdsCommands?.()));
   }
 
   async list(): Promise<WorkItem[]> {

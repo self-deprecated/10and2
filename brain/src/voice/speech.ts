@@ -375,6 +375,22 @@ export class Speech {
     }
   }
 
+  /**
+   * Whether readings are in ElevenLabs' voices now, preferred or the server's own engine: one of each sex, whichever name
+   * is asked for, so the phone offers those two rather than ten names for them (`GET /api/voices`, `readingSexes`).
+   */
+  async twoVoices(): Promise<boolean> {
+    const { prefer } = this.opts;
+    const base = this.opts.engine();
+    if (base === ELEVEN_READER) return true;
+    if (!prefer || base === "off") return false;
+    try {
+      return await prefer.available();
+    } catch {
+      return false;
+    }
+  }
+
   /** The voice `engine` reads `voice` in: the Realtime one lacks three (read in marin); ElevenLabs has one of each sex. */
   private reads(engine: string, voice: string): string {
     if (engine === REALTIME_READER && !REALTIME_READING_VOICES.includes(voice)) return "marin";

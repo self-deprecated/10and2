@@ -39,7 +39,7 @@ const adapters: { name: string; make: (o: Setup, dir: string) => Under; cwd: str
   { name: "opencode", make: (o, dir) => new OpenCodeAdapter({ ...o, dataDir: dir, configDir: dir, liveDir: dir, scanProcesses: false, opencodeCommand: command }), cwd: ["s", "directory"] },
   { name: "pi", make: (o, dir) => new PiAdapter({ ...o, agentDir: dir, sessionsDir: dir, piCommand: command }), cwd: ["cwd"] },
   { name: "cursor", make: (o, dir) => new CursorAdapter({ ...o, configDir: dir, dataDir: dir, readModels: false, cursorCommand: command }), cwd: ["cwd"] },
-  { name: "gemini", make: (o, dir) => new AcpAdapter({ ...o, source: new GeminiSource({ dir, command, processes: () => [] }) }), cwd: ["found", "cwd"] },
+  { name: "gemini", make: (o, dir) => new AcpAdapter({ ...o, source: new GeminiSource({ dir, command, processes: () => ({ procs: [], failed: false }) }) }), cwd: ["found", "cwd"] },
   { name: "copilot", make: (o, dir) => new AcpAdapter({ ...o, source: new CopilotSource({ dir, command }) }), cwd: ["found", "cwd"] },
 ];
 
@@ -54,7 +54,9 @@ function scanned(t: TestContext, a: typeof adapters[number], root: string, proje
     opencode: true, pi: true, gemini: true, copilot: true, cursor: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
   const own = folder(root, "own", a.name), adapter = a.make({ policy, db: ":memory:", stateDir: folder(own, "state"), log: () => {} }, folder(own, "home"));
   t.after(() => adapter.close());
-  Object.assign(adapter as any, { loaded: true, rows: new Map(sessions.map((s, i) => [`s${i}`, row(a, s, read)])), roots: new Map(roots.map((r) => [placeId(r), r])) });
+  // Codex's rows are read through the last rebuild (`built`).
+  const { built = adapter } = Object.assign(adapter as any, { loaded: true });
+  Object.assign(built, { rows: new Map(sessions.map((s, i) => [`s${i}`, row(a, s, read)])), roots: new Map(roots.map((r) => [placeId(r), r])) });
   return adapter;
 }
 

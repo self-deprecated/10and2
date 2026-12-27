@@ -52,12 +52,12 @@
 // run) and a clause of your own on a reply (op `rules_judge`), checked a minute after a turn ends, at most 50 a day,
 // told at once on a yes and in following's batch, marked "Not checked.", when it can't be checked; a wholly judged line
 // paused on a level without judged lines.
-import { firewallOf, letsThrough } from "./modes.ts";
+import { firewallOf, letsThrough, loadModes, noteHeld } from "./modes.ts";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Adapter, Checks, CliSignal, Link, Report, WorkItem } from "./adapter.ts";
+import type { Adapter, Checks, CliSignal, Link, RemovedComputer, Report, WorkItem } from "./adapter.ts";
 import type { Briefing } from "./briefing.ts";
-import { pauseAgentRing } from "./agent-ring.ts";
+import { AGENT_RING_FUSE, pauseAgentRing } from "./agent-ring.ts";
 import { STALE_MS } from "./connector-client.ts";
 import type { Track } from "./analytics.ts";
 import { followNewOf, notifyOf, tellsQuestions, tellsReplies, type ThreadNotify } from "./follow.ts";
@@ -67,8 +67,8 @@ import { Observations } from "./observations.ts";
 import { privacyOf } from "./privacy.ts";
 import { RUN_ENDS_MS } from "./reads.ts";
 import { cantSeeTests, green, passOver, passReplied, red, testsFirst, testsOf, testsTitle, tooOldForTests } from "./receipts.ts";
-import { repliedOnly, answeredOf, askShown, awayNoteOf, backNoteOf, briefNoteOf, holdEndNoteOf, idleNoteOf, judgedNoteOf, wroteIn, BATCH_GAP_MS, BATCH_WINDOW_MS, batched, callBackWords, collapseOf, CONNECTING_MS, dueNow, dueOf, endsAsking, GRACE_MS, heldAsk, KEPT_MS, MISSED_MS, missedNoteOf, NEWS_MS, noteOf, offlineMissedOf, offlineNoteOf, openingOf, reach, replyNoteOf, ruleCollapse, standingNow, waitingCaller, whyOf, WROTE_RULE, type AlertPhone, type Delivery, type Duty, type News, type Note, type NoteSend, type ReachOut, type Situation, type Standing } from "./reach.ts";
-import { callerOf, phoneZoneIn, ringingNews, rings, type RingChannel, type Ringer } from "./ring.ts";
+import { AGAIN_LATE_MS, AGAIN_MS, digest, repliedOnly, answeredOf, askShown, awayNoteOf, backNoteOf, briefNoteOf, holdEndNoteOf, idleNoteOf, judgedNoteOf, wroteIn, BATCH_GAP_MS, BATCH_WINDOW_MS, batched, callBackWords, collapseOf, CONNECTING_MS, dueNow, dueOf, endsAsking, GRACE_MS, heldAsk, KEPT_MS, MISSED_MS, missedNoteOf, NEWS_MS, noteOf, offlineMissedOf, offlineNoteOf, openingOf, reach, replyNoteOf, ruleCollapse, standingNow, waitingCaller, whyOf, WROTE_RULE, type AlertPhone, type Delivery, type Duty, type News, type Note, type NoteSend, type ReachOut, type Situation, type Standing } from "./reach.ts";
+import { callerOf, phoneZoneIn, RetryablePush, ringingNews, rings, type RingChannel, type Ringer } from "./ring.ts";
 import { AWAY_PREFIX, AWAY_SAID, awayRule, everyRule, FOLLOWING, FOLLOWING_SAID, followRule, headOf, ROLLBACK_MARK, validAway, validEvery, validFollow, type AwayRule, type EveryRule, type FollowRule, type Joined } from "./rules.ts";
 import type { Seen, Store } from "./store.ts";
 import { backoffAfter, describe, DueTimer, mapLimit, realClock, Stuck, type Arm, type Clock, type Timer } from "./util.ts";
@@ -78,7 +78,7 @@ import { cardOf, formOf, keptLine, setLine, SHEET, SIRI_NOTES_OFF, siriLine, typ
 import { clockOf, instantOf, nextClock, nextDate, nextEvery, parseClock, parseWhen, prevDate, shownClock, shownSince, spokenClock, spokenDay, spokenLength, validZone } from "./zone.ts";
 import {
   CAR_MS, checksLine, countDetail, EARLIER, everyOf, EVERY_PREFIX, EXAMPLE_SECTION, exampleOf, exampleText, fileOf, fileProblem, FOCUS_KEY, FOCUS_MAX_MS, holdDetail, HOLD_END_MS, keyOf, LINE_MAX, LINE_PREFIX, lineRule, linesOf,
-  nightAt, nightCovers, nightNext, nightOf, normal, NOT_IN_USE, NOT_READ, NOT_READ_YET, OFFERED, QUIET_KEY, QUIET_MAX_MS, quietCalls, quietCapped, quietUntil, readingNow, readNow, readRule, removedOf, ruleWhy, RULES_MAX, UNDO_MS, rulesOf, sameAs, saveFile, saveRemoved, validLine, weekendAt,
+  nightAt, nightCovers, nightNext, nightOf, normal, NO_READER, NOT_IN_USE, NOT_READ, NOT_READ_YET, OFFERED, QUIET_KEY, QUIET_MAX_MS, quietCalls, quietCapped, quietUntil, readingNow, readNow, readRule, removedOf, ruleWhy, RULES_MAX, UNDO_MS, rulesOf, sameAs, saveFile, saveRemoved, validLine, weekendAt,
   type Context, type Example, type ExampleN, type HeldStretch, type Hold, type LineRule, type LineView, type Section,
 } from "./my-rules.ts";
 import { anything, countsOf, happenedOf, toldOrder, type Opening } from "./brief-lines.ts";
@@ -86,7 +86,7 @@ import { approveNoteOf } from "./faceid.ts";
 import { OFFLINE_MS, offlineAgo, offlineAt, offlineCaller, offlineFor, offlineNote, offlineOpening, offlineSince } from "./offline.ts";
 import { ACCOUNT_THREADS, accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
 import { LATER_PREFIX, laterRules, type Later } from "./later.ts";
-import { AUTO_PREFIX, AUTOS_MAX, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
+import { acts, AUTO_PREFIX, AUTOS_MAX, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
 import { DEFAULT_PROFILES } from "./config.ts";
 import type { LaunchProfile } from "./adapter.ts";
 import { laterNoteOf, laterSaid, sentBatchNoteOf } from "./later-lines.ts";
@@ -96,6 +96,14 @@ import { answering, HELD_MS, heldNoteOf, heldOverOf, heldSaid, type HeldCommand,
 export const HELD_RULE = "R-held";
 /** The threads written to from a notification whose next reply notifies once (reach.ts `WROTE_RULE`), in kv. */
 const WROTE = "engine_wrote";
+/** A held command waits out a mode the user is in until this long before the agent is told no. */
+const HELD_LAST_MS = 60 * 60_000;
+/** When the last agent's ring that came to nothing went out (`pauseMissedAgents`): each pauses agents once. */
+const AGENT_MISSES_KEY = "agent_ring_missed";
+/** Until when nothing a not-before held back rings, after a call (`callEnded`). */
+const AFTER_CALL_KEY = "after_call";
+/** How long a phone that went on from a call to a reading or a dictation, or lost it, is left to say it's over. */
+export const GOES_ON_MS = 10 * 60_000;
 
 /**
  * A fact the live call tells through its own arrival queue (§3, In a call: one path). `at`: the thread's last reply; a
@@ -124,8 +132,9 @@ export type CallFact = {
  */
 export type StatusFact = { lines: { handle: string; state: Standing; waited?: string; offline?: string; said?: string }[]; done?: { done: number; total: number } };
 
-/** The live call, as the engine reaches it: its conversation, and its arrival queue. */
+/** The live call, as the engine reaches it: its session, its conversation, and its arrival queue. */
 export type LiveCall = {
+  sessionId: string;
   conversationId: string;
   /**
    * Queues `f` to be told at the call's next quiet moment; `said` runs once it was said. False if the call is ending.
@@ -152,8 +161,11 @@ export type EngineDeps = {
   limits?: () => Limits;
   /** A thread's name, as the briefing gives it. */
   name?: (item: WorkItem) => string;
-  /** A question's words and its own options (`questionReader`): the agent's own, else its card's ask; `Report.choices`. */
-  read?: (itemId: string) => Promise<{ ask: string | null; choices: string[] | null }>;
+  /**
+   * A question's words and its own options (`questionReader`): the agent's own, else its card's ask; `Report.choices`.
+   * `ahead`: only gets them on their way, for a question still in its grace; what it answers is nothing to go by.
+   */
+  read?: (itemId: string, ahead?: boolean) => Promise<{ ask: string | null; choices: string[] | null }>;
   /** The live call, if one is on. */
   call?: () => LiveCall | null;
   /**
@@ -168,7 +180,7 @@ export type EngineDeps = {
   later?: Later;
   /**
    * Stage 3.5: the rules reader (reader.ts `modelReader`, op `rules_reader`), where this brain reads lines in your own
-   * words; without it they're kept and shown "Not read yet", as in 3.4. `needsYou`: a thread's turn judged by its card
+   * words; without it they're kept and shown "Does nothing yet". `needsYou`: a thread's turn judged by its card
    * (the briefing's classifier for that thread, `Briefing.needsYou`): yes, no, or null for unchecked. `judge`: a clause
    * of your own on a reply (op `rules_judge`). Without either, a line's judged half isn't run, and nothing is said of it.
    */
@@ -261,6 +273,9 @@ const isJudged = (d: Duty) => d.judged === "needs_you" || d.judged === "judge";
 const NOTIFY_CHECK_MS = 15 * 60_000;
 /** A push Apple hasn't answered in this long may or may not have gone: it's `unknown`, and the engine goes on. */
 const PUSH_MS = 30_000;
+/** A thread this many of whose questions went unsent within the hour has no more words read ahead (`readAhead`). */
+const UNSENT_MOST = 3;
+const UNSENT_MS = 60 * 60_000;
 /** How long a time read back for a yes (stage 3.8) is the one a yes to it agrees to. */
 const ASKED_MS = 15 * 60_000;
 /** The longest a briefing's notification waits for the briefing to be made ahead before it goes without (stage 4). */
@@ -362,6 +377,8 @@ export class Engine implements RingChannel {
   private readonly track: Track;
   private looking: Promise<void> | null = null;
   private again = false;
+  /** Computers removed since it started (`forget`). */
+  private removals = 0;
   private ticking: Promise<boolean> | null = null;
   private readonly timer: DueTimer;
   /** After a tick that threw: the backoff, and its timer isn't set before `retryAt` (§7, "No hot loops"). */
@@ -371,6 +388,8 @@ export class Engine implements RingChannel {
   private readonly stuck: Stuck;
   /** Reach-outs a holding phone may take: not looked at again before this. */
   private readonly deferred = new Map<string, number>();
+  /** Offers what's kept for the call, a grace after it began, refused some or handed it back (`offerLater`). */
+  private offering: Timer | null = null;
   /** The threads as last seen, for a fact told in a call; `viewed`, once a look has seen them. */
   private items = new Map<string, WorkItem>();
   private viewed = false;
@@ -381,6 +400,8 @@ export class Engine implements RingChannel {
    * 4-I: made inside it, every other notification and ring waited for the writer): when each began, and its promise.
    */
   private readonly making = new Map<string, { at: number; done: Promise<void> }>();
+  /** Questions whose words were asked for ahead (`readAhead`). In memory: a brain made again reads them as they're due. */
+  private readonly ahead = new Set<string>();
   /** A tests watch's mid-run pass whose run has ended, its report being read before a live call is told it (`toCall`). */
   private readonly endedReads = new Set<string>();
   /** A time read back for a yes, per conversation (stage 3.8): the yes agrees to that time. In memory only. */
@@ -388,7 +409,7 @@ export class Engine implements RingChannel {
   /** The zone the phone last sent (§7: the brain keeps the latest), for a not-before once its record has none. In memory. */
   private lastZone: string | null = null;
   /** Away's "Away ended" push while Apple answers (stage 3.9): looks and ticks wait for it, as tests do (`settled`). */
-  private ending: Promise<void> | null = null;
+  private ending: Promise<unknown> | null = null;
   /** Closed (`close`): a demo world thrown away. */
   private closed = false;
 
@@ -441,6 +462,66 @@ export class Engine implements RingChannel {
   /** The live call, as the server knows it (server.ts sets it). */
   useCall(call: () => LiveCall | null) {
     this.d.call = call;
+  }
+
+  /**
+   * A live call just began (server.ts): what's kept for it, or an earlier call left unsaid, is told a grace from now, once
+   * its opening has begun, not once a computer next reports. That alone: a turn (`tick`) would have a call of 2 seconds
+   * take every reply waiting for its batch or its ring (#117's review, 26 December).
+   */
+  callBegan() {
+    if (this.offering) this.clock.clear(this.offering);
+    this.offering = null;
+    this.offerLater();
+  }
+
+  /**
+   * Tells the live call what's kept for it (`keptLater`) and what an earlier one left unsaid (`leftUnsaid`). The threads
+   * are listed only to see that each hold still holds.
+   */
+  private async offerKept() {
+    if (this.closed || !this.d.call?.()) return;
+    const items = await this.d.adapter.list().catch(() => null);
+    if (this.closed) return;
+    const held = items && new Map(items.map((i) => [i.id, i]));
+    const now = this.clock.now();
+    for (const r of [...this.keptLater(now), ...this.leftUnsaid()]) {
+      if (r.kind !== "held" || !held || held.get(r.news.itemId)?.questionId === r.news.question?.id) this.toCall(r, now);
+    }
+  }
+
+  /**
+   * Offers what's kept in a grace: as a call begins, and again when it refused some or handed it back. Its own timer, so a
+   * call that keeps refusing never makes the engine take a turn.
+   */
+  private offerLater() {
+    this.offering ??= this.clock.setTimeout(() => {
+      this.offering = null;
+      void this.offerKept().catch((e) => this.d.log(`engine: couldn't tell the call what's kept (${describe(e)})`));
+    }, GRACE_MS);
+  }
+
+  /**
+   * A live call just ended (server.ts). A call-back's not-before that came during it was looked at then, and rang nothing
+   * into the call; nothing else is due for it, so it's looked at again a grace from now (`afterCall`). `goesOn`: the phone
+   * is still busy with it or coming back (endReason.ts `phoneGoesOn`), and would drop a ring: not until it says it's over
+   * (its stop, or the next session's end: this again), or `GOES_ON_MS` with no word. Kept, so a brain that sleeps
+   * meanwhile isn't woken early, and is woken once.
+   */
+  callEnded(goesOn = false) {
+    this.d.store.set(AFTER_CALL_KEY, String(this.clock.now() + (goesOn ? GOES_ON_MS : GRACE_MS)));
+    this.soon();
+  }
+
+  /** When what a not-before held back may ring, due from `from`: not yet, just after a call (`callEnded`). In one, it's looked at then. */
+  private afterCall(from: number): number {
+    return this.d.call?.() ? from : Math.max(from, Number(this.d.store.get(AFTER_CALL_KEY) ?? 0));
+  }
+
+  /** A phone on hold in another conversation than `r`'s call-back's: it would drop a ring, and doesn't take `r` itself. */
+  private holdsElsewhere(r: ReachOut, now: number): boolean {
+    const holding = this.d.ringer?.holdingFor(now) ?? [];
+    return holding.length > 0 && !holding.some((c) => this.callsFor(dueNow(r, now), now, true, c));
   }
 
   // --- following (stage 2a item 3) ---
@@ -571,8 +652,15 @@ export class Engine implements RingChannel {
 
   private async look() {
     this.follow();
-    const items = await this.d.adapter.list().catch(() => null);
+    let items: WorkItem[] | null, removals: number;
+    do { // a list on its way when a computer was removed still has its threads
+      removals = this.removals;
+      items = await this.d.adapter.list().catch(() => null);
+    } while (removals !== this.removals);
     if (items) this.see(items, this.clock.now());
+    // While one's to be offered again (`offerLater`), it waits for that.
+    if (!this.offering) for (const r of this.leftUnsaid()) this.toCall(r, this.clock.now());
+    this.readAhead();
     this.soon();
   }
 
@@ -1014,21 +1102,32 @@ export class Engine implements RingChannel {
    * A held command's notification (Road Trip's and Long Haul's limits), and its line in a call. In a call it's told
    * there, and on those limits its notification goes at once too: the call's "It's on your phone for when you can look"
    * points at it (Fable's 4-H3), and its end's line replaces it. On Commute's, nothing is sent: the app shows it on its
-   * thread, and it's told in the next call.
+   * thread, and it's told in the next call. While a mode holds back its thread (modes.ts), it waits as a question does,
+   * nothing sent, and is offered again a grace later, so it's told once the user leaves; but not into its last hour
+   * (`HELD_LAST_MS`), when its notification goes all the same.
    */
   private async deliverHeld(r: ReachOut, held: HeldCommand, now: number) {
-    const [channel] = reach(dueNow(r, now), this.situation(r, now));
+    const s = this.situation(r, now);
+    const [channel] = reach(dueNow(r, now), s);
+    const last = now >= held.since + HELD_MS - HELD_LAST_MS;
     // Call me back rings for it, once (`ringHeld`), else a line that calls for a question, as the hold (`ringHeldLine`):
     // on Commute's limits that's all of it, and a missed ring its note.
-    const rang = channel !== "call" && ((await this.ringHeld(r, now)) || (await this.ringHeldLine(r, now)));
+    // Neither for a notification tried again, which stays one (`retryOf`): what kept it from ringing may be over by now.
+    const again = !!this.retryOf(r);
+    const rang = !again && channel !== "call" && ((await this.ringHeld(r, now)) || (await this.ringHeldLine(r, now)));
     const phone = this.alertPhone();
     // A call-back a hold-back line or Quiet for a while kept from ringing: its notification in the ring's place, on
     // Commute's limits too (example 8's "What would have called comes as a notification"; the combinations review of
     // pass B2).
-    const notes = (this.limits().heldNotes || (!rang && channel !== "call" && this.heldBack(r, now) && this.notifies())) && !!phone;
+    const notes = (again || this.limits().heldNotes || (!rang && channel !== "call" && this.heldBack(r, now) && this.notifies())) && !!phone;
     if (channel === "call") {
       this.toCall(r, now);
-      if (!notes) return;
+      // Refused (the modes' firewall, or a call ending): `toCall` set when it's offered again.
+      const taken = this.d.store.deliveries(r.key).some((d) => d.channel === "call");
+      if (!notes || (!taken && !last)) return;
+    } else if (s.walled && !rang && !(last && notes)) {
+      this.deferred.set(r.key, now + GRACE_MS);
+      return;
     } else if (!notes) {
       if (rang) return;
       this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
@@ -1040,7 +1139,7 @@ export class Engine implements RingChannel {
     // In the car under a car line, silent (Fable's ruling on pass B2's review): it's on the phone for when you can look.
     const { sound: _, ...silent } = shown;
     const note: Note = this.holdNow(now).by === "car" ? { ...silent, interruption: "passive" } : shown;
-    if (!this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now })) return;
+    if (!this.claim(r, now)) return;
     this.flying.add(`notification\n${r.key}`);
     await this.sent([r.key], phone!, note, now);
   }
@@ -1107,13 +1206,14 @@ export class Engine implements RingChannel {
    * Held commands a call-back's not-before kept it from ringing for as they came (Fable's ruling on pass B2's review):
    * still held and untold, sent or kept then, with nothing rung or told in a call for them since, the call-back still
    * watching. Then it rings, "API is waiting for you", as for a question still open (stage 3.6). Not a check-in's: it
-   * tells the hold at its time (`heldLine`). `from`: its not-before.
+   * tells the hold at its time (`heldLine`). A call that took it in and ended without saying it leaves it to ring for.
+   * `from`: its not-before; it rings then, or once the phone is free after a call (`afterCall`).
    */
   private heldLater(now: number): { r: ReachOut; from: number }[] {
     return this.d.store.reachOuts().flatMap((r) => {
       if (r.kind !== "held" || r.state !== "untold") return [];
       const ds = this.d.store.deliveries(r.key);
-      if (!ds.length || ds.some((d) => d.channel === "ring" || d.channel === "call")) return [];
+      if (!ds.length || ds.some((d) => d.channel === "ring" || (d.channel === "call" && this.d.call?.()))) return [];
       const first = Math.min(...ds.map((d) => d.at));
       const d = r.duties.find((x) => x.calls && x.via === "callback" && x.from > first);
       const w = d ? this.waitOf(d.rule) : undefined;
@@ -1331,8 +1431,10 @@ export class Engine implements RingChannel {
    * level lets it now.
    */
   private ringsFor(r: ReachOut, now = this.clock.now()): boolean {
+    // Its notification is being tried again: it stays one for a wait whose ring is dealt with, and waits for one still to come.
+    const again = !!this.retryOf(r);
     const ids = new Set(r.duties.filter((d) => d.ring && d.from <= now).map((d) => d.rule));
-    return !!ids.size && this.d.waits.all().some((w) => ids.has(headOf(w).id) && rings(w) && this.allows(w, now));
+    return !!ids.size && this.d.waits.all().some((w) => ids.has(headOf(w).id) && rings(w) && this.allows(w, now) && !(again && this.dealt(w)));
   }
 
   // --- the level's rings (stage 3.3; §8, §12 9) ---
@@ -1465,8 +1567,7 @@ export class Engine implements RingChannel {
   }
 
   /** Whether a ring's missed step is over: its notification went (or was tried), or its news was kept for a call. */
-  private missedDealt(key: string): boolean {
-    const ds = this.d.store.deliveries(key);
+  private missedDealt(key: string, ds = this.d.store.deliveries(key)): boolean {
     const r = this.d.store.reachOut(key);
     // A line's call about news already notified (example 11's escalation, stage 3.4): only what came after the call. A held
     // command kept before its call-back's not-before (Commute's) has its missed call once it rings then.
@@ -1487,7 +1588,8 @@ export class Engine implements RingChannel {
     let any = false;
     for (const key of keys) {
       const d = this.d.store.deliveries(key).find((x) => x.channel === "ring");
-      if (!d || d.callback || d.state === "sending" || this.missedDealt(key)) continue;
+      const r = this.d.store.reachOut(key);
+      if (!d || d.callback || d.state === "sending" || this.missedDealt(key, r ? this.spentOn(r) : undefined)) continue;
       this.d.store.updateDelivery({ ...d, callback: "connecting", missedAt: now + CONNECTING_MS });
       any = true;
     }
@@ -1497,12 +1599,19 @@ export class Engine implements RingChannel {
     }
   }
 
-  /** Rings whose deadline passed with no call-back established, and whose news is still untold. */
-  private missedDue(): { d: Delivery; r: ReachOut }[] {
+  /**
+   * Rings whose deadline passed with no call-back established, and whose news is still untold. `at`: when each is due, or
+   * the next try of its missed notification, if Apple refused that for now. None about a computer that's back: that
+   * is told instead (`deliverBack`), unless it was refused or may not have come, when only this may explain the ring.
+   */
+  private missedDue(): { at: number; r: ReachOut }[] {
     return this.d.store.deliveries().flatMap((d) => {
-      if (d.channel !== "ring" || d.missedAt === undefined || d.callback === "established" || this.missedDealt(d.key)) return [];
+      if (d.channel !== "ring" || d.missedAt === undefined || d.callback === "established") return [];
       const r = this.d.store.reachOut(d.key);
-      return r?.state === "untold" ? [{ d, r }] : [];
+      if (r?.state !== "untold" || this.missedDealt(d.key, this.spentOn(r))) return [];
+      if (r.back !== undefined && !this.d.store.deliveries(d.key).some((x) => x.channel === "back" && x.state !== "sending" && x.state !== "accepted")) return [];
+      const again = this.retryOf(r);
+      return [{ at: again && again.attemptAt >= d.at ? Math.max(d.missedAt, again.at) : d.missedAt, r }];
     });
   }
 
@@ -1513,8 +1622,8 @@ export class Engine implements RingChannel {
    */
   private async missedRings(now: number) {
     const rings = new Map<string, ReachOut[]>();
-    for (const { d, r } of this.missedDue()) {
-      if (d.missedAt! > now) continue;
+    for (const { at, r } of this.missedDue()) {
+      if (at > now) continue;
       if (r.kind === "reply" && r.opened !== undefined) {
         this.told(r.key);
         continue;
@@ -1533,10 +1642,6 @@ export class Engine implements RingChannel {
       rs = rs.filter((r) => r.kind !== "offline");
       if (!rs.length) return;
     }
-    // Agent-timed missed rings trip the separate brain-side agent-ring pause (never touching ordinary Ring Me Back pause).
-    if (rs.some((r) => r.ringOrigin === "agent" || r.key.startsWith("sig:"))) {
-      pauseAgentRing(this.d.store, now);
-    }
     // Its questions read first (once each): one thread's words and buttons; of several, which ask and which wait for an
     // OK, and the words of the one asking (reach.ts `missedNoteOf`).
     if (this.notifies()) {
@@ -1546,7 +1651,7 @@ export class Engine implements RingChannel {
     }
     // Its words were read meanwhile (seconds): news answered or dealt with since sends nothing, and the phone is the one
     // the account has now (another install may have taken the record).
-    rs = rs.flatMap((r) => (this.d.store.reachOut(r.key)?.state === "untold" && !this.missedDealt(r.key) ? [r] : []));
+    rs = rs.flatMap((r) => (this.d.store.reachOut(r.key)?.state === "untold" && !this.missedDealt(r.key, this.spentOn(r)) ? [r] : []));
     if (!rs.length) return;
     // Written again over one from before the ring (example 11's first notification), so `missedDealt` sees this one.
     const phone = this.alertPhone();
@@ -1602,7 +1707,52 @@ export class Engine implements RingChannel {
 
   /** Untold reach-outs with no delivery yet, which the engine itself delivers (a live ring is the Ringer's). */
   private pending(): ReachOut[] {
-    return this.d.store.reachOuts().filter((r) => r.state === "untold" && !this.d.store.deliveries(r.key).some((d) => QUIET.has(d.channel)));
+    return this.d.store.reachOuts().filter((r) => r.state === "untold" && !this.delivered(r));
+  }
+
+  /**
+   * `r`'s next try, when its notification was refused for now (`nextTry`): not once a phone other than the one it was for
+   * takes notifications, or none does, nor once the app opened on it or its reply was heard. None while a call is on, which
+   * opens with it; nor long past its time (`AGAIN_LATE_MS`). Nor after an older brain, which leaves `again` as it was, made
+   * another attempt in the refused one's place, or sent a later batch, which said every reply still unheard.
+   */
+  private retryOf(r: ReachOut): NonNullable<ReachOut["again"]> | null {
+    const a = r.again;
+    if (!a || r.opened !== undefined || this.d.call?.() || this.clock.now() > a.at + AGAIN_LATE_MS) return null;
+    const phone = this.alertPhone();
+    if (!phone || digest(phone.token) !== a.phone) return null;
+    if (r.kind === "reply" && this.heard(r.news)) return null;
+    if (batched(r, this.clock.now()) && (this.following()?.state.sentAt ?? 0) > Math.max(a.attemptAt, r.sentAt ?? 0)) return null;
+    return this.d.store.deliveries(r.key).some((d) => d.channel === "notification" && d.state === "refused" && d.at === a.attemptAt) ? a : null;
+  }
+
+  /** `r`'s deliveries, but for a notification that goes again, and a call that ended without telling it (it's untold). */
+  private spentOn(r: ReachOut): Delivery[] {
+    const ds = this.d.store.deliveries(r.key);
+    return this.retryOf(r) ? ds.filter((d) => d.channel !== "notification" && d.channel !== "call") : ds;
+  }
+
+  /** Whether `r`'s news went somewhere, or was tried there for good. */
+  private delivered(r: ReachOut): boolean {
+    return this.spentOn(r).some((d) => QUIET.has(d.channel));
+  }
+
+  /**
+   * `r`'s notification's attempt row, before its push: one ever. A next try takes the refused one's row over and leaves its
+   * `at`, the first try's: whether a ring or a call is still to come is read from that (`dealt`, `heldLater`,
+   * `laterCalls`), and a try made since says nothing about it. When it went is `ReachOut.sentAt`'s.
+   */
+  private claim(r: ReachOut, now: number): boolean {
+    const again = this.retryOf(r);
+    if (!again) return this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now });
+    this.d.store.updateDelivery({ key: r.key, channel: "notification", state: "sending", at: again.attemptAt });
+    return true;
+  }
+
+  /** `r` is kept for the next call. One to try again just isn't: its refused row says as much, and a new one would say its call is over. */
+  private keep(r: ReachOut, now: number) {
+    if (this.retryOf(r)) this.d.store.saveReachOut({ ...(this.d.store.reachOut(r.key) ?? r), again: undefined });
+    else this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
   }
 
   /**
@@ -1612,7 +1762,41 @@ export class Engine implements RingChannel {
    */
   private readyAt(r: ReachOut, inCall: boolean, now: number): number {
     if (batched(r, now) && !inCall) return this.batchAt(now)?.at ?? Infinity;
-    return Math.max(dueOf(r), this.deferred.get(r.key) ?? 0);
+    return Math.max(dueOf(r), this.deferred.get(r.key) ?? 0, this.retryOf(r)?.at ?? 0);
+  }
+
+  /** Whether `r` is a question whose words aren't read yet: a classifier call, seconds and sometimes minutes. */
+  private unread(r: ReachOut): boolean {
+    return r.kind === "question" && !r.asked && !!this.d.read;
+  }
+
+  /**
+   * Gets the words of each question that will be a notification on their way, once, a grace before it goes: as it's asked,
+   * or for a permission wait, most of which are answered within their minute, near its end. The turn that tells it reads
+   * them as it always has, and finds them there. Never fails a turn or a look.
+   */
+  private readAhead() {
+    if (!this.d.read) return;
+    try {
+      const now = this.clock.now();
+      const all = this.d.store.reachOuts();
+      const asks = this.pending().filter((r) => this.unread(r));
+      for (const key of this.ahead) if (!asks.some((r) => r.key === key)) this.ahead.delete(key);
+      for (const r of asks) {
+        const due = dueOf(r);
+        if (this.ahead.has(r.key) || due - GRACE_MS > now || due <= now) continue;
+        // As things stand, a call, a ring, a phone holding or your next call has it, or it shows none of the agent's words.
+        if (this.heldOf(r) || this.lineCalls(r, due) || this.holdNow(due).by === "car" || !privacyOf(this.d.store).asks) continue;
+        if (reach(dueNow(r, due), this.situation(r, due))[0] !== "notification") continue;
+        // A thread that asks and takes it back, over and over, would have words nobody reads bought each time.
+        const unsent = all.filter((x) => x.kind === "question" && x.state === "dropped" && x.news.itemId === r.news.itemId && x.at > now - UNSENT_MS && !this.d.store.deliveries(x.key).length);
+        if (unsent.length >= UNSENT_MOST) continue;
+        this.ahead.add(r.key);
+        void this.d.read(r.news.itemId, true).catch((e) => this.d.log(`engine: couldn't read ${r.news.itemId}'s question ahead (${describe(e)})`));
+      }
+    } catch (e) {
+      this.d.log(`engine: couldn't read what's asked ahead (${describe(e)})`);
+    }
   }
 
   /** Following's replies gathering for their notification: untold, nothing sent for them yet, none asked for as well. */
@@ -1625,12 +1809,21 @@ export class Engine implements RingChannel {
    * as a notification dropped). The first reply after a quiet spell (none sent yet, or the gap over when it came) goes at
    * its grace, as a question does, and opens a window (`opens`: its start); replies that come in that window go together
    * as it closes; any later, no sooner than the gap after the last reply notification. Null with nothing gathering: a
-   * reply that leaves before it goes sends nothing, and opens no window and no gap.
+   * reply that leaves before it goes sends nothing, and opens no window and no gap. Those whose notification
+   * Apple refused for now go at their next try, or with a batch that goes before it; they had their turn, so what's
+   * gathering after them waits as long as it would have had Apple taken them (`fresh`: a batch of those).
    */
-  private batchAt(now = this.clock.now()): { at: number; opens: number | null } | null {
+  private batchAt(now = this.clock.now()): { at: number; opens: number | null; fresh: boolean } | null {
     const gathering = this.gathering(now);
     if (!gathering.length) return null;
-    const first = Math.min(...gathering.map((r) => r.duties.find((d) => d.urgency === "batched")?.from ?? r.at));
+    const again = Math.min(...gathering.map((r) => this.retryOf(r)?.at ?? Infinity));
+    const fresh = gathering.filter((r) => !this.retryOf(r));
+    const slot = fresh.length ? this.batchSlot(Math.min(...fresh.map((r) => r.duties.find((d) => d.urgency === "batched")?.from ?? r.at))) : null;
+    return slot && (slot.at <= now || slot.at <= again) ? { ...slot, fresh: true } : { at: again, opens: null, fresh: false };
+  }
+
+  /** When a batch whose first reply came at `first` goes, by the window and the gap (`batchAt`). */
+  private batchSlot(first: number): { at: number; opens: number | null } {
     const state = this.following()?.state;
     const opened = state?.openedAt;
     if (opened !== undefined && first < opened + BATCH_WINDOW_MS) return { at: opened + BATCH_WINDOW_MS, opens: null };
@@ -1666,6 +1859,7 @@ export class Engine implements RingChannel {
     };
     await step("look at the waits", () => this.d.waits.check());
     await step("deliver", () => this.deliver());
+    this.readAhead();
     // What's due next unreadable is a step that threw too: else the timer, set at once for want of a time, would tick
     // every 50 ms while the steps themselves run. What this tick left due waits out a backoff before it wakes it again.
     await step("tell what's due", async () => this.stuck.woke(this.times(this.clock.now()), woke, this.clock.now()));
@@ -1678,6 +1872,7 @@ export class Engine implements RingChannel {
   private async deliver() {
     let now = this.clock.now();
     this.recover();
+    this.pauseMissedAgents(now);
     this.expire(now);
     this.follow();
     this.fromWaits(now);
@@ -1687,13 +1882,15 @@ export class Engine implements RingChannel {
     // In a call, a reply gathering for the batch is told there at its grace, as anything else is: no window.
     const inCall = !!this.d.call?.();
     const due = this.pending().filter((r) => (inCall || !batched(r, now)) && this.readyAt(r, inCall, now) <= now && !(this.d.ringer?.canRing() && this.ringsFor(r, now)));
-    const missed = this.missedDue().some(({ d }) => d.missedAt! <= now);
+    const missed = this.missedDue().some(({ at }) => at <= now);
     const batch = !inCall && (this.batchAt(now)?.at ?? Infinity) <= now;
     // A repeating time come round (stage 3.8): what happened since its last is read from the threads as they are now.
     const every = this.everyRules().some((rule) => (this.everyNext(rule, now)?.at ?? Infinity) <= now);
     // A watched computer's offline check, or one back to tell (stage 3.7): the threads and their computers are looked at;
     // so is a brain that can tell computers apart and hasn't looked yet (woken by the alarm its check set before it slept).
-    const later = this.laterCalls(now).filter((x) => x.from <= now).map((x) => x.r);
+    // A phone on hold elsewhere would drop their ring: looked at again once the hold is over, as after a call.
+    if (!inCall && [...this.laterCalls(now), ...this.heldLater(now)].some((x) => this.afterCall(x.from) <= now && this.holdsElsewhere(x.r, now))) this.callEnded(true);
+    const later = this.laterCalls(now).filter((x) => this.afterCall(x.from) <= now).map((x) => x.r);
     // Away's set time come (stage 3.9): the threads are looked at, so its end's counts are as they are now.
     const away = this.away();
     const awayOver = !!away && now >= away.lifetime.at;
@@ -1706,7 +1903,7 @@ export class Engine implements RingChannel {
     // Example 2's 90 s come round (stage 3.5): the threads are looked at, and its project is idle or busy again.
     const idle = this.idleTimes().some((t) => t <= now) || this.autoTimes(now).some((t) => t <= now);
     // A held command its call-back's not-before kept from ringing for: it rings once that's come (`heldLater`).
-    const heldLate = this.heldLater(now).filter((x) => x.from <= now).map((x) => x.r);
+    const heldLate = this.heldLater(now).filter((x) => this.afterCall(x.from) <= now).map((x) => x.r);
     if (due.length || missed || batch || computers || every || keptLater.length || escalating || ended || idle || heldLate.length) {
       // The grace is over: the question must still be open (an answer at the keyboard meanwhile sends nothing). So must
       // a missed ring's: one answered since its ring is dropped, with nothing to tell. And a computer gone offline must
@@ -1725,7 +1922,7 @@ export class Engine implements RingChannel {
       const judged: ReachOut[] = [];
       for (const was of due) {
         let r = this.d.store.reachOut(was.key);
-        if (!r || r.state !== "untold" || this.d.store.deliveries(r.key).some((d) => QUIET.has(d.channel))) continue;
+        if (!r || r.state !== "untold" || this.delivered(r)) continue;
         // Read again after the look's await: a zone that moved meanwhile may have moved its not-before (`rezone`).
         if (r.kind !== "brief" && this.readyAt(r, inCall, now) > now) continue;
         if (r.kind === "brief") await this.deliverBrief(r, now);
@@ -1763,7 +1960,7 @@ export class Engine implements RingChannel {
         const fresh = this.d.store.reachOut(r.key);
         if (fresh?.state === "untold" && this.heldOf(fresh)) await this.ringHeld(fresh, now);
       }
-      if (offline.length || later.length) await this.deliverOffline(offline, now, later.filter((r) => !offline.some((o) => o.key === r.key)));
+      if (offline.length || later.length) await this.deliverOffline(offline, now, later.filter((r) => this.retryOf(r) || !offline.some((o) => o.key === r.key)));
       if (batch) await this.deliverBatch(items !== null, now);
       await this.missedRings(now);
       await this.escalate(now);
@@ -1796,8 +1993,10 @@ export class Engine implements RingChannel {
     const gone = listed && !this.items.has(r.news.itemId);
     // A hold, and a question that is one, go as the hold (`deliverHeld`): a line's call for it rings as the hold.
     const held = !!this.heldOf(r);
-    if (!inCall && !gone && !held && this.lineCalls(r, now)) lineRings.push(r);
-    else if (!inCall && !gone && !held && this.carRings(r, now)) carRings.push(r);
+    // A notification tried again stays one: a line that couldn't call when it first went (Quiet) doesn't call now instead.
+    const rings = !inCall && !gone && !held && !this.retryOf(r);
+    if (rings && this.lineCalls(r, now)) lineRings.push(r);
+    else if (rings && this.carRings(r, now)) carRings.push(r);
     else await this.deliverOne(r, gone, now);
   }
 
@@ -1820,22 +2019,25 @@ export class Engine implements RingChannel {
     let going = this.gathering(now);
     if (!going.length) return;
     // The first reply after a quiet spell opens the window the next ones gather in.
-    const opens = this.batchAt(now)?.opens ?? null;
+    const { opens, fresh } = this.batchAt(now)!;
+    // Only those tried again: the others' time isn't here, and this says nothing of them.
+    const later = new Set(fresh ? [] : going.filter((r) => !this.retryOf(r)).map((r) => r.key));
+    going = going.filter((r) => !later.has(r.key));
     if (this.d.call?.()) {
       for (const r of going) this.toCall(r, now);
       return;
     }
-    for (const r of going.filter((x) => listed && !this.items.has(x.news.itemId))) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+    for (const r of going.filter((x) => listed && !this.items.has(x.news.itemId))) this.keep(r, now);
     going = going.filter((r) => !listed || this.items.has(r.news.itemId));
     // The weekend line keeps the plain replies for your next call, the car line all of them (stage 3.4).
     const keeps = (r: ReachOut) => this.holdNow(now).by === "car" || this.weekendKeeps(r, now);
-    for (const r of going.filter(keeps)) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+    for (const r of going.filter(keeps)) this.keep(r, now);
     going = going.filter((r) => !keeps(r));
     if (!going.length) return;
     // Following's rule row unreadable (another version's, or damaged) is as Notifications off: else the batch would stay
     // due, and nothing would ever send it.
     if (!this.notifies() || !this.following()) {
-      for (const r of going) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+      for (const r of going) this.keep(r, now);
       this.d.log(`engine: ${going.map((r) => r.news.itemId).join(", ")} replied; kept for the next call`);
       return;
     }
@@ -1843,19 +2045,20 @@ export class Engine implements RingChannel {
     // Their words were read meanwhile (seconds): what's still to go, to the phone the account has now.
     going = going.flatMap((r) => {
       const fresh = this.d.store.reachOut(r.key);
-      return fresh?.state === "untold" && !this.d.store.deliveries(r.key).some((d) => QUIET.has(d.channel)) ? [fresh] : [];
+      return fresh?.state === "untold" && !this.delivered(fresh) ? [fresh] : [];
     });
     const phone = this.alertPhone();
     const rule = this.following();
     if (!going.length || !phone || !rule) return;
     const keys = new Set(going.map((r) => r.key));
-    const listedNow = this.unheardReplies().filter((r) => !this.weekendKeeps(r, now));
+    const listedNow = this.unheardReplies().filter((r) => !this.weekendKeeps(r, now) && !later.has(r.key));
     const all = [...listedNow, ...going.filter((r) => !listedNow.some((x) => x.news.itemId === r.news.itemId))];
     // About one thread, its write buttons where the level has them (Fable's 4-K), by how it stands now.
     const note = replyNoteOf(all, { ...privacyOf(this.d.store), answers: this.limits().answerFromNotification, writes: this.writes(), busy: all.length === 1 && this.busy(all[0].news.itemId) }, ruleCollapse(FOLLOWING));
     this.d.store.db.transaction(() => {
-      for (const key of keys) this.d.store.attemptDelivery({ key, channel: "notification", state: "sending", at: now });
-      this.d.store.saveRule(FOLLOWING, { ...rule, state: { ...rule.state, sentAt: now, ...(opens !== null ? { openedAt: opens } : {}) } });
+      for (const r of going) this.claim(r, now);
+      // A next try moves neither: a reply not tried yet goes when it would have, or it could go before a call it has to come.
+      if (fresh) this.d.store.saveRule(FOLLOWING, { ...rule, state: { ...rule.state, sentAt: now, ...(opens !== null ? { openedAt: opens } : {}) } });
     });
     for (const key of keys) this.flying.add(`notification\n${key}`);
     this.d.log(`engine: ${all.length} followed thread${all.length === 1 ? "" : "s"} replied, in one notification`);
@@ -1915,8 +2118,12 @@ export class Engine implements RingChannel {
       return;
     }
     if (held) return this.deliverHeld(r, held, now);
-    // Over within its grace (answered at the computer): nothing is sent (`watchHeld` marks how it ended).
-    if (r.kind === "held") return;
+    // Over within its grace (answered at the computer): nothing is sent (`watchHeld` marks how it ended). One to try again
+    // whose computer can't be reached now may still be held: kept for the next call, or its try would stay due.
+    if (r.kind === "held") {
+      if (this.retryOf(r)) this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+      return;
+    }
     // Only the duties due now have a say (a call-back's not-before, stage 3.6).
     const [channel] = gone ? (["kept"] as const) : reach(dueNow(r, now), this.situation(r, now));
     if (!channel) {
@@ -1935,7 +2142,7 @@ export class Engine implements RingChannel {
     const car = h.by === "car" && (h.night !== null || (!r.duties.some((d) => d.via === "callback") && (r.kind !== "question" || !this.d.ringer?.canRing() || !this.carLine(now))));
     const keep = channel === "kept" || this.weekendKeeps(r, now) || car;
     if (keep) {
-      this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+      this.keep(r, now);
       this.d.log(`engine: ${r.news.itemId}'s news is kept for the next call`);
       return;
     }
@@ -1963,30 +2170,23 @@ export class Engine implements RingChannel {
   private toCall(r: ReachOut, now: number, ended?: Report | null) {
     const call = this.d.call?.();
     // A briefing's (stage 3.8) is a notification only, never told in a call.
-    if (!call || r.kind === "brief" || this.d.store.deliveries(r.key).some((d) => d.channel === "call")) return;
+    if (!call || r.kind === "brief") return;
+    // A hold or a send for later an earlier call took and ended without saying is this one's to say.
+    const taken = this.d.store.deliveries(r.key).some((d) => d.channel === "call");
+    if (taken && !this.left(r, call)) return;
     // What became of a send or a start for later (stage 4b): its own line, word for word (later-lines.ts `laterSaid`).
     if (r.kind === "later" && r.news.later) {
       const fact: CallFact = { key: r.key, itemId: r.news.itemId, handle: r.news.handle, group: "", at: new Date(r.at).toISOString(), ask: null, seen: r.news.seen, kind: "later", said: laterSaid(r, this.zone(), now) };
-      if (!call.tell(fact, () => this.told(r.key), () => this.givenBack(r.key))) {
-        this.deferred.set(r.key, now + GRACE_MS);
-        return;
-      }
-      this.d.store.attemptDelivery({ key: r.key, channel: "call", state: "accepted", at: now });
-      this.track("reach_sent", { channel: "call", result: "queued", kind: r.kind });
-      return;
+      return this.tellOwn(r, call, fact, taken, now);
     }
     // A held command (Commands that wait; Fable's 4-H3): its own line, word for word, never offered to run by voice.
     const held = this.heldOf(r);
     if (held) {
       const fact: CallFact = { key: r.key, itemId: r.news.itemId, handle: r.news.handle, group: "", at: new Date(r.at).toISOString(), ask: null, seen: r.news.seen, kind: "held", said: heldSaid(r.news.handle, held.matched, r.news.machine ?? "your computer", this.computers()) };
-      if (!call.tell(fact, () => this.told(r.key), () => this.givenBack(r.key))) {
-        this.deferred.set(r.key, now + GRACE_MS);
-        return;
-      }
-      this.d.store.attemptDelivery({ key: r.key, channel: "call", state: "accepted", at: now });
-      this.track("reach_sent", { channel: "call", result: "queued", kind: r.kind });
-      return;
+      return this.tellOwn(r, call, fact, taken, now);
     }
+    // Over as the engine looked: never told as a reply.
+    if (r.kind === "held") return;
     const item = this.items.get(r.news.itemId);
     // A tests watch's pass mid-run told once its run has ended (kept for the next call, a call begun later): "it's
     // still working" is no longer true, so it's told as that run's end, from its report read now (Fable's finding on
@@ -2034,6 +2234,50 @@ export class Engine implements RingChannel {
   }
 
   /**
+   * Whether an earlier call's session took `r`, a hold or a send for later, and ended without saying it (`tookIn`). A hold
+   * answered since on the phone isn't news any more, though its computer hasn't said it's over; one that's over
+   * is told nowhere (`toCall`).
+   */
+  private left(r: ReachOut, call: LiveCall): boolean {
+    return r.state === "untold" && r.tookIn !== undefined && r.tookIn !== call.sessionId && !r.answer;
+  }
+
+  /**
+   * What earlier calls took and ended without saying (`left`), while a call is on: offered as it begins (`callBegan`), at
+   * each look, and a grace after it was refused or handed back. Never due (`times`): what else goes, and when, is as
+   * without it.
+   */
+  private leftUnsaid(): ReachOut[] {
+    const call = this.d.call?.();
+    return call ? this.d.store.reachOuts().filter((r) => this.left(r, call) && this.d.store.deliveries(r.key).some((d) => d.channel === "call")) : [];
+  }
+
+  /**
+   * A fact with its own line (a hold's, a send for later's) told in `call`, and which session took it. `taken`: an earlier
+   * call took it too, whose delivery stays as it was, refused or handed back by this one, since what still rings or
+   * notifies for it goes by that (and by `deferred`).
+   */
+  private tellOwn(r: ReachOut, call: LiveCall, fact: CallFact, taken: boolean, now: number) {
+    const tookIn = (sessionId?: string) => {
+      const fresh = this.d.store.reachOut(r.key);
+      if (fresh) this.d.store.saveReachOut({ ...fresh, tookIn: sessionId });
+    };
+    const back = () => {
+      if (!taken) return this.givenBack(r.key);
+      tookIn(r.tookIn);
+      this.offerLater();
+    };
+    if (!call.tell(fact, () => this.told(r.key), back)) {
+      if (!taken) this.deferred.set(r.key, now + GRACE_MS);
+      this.offerLater();
+      return;
+    }
+    tookIn(call.sessionId);
+    this.d.store.attemptDelivery({ key: r.key, channel: "call", state: "accepted", at: now });
+    this.track("reach_sent", { channel: "call", result: "queued", kind: r.kind });
+  }
+
+  /**
    * A notification: its words read first (once: a question's, or a reply's opening words), then the attempt row, the
    * push, and Apple's answer. A call-back's replies in its ring's place (the level didn't let it ring, or Call me back is
    * off) are one notification for all of them, as its ring would have been one call; a question in it is never merged
@@ -2061,7 +2305,7 @@ export class Engine implements RingChannel {
     // A call in your own words not allowed yet (stage 3.5): its tap opens How I read your rules, with Allow; a question's
     // still opens its thread, where it's answered (the seventh reviews).
     const note: Note = r.kind !== "question" && r.duties.some((d) => d.allow) ? { ...said, allow: true } : said;
-    if (!this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now })) return;
+    if (!this.claim(r, now)) return;
     this.flying.add(`notification\n${r.key}`);
     await this.sent([r.key], phone, note, now);
   }
@@ -2097,7 +2341,7 @@ export class Engine implements RingChannel {
     await this.words(rs);
     const going = rs.flatMap((r) => {
       const fresh = this.d.store.reachOut(r.key);
-      return fresh?.state === "untold" && !this.d.store.deliveries(r.key).some((d) => QUIET.has(d.channel)) ? [fresh] : [];
+      return fresh?.state === "untold" && !this.delivered(fresh) ? [fresh] : [];
     });
     const phone = this.alertPhone();
     if (!going.length || !phone) return;
@@ -2118,7 +2362,7 @@ export class Engine implements RingChannel {
       : replyNoteOf(going, privacy, ruleCollapse(rule), whyOf(going.flatMap((r) => r.duties), true, privacy.names));
     if (note.item === undefined) delete note.item;
     this.d.store.db.transaction(() => {
-      for (const r of going) this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now });
+      for (const r of going) this.claim(r, now);
     });
     for (const r of going) this.flying.add(`notification\n${r.key}`);
     await this.sent(going.map((r) => r.key), phone, note, now);
@@ -2140,18 +2384,61 @@ export class Engine implements RingChannel {
 
   /**
    * A notification's push, its attempt rows written for `keys` already (on `channel`: a notification, or a computer's
-   * "back" in its place); then Apple's answer on each.
+   * "back" in its place); then Apple's answer on each. Whether it may be on the phone: false only if
+   * Apple said it isn't.
    */
-  private async sent(keys: string[], phone: AlertPhone, note: Note, now: number, channel: "notification" | "back" = "notification") {
+  private async sent(keys: string[], phone: AlertPhone, note: Note, now: number, channel: "notification" | "back" = "notification"): Promise<boolean> {
+    // When it goes, beside its attempt's `at` (its turn's start, which everything else goes by): the words and pushes
+    // before it take seconds, and a hold-back begun or over in them decides its sound, and whether its end tells it.
+    const sentAt = this.clock.now();
+    for (const key of keys) {
+      const r = this.d.store.reachOut(key);
+      if (r) this.d.store.saveReachOut({ ...r, sentAt });
+    }
+    const threw: { after?: number; unsure?: true } = {};
     // Inside Quiet for a while or your night line (stage 3.4): no sound, the screen dark, its buttons still there.
-    const result = await this.pushed(this.d.notify!(phone, this.quietened(note, this.clock.now())));
+    const result = await this.pushed(this.d.notify!(phone, this.quietened(note, sentAt)).catch((e) => {
+      if (e instanceof RetryablePush && e.after !== undefined) threw.after = e.after;
+      else threw.unsure = true;
+      throw e;
+    }));
+    // An answer that came after `PUSH_MS` changes nothing: it's `unknown` by then.
+    const after = result === "failed" ? threw.after : undefined;
     for (const key of keys) this.flying.delete(`${channel}\n${key}`);
     const at = this.clock.now();
     const state = result === "sent" ? "accepted" : result === "gone" ? "gone" : result === "unknown" ? "unknown" : "refused";
-    for (const key of keys) this.d.store.updateDelivery({ key, channel, at: now, state, ...(result === "sent" ? { acceptedAt: at } : {}) });
+    this.d.store.db.transaction(() => {
+      for (const key of keys) {
+        this.d.store.updateDelivery({ key, channel, at: now, state, ...(result === "sent" || result === "unknown" ? { acceptedAt: at } : {}) });
+        if (channel === "notification") this.nextTry(key, phone, after, now, at);
+      }
+    });
     this.d.log(`engine: notification (${note.kind}): ${result}`);
     this.track("reach_sent", { channel: "notification", result: result === "unknown" ? "failed" : result, kind: note.kind });
     if (result === "gone") this.d.ringer?.forgetAlert(phone.token);
+    return result === "sent" || result === "unknown" || !!threw.unsure;
+  }
+
+  /**
+   * When `key`'s notification, tried at `tried`, goes again (§3, "What's promised"): only after an answer that says Apple
+   * didn't take it (`after`, ring.ts `RetryablePush`), so the phone never gets it twice; never after no answer, nor after
+   * a crash, which leaves its row `unknown`. A few times, further and further apart (`AGAIN_MS`), kept on its reach-out, so
+   * a brain that sleeps or starts again goes on from there. Its row stays `refused` meanwhile, as one that's never tried
+   * again: only what sends notifications looks at `again`. Not for news that was only true then (still working, nothing
+   * running, tests passing mid-run), an agent's signal (answered already with what became of it), nor a send for later's
+   * outcome (kept for the next call).
+   */
+  private nextTry(key: string, phone: AlertPhone, after: number | undefined, tried: number, at: number) {
+    const r = this.d.store.reachOut(key);
+    const attemptAt = this.d.store.deliveries(key).find((d) => d.channel === "notification")?.at;
+    if (!r || attemptAt === undefined) return;
+    const { again: had, ...rest } = r;
+    // Made before its time, with a newer reply's: that one's try, not one of its own.
+    const n = had && tried < had.at ? had.n : (had?.n ?? 0) + 1;
+    const next = at + Math.max(AGAIN_MS[n - 1] ?? Infinity, after ?? Infinity);
+    const goes = r.state === "untold" && next <= r.keepUntil && r.kind !== "later" && !key.startsWith("sig:") && !r.news.still && !r.news.idle && !r.news.tests?.running;
+    if (goes) this.d.log(`engine: ${r.news.itemId}'s notification was refused for now; it's tried again in ${Math.round((next - at) / 1000)} s`);
+    if (goes || had) this.d.store.saveReachOut(goes ? { ...rest, again: { n, at: next, attemptAt, phone: digest(phone.token) } } : rest);
   }
 
   /** A push's answer, or `unknown` when Apple says nothing in `PUSH_MS` (one hung push never holds up the rest). */
@@ -2181,7 +2468,11 @@ export class Engine implements RingChannel {
   private givenBack(key: string) {
     if (this.d.store.reachOut(key)?.state !== "untold") return;
     this.d.store.forgetDelivery(key, "call");
-    this.deferred.set(key, this.clock.now() + GRACE_MS);
+    const now = this.clock.now();
+    this.deferred.set(key, now + GRACE_MS);
+    // A held command notified as the call took it isn't due again of itself: held in the mode, `keptLater` offers it.
+    const r = this.d.store.reachOut(key), wall = firewallOf(this.d.store, now), held = loadModes(this.d.store, now).held;
+    if (r?.kind === "held" && wall && !held.some((h) => h.key === key)) noteHeld(this.d.store, [...held, { key, itemId: r.news.itemId, kind: "question", at: now, handle: r.news.handle, mode: wall.mode }], now);
     this.soon();
   }
 
@@ -2507,8 +2798,9 @@ export class Engine implements RingChannel {
   private recover() {
     for (const d of this.d.store.deliveries()) {
       if (d.state !== "sending" || this.flying.has(`${d.channel}\n${d.key}`)) continue;
-      // An unknown ring counts as rung and unanswered: its deadline from the attempt.
-      this.d.store.updateDelivery({ ...d, state: "unknown", ...(d.channel === "ring" ? { missedAt: d.at + MISSED_MS } : {}) });
+      // An unknown ring counts as rung and unanswered: its deadline from the attempt. A notification that may have gone is
+      // left unanswered from now (`escalations`), however long the brain was away, so nothing calls as it comes back.
+      this.d.store.updateDelivery({ ...d, state: "unknown", ...(d.channel === "ring" ? { missedAt: d.at + MISSED_MS } : d.channel === "notification" ? { acceptedAt: this.clock.now() } : {}) });
       this.d.log(`engine: ${d.key}'s ${d.channel} may or may not have gone; it's never tried again`);
     }
   }
@@ -2532,7 +2824,7 @@ export class Engine implements RingChannel {
       const duties = r.duties.filter((d) => d.rule !== ruleId);
       // On Business a call can accept a follow and end without saying it. Unfollowing still clears that untold update.
       const sent = !this.requestedOnCall(r) && this.d.store.deliveries(r.key).some((d) => d.channel !== "kept" && QUIET.has(d.channel));
-      this.d.store.saveReachOut(duties.length || sent ? { ...r, duties: duties.length ? duties : r.duties } : { ...r, state: "dropped" });
+      this.d.store.saveReachOut(duties.length ? { ...r, duties } : sent ? { ...r, again: undefined } : { ...r, state: "dropped" });
     }
   }
 
@@ -3516,6 +3808,29 @@ export class Engine implements RingChannel {
     return true;
   }
 
+  /**
+   * What's left of an automation once the computer its ids start with `prefix` is removed (`forget`): the rule without
+   * that computer's threads, or null when what it does, or all it waits for, was there. One that acts once every thread
+   * has replied ends with any of them, as a chain does: nobody agreed to it acting on the others alone. One already
+   * handed to another computer still finishes there, then ends.
+   */
+  private autoWithout(rule: AutoRule, prefix: string): AutoRule | null {
+    const { spec } = rule, sc = spec.scope, step = spec.then[0];
+    const its = (id?: string) => !!id?.startsWith(prefix);
+    if (step.kind === "send" ? its(step.threadId) : step.kind === "start" && its(rule.start?.placeId)) return null;
+    const unread = (spec.and ?? []).flatMap((x) => (x.kind === "has_unread_replies" ? [x.threadId] : []));
+    const ids = sc.kind === "threads" ? sc.ids.filter((id) => !its(id)) : [];
+    const cut = sc.kind === "threads" && ids.length < sc.ids.length;
+    // A time is about its first thread alone, and one that sends or starts only for unread replies that name no thread.
+    const lost = cut && (isEvent(spec.when) ? !ids.length || (sc.all && acts(spec)) : its(sc.ids[0]) && (!acts(spec) || unread.includes(undefined)));
+    if (unread.some(its) || lost) return rule.state.pending ? { ...rule, spec: { ...spec, lifetime: { kind: "once" } } } : null;
+    const scope: UnifiedRuleSpec["scope"] = !cut ? sc : ids.length ? { kind: "threads", ids, ...(sc.all && ids.length > 1 ? { all: true } : {}) } : { kind: "all" };
+    const left: AutoRule = { ...rule, spec: { ...spec, scope }, state: { ...rule.state, items: Object.fromEntries(Object.entries(rule.state.items).filter(([id]) => !its(id))) } };
+    // Its last thread at work going with its computer isn't the project going quiet.
+    if (left.state.idle?.busy && left.state.idle.since === undefined) left.state.idle = { busy: this.autoScoped(left).some((i) => i.status === "running" || i.status === "waiting" || i.pendingQuestion) };
+    return left;
+  }
+
   /** A once-automation has done what it was for (a standing one goes on): it goes, its news still told. */
   private autoOver(id: string) {
     const rule = this.autoRules().find((r) => r.id === id);
@@ -4008,10 +4323,11 @@ export class Engine implements RingChannel {
       this.d.log(`engine: ${r.news.itemId}'s briefing is taking a while to make; its notification goes without it`);
     }
     const note = briefNoteOf(r, shownSince(r.news.brief!.since, this.zone(), r.at), privacyOf(this.d.store));
-    if (!this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now })) return;
+    if (!this.claim(r, now)) return;
     this.flying.add(`notification\n${r.key}`);
     await this.sent([r.key], phone, note, now);
     const fresh = this.d.store.reachOut(r.key);
+    if (fresh?.again) return;
     const went = this.d.store.deliveries(r.key).some((d) => d.channel === "notification" && d.state === "accepted");
     if (fresh?.state === "untold") this.d.store.saveReachOut({ ...fresh, state: went ? "told" : "dropped" });
   }
@@ -4100,12 +4416,14 @@ export class Engine implements RingChannel {
 
   /**
    * Outcomes of sends for later, and commands still held (Commands that wait), kept for the next call (or a hold rung for
-   * and not answered, `ringHeld`), while a call is on: told first thing in it.
+   * and not answered, `ringHeld`), while a call is on: told first thing in it. So is a command notified while a mode held
+   * it back in a call (its last hour, or the user hung up): on the mode's held list until it's told as they leave.
    */
   private keptLater(now: number): ReachOut[] {
     if (!this.d.call?.()) return [];
+    const waiting = new Set(loadModes(this.d.store, now).held.map((h) => h.key));
     return this.d.store.reachOuts().filter((r) => (r.kind === "later" || (r.kind === "held" && !!this.heldOf(r))) && r.state === "untold" && (this.deferred.get(r.key) ?? 0) <= now &&
-      this.d.store.deliveries(r.key).some((d) => d.channel === "kept" || (r.kind === "held" && d.channel === "ring")) && !this.d.store.deliveries(r.key).some((d) => d.channel === "call"));
+      this.d.store.deliveries(r.key).some((d) => d.channel === "kept" || (r.kind === "held" && (d.channel === "ring" || (d.channel === "notification" && waiting.has(r.key))))) && !this.d.store.deliveries(r.key).some((d) => d.channel === "call"));
   }
 
   // --- Away (stage 3.9; §2 Presets; Fable's decisions 3.9-D to 3.9-G) ---
@@ -4307,7 +4625,7 @@ export class Engine implements RingChannel {
     this.d.log(`engine: Away ended (${end.why === "wrote" ? "you wrote in a thread at a computer" : end.why === "stop" ? "stopped" : "its time"})`);
     if (!claimed) return;
     this.flying.add(`notification\n${key}`);
-    const p: Promise<void> = this.sent([key], phone!, note!, now).finally(() => {
+    const p: Promise<unknown> = this.sent([key], phone!, note!, now).finally(() => {
       if (this.ending === p) this.ending = null;
     });
     this.ending = p;
@@ -4399,7 +4717,7 @@ export class Engine implements RingChannel {
       const calls = canRing && told.some((t) => t.wait && this.offlineCalls(t.wait, now, holding.includes(t.wait.conversationId)));
       times.push(calls || !link.linked ? offlineAt(link.heardAt) : link.heardAt + NOTIFY_CHECK_MS);
     }
-    for (const { from } of this.laterCalls(now)) if (from > now) times.push(from);
+    for (const { from } of this.laterCalls(now)) times.push(...[from, this.afterCall(from)].filter((t) => t > now));
     return times;
   }
 
@@ -4517,9 +4835,9 @@ export class Engine implements RingChannel {
    */
   private async deliverOffline(rs: ReachOut[], now: number, later: ReachOut[] = []) {
     const louder = new Set(later.map((r) => r.key));
-    rs = [...rs, ...later].flatMap((r) => {
+    rs = [...rs.filter((r) => !louder.has(r.key)), ...later].flatMap((r) => {
       const fresh = this.d.store.reachOut(r.key);
-      const sent = this.d.store.deliveries(r.key).some((d) => (louder.has(r.key) ? d.channel === "ring" || d.channel === "call" : QUIET.has(d.channel)));
+      const sent = louder.has(r.key) ? this.d.store.deliveries(r.key).some((d) => d.channel === "ring" || d.channel === "call") : this.delivered(fresh ?? r);
       return fresh?.state === "untold" && fresh.back === undefined && !sent ? [fresh] : [];
     });
     if (!rs.length) return;
@@ -4537,16 +4855,18 @@ export class Engine implements RingChannel {
         continue;
       }
       this.deferred.delete(r.key);
-      const w = this.callsFor(dueNow(r, now), now);
+      // Its notification tried again stays one (`retryOf`), unless its call-back's not-before has come too.
+      const again = this.retryOf(r);
+      const w = again && !louder.has(r.key) ? null : this.callsFor(dueNow(r, now), now);
       // Louder, later: news a notification told before its call-back's not-before only rings, once it may.
-      if (louder.has(r.key) && !(w && this.d.ringer?.canRing())) continue;
+      if (louder.has(r.key) && !(w && this.d.ringer?.canRing()) && !(again && again.at <= now)) continue;
       if (w && this.d.ringer?.canRing()) {
         const g = rings.get(w.conversationId) ?? { w, rs: [] };
         g.rs.push(r);
         rings.set(w.conversationId, g);
       } else if (this.notifies() && this.holdNow(now).by !== "car") await this.notifyOffline(r, now);
       else {
-        this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at: now });
+        this.keep(r, now);
         this.d.log(`engine: a computer went offline; kept for the next call`);
       }
     }
@@ -4598,7 +4918,8 @@ export class Engine implements RingChannel {
   /**
    * Offline news a notification (following's) or the next call (kept) had before its call-back's not-before or check-in,
    * whose call-back may call once that's come (Fable: louder, later, as a reply's is): untold, its computer still down,
-   * nothing rung or told in a call for it. `from`: when its call-back's duty is due.
+   * nothing rung or told in a call for it. `from`: when its call-back's duty is due; it's looked at then, and once the
+   * phone is free after a call (`afterCall`).
    */
   private laterCalls(now: number): { r: ReachOut; from: number }[] {
     return this.d.store.reachOuts().flatMap((r) => {
@@ -4634,7 +4955,7 @@ export class Engine implements RingChannel {
     if (keys === null) {
       for (const r of rs) {
         if (this.notifies()) await this.notifyOffline(r, at);
-        else this.d.store.attemptDelivery({ key: r.key, channel: "kept", state: "accepted", at });
+        else this.keep(r, at);
       }
       this.d.log(`engine: ${w.conversationId} may no longer call for ${rs.length} computer${rs.length === 1 ? "" : "s"} going offline; ${this.notifies() ? "a notification" : "kept for the next call"} instead`);
       return;
@@ -4649,14 +4970,14 @@ export class Engine implements RingChannel {
 
   private async notifyOffline(r: ReachOut, now: number) {
     const phone = this.alertPhone();
-    if (!phone || !this.d.store.attemptDelivery({ key: r.key, channel: "notification", state: "sending", at: now })) return;
+    if (!phone || !this.claim(r, now)) return;
     this.flying.add(`notification\n${r.key}`);
     await this.sent([r.key], phone, offlineNoteOf(r, privacyOf(this.d.store)), now);
   }
 
   /** A missed call about computers gone offline: "You missed a call", "Quartz went offline: API was running.", Call back. */
   private async missedOffline(rs: ReachOut[], now: number) {
-    rs = rs.filter((r) => this.d.store.reachOut(r.key)?.state === "untold" && !this.missedDealt(r.key));
+    rs = rs.filter((r) => this.d.store.reachOut(r.key)?.state === "untold" && !this.missedDealt(r.key, this.spentOn(r)));
     if (!rs.length) return;
     const phone = this.alertPhone();
     if (!phone || !this.d.notify) {
@@ -4740,6 +5061,41 @@ export class Engine implements RingChannel {
   private computerOf(r: ReachOut): Link | null {
     const id = r.news.offline?.threads[0]?.itemId;
     return id ? this.link(id) : null;
+  }
+
+  /** How many automations removing that computer would end: its Remove says so first, with what's scheduled there. */
+  tied(c: Pick<RemovedComputer, "prefix">): number {
+    return this.autoRules().filter((rule) => !this.autoWithout(rule, c.prefix)).length;
+  }
+
+  /**
+   * A computer was removed from the account: what was kept to tell of it goes, untold, the commands it held are over, and
+   * its going offline is dealt with, so a computer paired later under its name isn't said to be "back". Automations lose
+   * what was for it (`autoWithout`), so none starts work on that later computer: a project's place there has the same id
+   * when its folder has the same path. The threads you follow stay followed: a thread's id is its own, so they're only
+   * ever that computer's, paired again, or the same thread of an account signed in on both (v0, Lovable).
+   */
+  forget(c: RemovedComputer, now = this.clock.now()) {
+    this.removals++;
+    const its = ({ itemId, later }: News) => itemId.startsWith(c.prefix) || itemId.startsWith(`script:${c.deviceId}:`) || itemId === `computer:${c.machine}` || later?.machine === c.machine;
+    this.d.store.db.transaction(() => {
+      for (const r of this.d.store.reachOuts()) {
+        if (!its(r.news)) continue;
+        const down = r.kind === "offline" && r.back === undefined, holds = r.kind === "held" && !r.ended;
+        if (r.state !== "untold" && !down && !holds) continue;
+        this.d.store.saveReachOut({ ...r, ...(r.state === "untold" ? { state: "dropped" as const } : {}), ...(down ? { back: now } : {}), ...(holds ? { ended: { at: now, end: "elsewhere" as const } } : {}) });
+        if (down) this.d.store.attemptDelivery({ key: r.key, channel: "back", state: "refused", at: now });
+      }
+      for (const id of this.items.keys()) if (id.startsWith(c.prefix)) this.items.delete(id);
+      for (const rule of this.autoRules()) {
+        const left = this.autoWithout(rule, c.prefix);
+        if (left) this.d.store.saveRule(rule.id, left);
+        else this.end(rule.id);
+      }
+      this.d.store.set(WROTE, JSON.stringify(Object.fromEntries(Object.entries(this.wroteMap()).filter(([id]) => !id.startsWith(c.prefix)))));
+    });
+    this.d.waits.wake();
+    this.soon();
   }
 
   // --- your rules (stage 3.4; §2, Your rules; Fable's decisions for 3.4) ---
@@ -5134,7 +5490,7 @@ export class Engine implements RingChannel {
       const ex = exampleOf(l.text, projects);
       if (!ex) {
         if (!reads) {
-          lines.push({ at: l.at, kind: "rule", text: l.text, n, status: "Not read yet", reading: NOT_READ, section: "unread" });
+          lines.push({ at: l.at, kind: "rule", text: l.text, n, status: NO_READER, reading: NOT_READ, section: "unread" });
           continue;
         }
         const was = earlier.get(key);
@@ -6110,7 +6466,7 @@ export class Engine implements RingChannel {
 
   /**
    * Example 11's escalation (Fable, topic 16): one per question, due its minutes after Apple accepted its notification,
-   * while it's still asked and wasn't opened in the app. Each a question's key and when.
+   * or may have (`Delivery.acceptedAt`), while it's still asked and wasn't opened in the app. Each a question's key and when.
    */
   private escalations(): { r: ReachOut; at: number; rule: LineRule }[] {
     // Each of your escalation lines (a file may have two, with different minutes: the reviews of 3.4). One in your own
@@ -6131,7 +6487,7 @@ export class Engine implements RingChannel {
       // ringing not allowed then (the skeptic's should on the eleventh reviews: a sooner one the night line held
       // silenced example 11's).
       const each = lines.flatMap(({ rule, from, ms, day }) => {
-        const note = ds.find((d) => d.channel === "notification" && d.state === "accepted" && d.acceptedAt !== undefined && d.acceptedAt >= from);
+        const note = ds.find((d) => d.channel === "notification" && (d.state === "accepted" || d.state === "unknown") && d.acceptedAt !== undefined && d.acceptedAt >= from);
         if (!note) return [];
         const due = note.acceptedAt! + ms;
         const h = this.holdNow(due);
@@ -6215,7 +6571,14 @@ export class Engine implements RingChannel {
       // a send for later's outcome has none here (its notification, or the next call).
       const rs = this.d.store.reachOuts().filter((r) => r.state === "untold" && r.kind !== "brief" && r.kind !== "later" && (r.kind !== "offline" || r.back === undefined)
         && (r.kind === "held" ? !!this.heldOf(r) : !(r.kind === "question" && this.heldOf(r)))
-        && this.d.store.deliveries(r.key).some((d) => (d.channel === "notification" || d.channel === "kept" || d.channel === "escalated") && d.at >= s.from && d.at < s.end));
+        && this.d.store.deliveries(r.key).some((d) => {
+          // A notification from when it went (`sent`). The later of the two: an older brain's attempt leaves `sentAt` as it was.
+          const went = d.channel === "notification" ? Math.max(d.at, r.sentAt ?? 0) : d.at;
+          // One Apple refused told nobody: from its attempt too, begun before the stretch ended, or nothing would tell it.
+          // One to be tried again after the stretch still will.
+          const times = (d.state === "refused" || d.state === "gone") && !this.retryOf(r) ? [d.at, went] : [went];
+          return (d.channel === "notification" || d.channel === "kept" || d.channel === "escalated") && times.some((at) => at >= s.from && at < s.end);
+        }));
       const phone = this.alertPhone();
       if (!rs.length || !phone || !this.d.notify) {
         this.d.store.attemptDelivery({ key: s.key, channel: "notification", state: "refused", at: now });
@@ -6224,7 +6587,13 @@ export class Engine implements RingChannel {
       if (!this.d.store.attemptDelivery({ key: s.key, channel: "notification", state: "sending", at: now })) continue;
       this.flying.add(`notification\n${s.key}`);
       this.d.log(`engine: a stretch's end: ${rs.length} still unheard`);
-      await this.sent([s.key], phone, holdEndNoteOf(rs, { key: s.key, title: s.title, why: s.why, ...privacyOf(this.d.store) }), now);
+      if (!(await this.sent([s.key], phone, holdEndNoteOf(rs, { key: s.key, title: s.title, why: s.why, ...privacyOf(this.d.store) }), now))) continue;
+      // It told them, or may have: one refused for now doesn't go again on its own. One tried in another stretch too is
+      // still named at that one's end: this one may have been silent (Quiet over in the night).
+      for (const { key } of rs) {
+        const fresh = this.d.store.reachOut(key);
+        if (fresh?.again) this.d.store.saveReachOut({ ...fresh, again: undefined });
+      }
     }
   }
 
@@ -6243,8 +6612,15 @@ export class Engine implements RingChannel {
     return times.length ? Math.max(now, this.retryAt, Math.min(...times)) : null;
   }
 
-  /** Every due time as things are now, those already past included, before any backoff. */
+  /**
+   * Every due time as things are now, those already past included, before any backoff. Asked after every message and
+   * request, and each kind of time looks at the same rules, reach-outs and deliveries: they're read once for all of them.
+   */
   private times(now: number): number[] {
+    return this.d.store.asOne(() => this.timesNow(now), this.d.log);
+  }
+
+  private timesNow(now: number): number[] {
     const times: number[] = [];
     for (const r of this.d.store.reachOuts()) if (this.expires(r)) times.push(r.keepUntil + 1);
     const canRing = !!this.d.ringer?.canRing();
@@ -6253,10 +6629,16 @@ export class Engine implements RingChannel {
       // A briefing being made isn't due again until it's made (`makeAhead` looks then) or it's taken too long; one this
       // brain started before it was evicted is due at its grace, as before, to start again.
       const m = this.making.get(r.key);
-      if (m) times.push(m.at + MAKE_MS);
-      else if (!(canRing && this.ringsFor(r, now))) times.push(this.readyAt(r, inCall, now));
+      // One refused for now while it's still being made is due at its next try.
+      if (m && !this.retryOf(r)) times.push(m.at + MAKE_MS);
+      else if (!(canRing && this.ringsFor(r, now))) {
+        times.push(this.readyAt(r, inCall, now));
+        // A permission wait's words, read ahead of its minute's end (`readAhead`).
+        if (this.unread(r) && dueOf(r) - GRACE_MS > now) times.push(dueOf(r) - GRACE_MS);
+      }
     }
-    for (const { d } of this.missedDue()) times.push(d.missedAt!);
+    for (const { at } of this.missedDue()) times.push(at);
+    for (const d of this.agentRings()) if (d.missedAt !== undefined && this.unanswered(d)) times.push(d.missedAt);
     // A watched computer's offline check, and a computer back to tell (stage 3.7).
     times.push(...this.offlineTimes(now));
     // A repeating time's next occurrence (stage 3.8).
@@ -6280,8 +6662,8 @@ export class Engine implements RingChannel {
     // A handover's window ending (stage 4b), and what became of a send kept for the next call, with a call on now.
     if (this.d.later) times.push(...this.d.later.due());
     if (this.keptLater(now).length) times.push(now);
-    // A held command's call-back's not-before (`heldLater`).
-    for (const { from } of this.heldLater(now)) if (from > now) times.push(from);
+    // A held command's call-back's not-before (`heldLater`), and the phone free after a call.
+    for (const { from } of this.heldLater(now)) times.push(...[from, this.afterCall(from)].filter((t) => t > now));
     return times;
   }
 
@@ -6322,6 +6704,7 @@ export class Engine implements RingChannel {
   close() {
     this.closed = true;
     this.timer.stop();
+    if (this.offering) this.clock.clear(this.offering);
   }
 
   /** Whether any hold-back (Quiet, Focus, Car, or Night line) currently blocks non-override rings. */
@@ -6355,8 +6738,51 @@ export class Engine implements RingChannel {
     return false;
   }
 
-  /** Whether the account's phone and plan limits currently allow an agent-timed ring. */
+  /** The rings agents and scripts asked for that went out, or may have, oldest first. */
+  private agentRings(): Delivery[] {
+    return this.d.store.deliveries().filter((d) => d.channel === "ring" && d.key.startsWith("sig:") && d.state !== "refused" && d.state !== "gone");
+  }
+
+  /** An agent's ring no call-back came of, and that hasn't paused agents yet (`pauseMissedAgents`). */
+  private unanswered(d: Delivery): boolean {
+    return d.callback !== "established" && d.at > Number(this.d.store.get(AGENT_MISSES_KEY) ?? 0);
+  }
+
+  /**
+   * An agent's ring missed or declined pauses every agent's (never your own call-backs), whatever became of its news: a
+   * script that takes its question back mid-ring doesn't get to ring again. One you answered at the computer meanwhile
+   * isn't a miss. A ring long past (from before an update) pauses nothing now.
+   */
+  private pauseMissedAgents(now: number) {
+    const missed = this.agentRings().filter((d) => d.missedAt !== undefined && d.missedAt <= now && this.unanswered(d));
+    if (!missed.length) return;
+    this.d.store.set(AGENT_MISSES_KEY, String(Math.max(...missed.map((d) => d.at))));
+    if (missed.some((d) => now - d.missedAt! < 3_600_000 && this.d.store.reachOut(d.key)?.state !== "told")) pauseAgentRing(this.d.store, now);
+  }
+
+  /**
+   * The phone says an agent's ring was declined, or rang out (`POST /api/agent-ring/missed`): agents are paused now
+   * rather than at the ring's own deadline, and its missed notification comes now too. One whose question you answered at
+   * the computer meanwhile is over, and pauses nothing (`pauseMissedAgents`). False when that ring isn't out.
+   */
+  agentRingMissed(key: string, now = this.clock.now()): boolean {
+    const d = this.agentRings().find((x) => x.key === key);
+    if (!d || d.callback || !this.ringing(key, now)) return false;
+    this.d.store.updateDelivery({ ...d, missedAt: now });
+    this.d.store.set(AGENT_MISSES_KEY, String(d.at));
+    if (this.d.store.reachOut(key)?.state !== "told") pauseAgentRing(this.d.store, now);
+    this.soon();
+    return true;
+  }
+
+  /**
+   * Whether the account's phone and plan limits currently allow an agent-timed ring: one at a time, whichever computer or
+   * source asks, and no more than a few in a row (`AGENT_RING_FUSE`), whatever the daily limit.
+   */
   canAgentRing(now = this.clock.now()): boolean {
+    const rings = this.agentRings();
+    if (rings.some((d) => this.ringing(d.key, now))) return false;
+    if (rings.filter((d) => now - d.at < AGENT_RING_FUSE.inMs).length >= AGENT_RING_FUSE.rings) return false;
     const limit = this.limits().ring;
     return !!this.d.ringer?.canRing() && (limit === true || this.ringsToday(now) < limit.perDay);
   }
@@ -6522,8 +6948,12 @@ function standingOf(r: Wait["replies"][number]): Standing {
  * read now (its card made if it's behind: one classifier call, background spend inside the account's limit). Either is
  * shown only masked and naming no provider (reach.ts `askShown`).
  */
-export function questionReader(briefing: Pick<Briefing, "needsYou">, adapter: Pick<Adapter, "report">) {
-  return async (itemId: string): Promise<{ ask: string | null; choices: string[] | null }> => {
+export function questionReader(briefing: Pick<Briefing, "needsYou" | "prepare">, adapter: Pick<Adapter, "report">) {
+  return async (itemId: string, ahead = false): Promise<{ ask: string | null; choices: string[] | null }> => {
+    if (ahead) {
+      await briefing.prepare(itemId);
+      return { ask: null, choices: null };
+    }
     const rep = await adapter.report(itemId).catch(() => null);
     const own = heldAsk(rep?.question, rep?.choices);
     if (own) return { ask: own, choices: rep!.choices! };

@@ -122,7 +122,7 @@ function repliesOf(messages: Message[]): PastReply[] {
     if (m.role === "user") { prompt = m; continue; }
     const text = (m.content ?? "").trim();
     if (m.role !== "assistant" || !text || m.finishReason === null || m.finishReason === undefined) continue;
-    out.push({ runId: prompt?.id ?? null, messageId: m.id, at: m.createdAt, text: cut(text), prompt: prompt?.content ?? null });
+    out.push({ runId: prompt?.id ?? null, messageId: m.id, at: m.createdAt, text: cut(text), prompt: typeof prompt?.content === "string" ? cut(prompt.content) : null });
   }
   return out.reverse();
 }

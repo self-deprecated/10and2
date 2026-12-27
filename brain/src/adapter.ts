@@ -500,6 +500,9 @@ export type SignalAnswer = {
 export const REACH_MODES = ["off", "notify", "ask", "call"] as const;
 export type ReachAccess = (typeof REACH_MODES)[number];
 
+/** A computer taken off the account: its device id, its name as it's said, and what its threads' ids carry before their own. */
+export type RemovedComputer = { deviceId: string; machine: string; prefix: string };
+
 /** One computer's signal channel, as an adapter spanning machines exposes it to the brain. */
 export type SignalLink = {
   /** Authenticated device id (used for authorization & state keys, never display label). */
@@ -551,7 +554,9 @@ export interface Adapter {
   appOf?(itemId: string): string | null;
   /** Composite adapters identify local items for local health checks. Single adapters are local. */
   isLocal?(itemId: string): boolean;
-  connectionStatus?(): { name: string; connected: boolean; threads?: ListedThreads }[];
+  connectionStatus?(): { name: string; connected: boolean; threads?: ListedThreads; version?: string }[];
+  /** Whether a computer has a list of commands that wait for the user (Commands that wait); undefined when it can't be known now. */
+  holdsCommands?(): boolean | undefined;
   /**
    * The computer holding `itemId` and whether it's reporting (`Link`), or null when this adapter can't tell (Lattice's
    * own threads): `list()` keeps a silent computer's last view, so its threads read as they were then.
