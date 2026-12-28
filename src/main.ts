@@ -1180,7 +1180,8 @@ async function runConnector() {
     onState: (s) => record({ linked: s.linked, ...(s.linked !== state.linked ? { since: new Date().toISOString() } : {}), ...(s.linked ? { error: null } : s.error ? { error: s.error } : {}) }),
   });
   link.start();
-  if (inMacApp()) { await restoreHelpers(log); watchApp(log, () => shutdown()); }
+  await restoreHelpers(log);
+  if (inMacApp()) { await ownHooks(log); await watchApp(log, () => shutdown()); }
   schedules.start();
   log(`connector ${VERSION}: linking to ${origin}`);
   const proxy = proxyAdvice();
@@ -1354,11 +1355,19 @@ async function whoIs(origin: string, secret: string, ms: number): Promise<{ emai
 }
 
 /**
+ * `10and2 app quit`: its Quit. This Mac goes offline and nothing of 10 & 2's runs on it, so the app can be trashed with
+ * nothing left behind. With commands that wait on, Claude Code's hooks stay: they're what holds those.
+ *
  * `10and2 app [agents]`: what 10 & 2 Connect shows (mac/Sources/Connector.swift reads it), as one JSON object. `agents`
  * adds what's on this computer and the choice setup would start from, which takes seconds: each agent is asked its version.
  */
 async function appState() {
-  if (sub !== undefined && sub !== "agents") throw new Error(`${cmd("10and2 app")} takes agents, or nothing.`);
+  if (sub === "quit") {
+    await new Service().uninstall();
+    const holds = (readGuard() ?? ["?"]).length > 0;
+    return takeOutHelpers((s) => warn(s), (await helpersHere()).filter((name) => !(name === "claude" && holds)));
+  }
+  if (sub !== undefined && sub !== "agents") throw new Error(`${cmd("10and2 app")} takes agents, quit, or nothing.`);
   const raw = readPolicyFile();
   const origin = raw?.brain ? originOf(raw.brain) : managed()?.brain ?? DEFAULT_ORIGIN;
   const cred = await new Credentials().load(origin).catch(() => null);
@@ -1521,26 +1530,53 @@ async function uninstall() {
  * to start a program that's gone every 10 s, for good, and Claude Code would run a hook that isn't there. So once this
  * copy has been gone for a minute (an update replaces it within seconds), what it added goes too. The key and the
  * settings stay, and what was taken out of the agents' own settings is noted, so putting the app back connects this Mac
- * as it was (`restoreHelpers`).
+ * as it was (`restoreHelpers`). Quit first, as macOS asks before it trashes an app that's open, there's nothing left to
+ * notice it: so quitting does the same (`10and2 app quit`).
  */
-function watchApp(log: (s: string) => void, stop: () => Promise<void>) {
+async function watchApp(log: (s: string) => void, stop: () => Promise<void>) {
   const script = realpathOr(process.argv[1]!);
   const everyMs = Number(process.env.TENANDTWO_APP_WATCH_MS) || 30_000;
-  let gone = 0;
+  let gone = 0, here: string[] = [];
+  // Which are there is told by comparing them with the app's own copies, so it has to be known before the app goes.
+  const look = async () => { const names = await helpersHere(); if (existsSync(script)) here = names; };
+  await look();
   setInterval(() => {
     gone = existsSync(script) ? 0 : gone + 1;
+    if (!gone) void look();
     if (gone !== 3) return;
     log(`connector: ${MAC_APP} was removed, so this stops and no longer starts at login`);
     void (async () => {
       new Service().forget(script);
-      const removed: string[] = [];
-      for (const [name, h] of Object.entries(appHelpers())) {
-        try { if (await h.there()) { await h.remove(); removed.push(name); } } catch (e) { log(`connector: ${describe(e)}`); }
-      }
-      try { if (removed.length) writePrivate(removedFile(), JSON.stringify(removed) + "\n"); } catch (e) { log(`connector: ${describe(e)}`); }
+      await takeOutHelpers(log, here);
       await stop();
     })();
   }, everyMs).unref();
+}
+/** The `appHelpers` that are in the agents' own settings now. */
+async function helpersHere(): Promise<string[]> {
+  const names: string[] = [];
+  for (const [name, h] of Object.entries(appHelpers())) if (await Promise.resolve().then(h.there).catch(() => false)) names.push(name);
+  return names;
+}
+/** Takes `names` of what 10and2 added out of the agents' own settings, noting them for `restoreHelpers`. */
+async function takeOutHelpers(log: (s: string) => void, names: string[]) {
+  const helpers = appHelpers(), removed: string[] = [];
+  for (const name of names) {
+    try { await helpers[name]!.remove(); removed.push(name); } catch (e) { log(`connector: ${describe(e)}`); }
+  }
+  try { if (removed.length) writePrivate(removedFile(), JSON.stringify(removed) + "\n"); } catch (e) { log(`connector: ${describe(e)}`); }
+}
+/**
+ * Claude Code's hooks run the 10and2 that installed them (`hookCommand`). Taking over from npm's, or from a copy of the
+ * app under another name, they'd go on running that one, and stop working once it's removed: so they're made this one's.
+ */
+async function ownHooks(log: (s: string) => void) {
+  try {
+    const text = readFileSync(join(claudeDir(), "settings.json"), "utf8");
+    if (text.includes(realpathOr(process.argv[1]!)) || !(await hooksStatus(claudeDir())).installed) return;
+    await installHooks(claudeDir(), hookCommand(), (readGuard() ?? ["?"]).length > 0);
+    log("claude: its hooks now run this 10and2");
+  } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") log(`claude: ${describe(e)}`); }
 }
 function removedFile() { return join(stateDirectory(), "removed-with-app.json"); }
 function appHelpers(): Record<string, { there: () => Promise<boolean>; add: () => unknown; remove: () => unknown }> { return {
@@ -1551,7 +1587,7 @@ function appHelpers(): Record<string, { there: () => Promise<boolean>; add: () =
   copilot: { there: async () => ["installed", "outdated", "off"].includes(copilotExtensionStatus(copilotDir()).state), remove: () => uninstallCopilotExtension(copilotDir()), add: () => installCopilotExtension(copilotDir()) },
   cursor: { there: async () => cursorHookStatus(cursorDataDir()) !== "missing", remove: () => uninstallCursorHook(cursorDataDir()), add: () => installCursorHook(cursorDataDir()) },
 }; }
-/** The app is back: what `watchApp` took out of the agents' settings goes in again, once. */
+/** It runs again: what `takeOutHelpers` took out of the agents' settings goes in again, once. */
 async function restoreHelpers(log: (s: string) => void) {
   let removed: string[];
   if (!existsSync(removedFile())) return;

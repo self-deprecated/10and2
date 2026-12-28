@@ -1,6 +1,6 @@
 /** Session endings stay typed until they reach a log, the ledger or a public result. */
 export type EndReason =
-  | { kind: "goodbye" }
+  | { kind: "goodbye"; programAnswered?: true }
   /** Hold: hung up with the phone listening for the wake word. `handOff`: the `hold` tool, which says nothing more, so the
    * brain hangs up as soon as it has answered (a pause the phrase check heard leaves a moment to talk over it). */
   | { kind: "paused"; handOff?: true }

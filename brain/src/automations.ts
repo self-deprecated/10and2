@@ -36,7 +36,8 @@ export type ThreadEvent = "replies" | "asks" | "tests" | "fails" | "trouble";
 const EVENTS: readonly string[] = ["replies", "asks", "tests", "fails", "trouble"] satisfies ThreadEvent[];
 
 export type AutoScope = { kind: "threads"; ids: string[]; all?: boolean } | { kind: "project"; project: string } | { kind: "all" };
-export type AutoWhen = { kind: ThreadEvent } | { kind: "running_zero"; settleMs?: number } | { kind: "at"; at: number } | { kind: "every"; days: number[]; time: string };
+/** `asks`: also when the thread asks something, beside the reply it waits for (one rule, so once means once for both). */
+export type AutoWhen = { kind: ThreadEvent; asks?: true } | { kind: "running_zero"; settleMs?: number } | { kind: "at"; at: number } | { kind: "every"; days: number[]; time: string };
 export type AutoCond = { kind: "judge"; prompt: string } | { kind: "needs_you" } | { kind: "has_unread_replies"; threadId?: string } | { kind: "not_before"; at: number };
 export type AutoTail = { kind: "call"; ringThroughQuiet?: boolean } | { kind: "notify" };
 export type AutoStep = AutoTail | { kind: "send"; threadId: string; message: string } | { kind: "start"; project: string; message: string; title?: string; placeId?: string };
@@ -93,7 +94,9 @@ export function validAuto(x: unknown): x is AutoRule {
 }
 
 /** Whether a trigger is a thread's own event (a reply, a question, tests, a failure). */
-export const isEvent = (w: AutoWhen): w is { kind: ThreadEvent } => EVENTS.includes(w.kind);
+export const isEvent = (w: AutoWhen): w is { kind: ThreadEvent; asks?: true } => EVENTS.includes(w.kind);
+/** Whether a trigger fires on a thread's question, alone or beside what else it waits for. */
+export const firesOnAsks = (w: AutoWhen) => w.kind === "asks" || w.kind === "trouble" || (isEvent(w) && !!w.asks);
 /** Whether a spec acts on a thread or a project (a send or a start), so it needs the user's consent. */
 export const acts = (s: Pick<UnifiedRuleSpec, "then">) => s.then.some((t) => t.kind === "send" || t.kind === "start");
 /** A rule's Watch Lane: an action is an automation; else how it reaches you. */
@@ -136,7 +139,13 @@ export function checkSpec(x: unknown, ctx: SpecContext): { spec: UnifiedRuleSpec
   const wh = x.when;
   let when: AutoWhen;
   if (!record(wh)) return { error: "when is required" };
-  if (EVENTS.includes(wh.kind)) when = { kind: wh.kind };
+  if (EVENTS.includes(wh.kind)) {
+    if (wh.asks !== undefined && typeof wh.asks !== "boolean") return { error: "when.asks must be true or false" };
+    // Asks and trouble fire on a question already.
+    const asks = !!wh.asks && wh.kind !== "asks" && wh.kind !== "trouble";
+    if (asks && scope.kind === "threads" && scope.all) return { error: "Also when it asks can't wait for every thread." };
+    when = { kind: wh.kind, ...(asks ? { asks: true } : {}) };
+  }
   else if (wh.kind === "running_zero") {
     if (scope.kind !== "project") return { error: "Nothing running needs a project." };
     if (wh.settleMs !== undefined && !(finite(wh.settleMs) && wh.settleMs >= 30_000 && wh.settleMs <= 3_600_000)) return { error: "when.settleMs must be from 30 seconds to an hour (ms)" };
@@ -200,6 +209,7 @@ export function checkSpec(x: unknown, ctx: SpecContext): { spec: UnifiedRuleSpec
       then.push({ kind: "start", project: p, message, ...(s.title !== undefined ? { title: text(s.title, AUTO_TITLE_MAX)! } : {}), ...(s.placeId ? { placeId: s.placeId } : {}) });
     } else return { error: "a step's kind must be call, notify, send or start" };
   }
+  if (isEvent(when) && when.asks && acts({ then })) return { error: "Also when it asks can lead only to a call or a notification." };
   if (judged && acts({ then })) return { error: "An AI check can lead only to a call or a notification." };
   // Lifetime.
   const lt = x.lifetime;
@@ -273,6 +283,7 @@ export function shortLabel(s: UnifiedRuleSpec, n: Names): string {
   else if (w.kind === "running_zero") trigger = `${s.scope.kind === "project" ? s.scope.project : "All"}: 0 running`;
   else if (w.kind === "at") trigger = clockAt(w.at, n.zone);
   else trigger = `${daysSaid(w.days)} ${w.time}`;
+  if (isEvent(w) && w.asks) trigger = `Asks or ${trigger.replace(/^./, (c) => c.toLowerCase())}`;
   if (unread) trigger += " unread";
   const steps = s.then.map((t, i) => {
     if (t.kind === "call") return i === 0 ? "Call me" : "Call";
@@ -297,14 +308,16 @@ export function sentenceOf(s: UnifiedRuleSpec, n: Names): string {
   const who = scope.kind === "threads" ? threadsSaid(scope.ids, n, scope.all) : scope.kind === "project" ? `a thread in ${scope.project}` : "any thread";
   const plural = scope.kind === "threads" && scope.all && scope.ids.length > 1;
   const judge = s.and?.find((c) => c.kind === "judge") as { prompt: string } | undefined;
+  // Beside what else it waits for, said first: "When Billing asks you something or replies".
+  const asks = isEvent(w) && w.asks ? "asks you something or " : "";
   let head: string;
-  if (judge) head = `When ${who} ${judge.prompt.replace(/^(when|if)\s+/i, "").replace(/[.?!]+$/, "")} (checked by AI)`;
-  else if (s.and?.some((c) => c.kind === "needs_you")) head = `When ${who} needs you (checked by AI)`;
+  if (judge) head = `When ${who} ${asks}${judge.prompt.replace(/^(when|if)\s+/i, "").replace(/[.?!]+$/, "")} (checked by AI)`;
+  else if (s.and?.some((c) => c.kind === "needs_you")) head = `When ${who} ${asks}needs you (checked by AI)`;
   else if (isEvent(w)) {
     const verb: Record<ThreadEvent, string> = plural
       ? { replies: "have all replied", asks: "have all asked", tests: "all pass their tests", fails: "have all failed", trouble: "all fail or ask" }
       : { replies: "replies", asks: "asks you something", tests: "passes its tests", fails: "fails", trouble: "fails or asks you something" };
-    head = `When ${who} ${verb[w.kind]}`;
+    head = `When ${who} ${asks}${verb[w.kind]}`;
   } else if (w.kind === "running_zero") head = `When nothing is running in ${scope.kind === "project" ? scope.project : "any project"}`;
   else if (w.kind === "at") head = `At ${clockAt(w.at, n.zone)}`;
   else head = `${daysSaid(w.days) === "Daily" ? "Every day" : daysSaid(w.days)} at ${w.time}`;
@@ -351,6 +364,9 @@ export function nextClock(time: string, zone: string | null, now: number): numbe
 
 /** A quoted message: in double quotes, or in single ones at a word's edges (an apostrophe, "haven’t", is between letters). */
 const QUOTED = /["“”]([^"“”]{1,2000})["“”]|(?<![\p{L}\p{N}])['‘’](.{1,2000}?)['‘’](?![\p{L}\p{N}])/u;
+/** A thread replying, and one asking, as `parseRule` hears them. */
+const REPLIES = /\brepl(?:y|ies|ied)\b|\bfinish(?:es|ed)?\b|\b(?:is|are) done\b|\bresponds?\b|\bwraps up\b|\bcompletes?\b/;
+const ASKS = /\basks?\b|\bhas a question\b/;
 /** Text as `parseRule` compares it: lower case, its quote marks straight. */
 const plain = (x: string) => x.toLowerCase().replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
 
@@ -451,8 +467,8 @@ export function parseRule(said: string, ctx: ParseContext): Parsed {
     } else if (/\b(?:fails or asks|has trouble|gets stuck)\b/.test(s)) when = { kind: "trouble" };
     else if (/\btests? pass|\bpasses (?:its |the )?tests\b/.test(s)) when = { kind: "tests" };
     else if (/\bfails?\b|\bbreaks\b|\berrors?\b/.test(s)) when = { kind: "fails" };
-    else if (/\basks?\b|\bhas a question\b/.test(s)) when = { kind: "asks" };
-    else if (/\brepl(?:y|ies|ied)\b|\bfinish(?:es|ed)?\b|\b(?:is|are) done\b|\bresponds?\b|\bwraps up\b|\bcompletes?\b/.test(s)) when = { kind: "replies" };
+    else if (ASKS.test(s)) when = { kind: REPLIES.test(s) && !acts({ then: steps }) ? "replies" : "asks" };
+    else if (REPLIES.test(s)) when = { kind: "replies" };
   }
   if (!when) return { ok: false, error: "Say when: a thread replies, is ready to test, nothing is running in a project, or a time." };
   // The threads it watches: those named before the steps (a send's target alone is the scope of a time trigger).
@@ -469,6 +485,8 @@ export function parseRule(said: string, ctx: ParseContext): Parsed {
       else return { ok: false, error: "Which thread? Say its name as it shows in the app." };
     }
   }
+  // A reply waited for takes in a question too, as the app's own watches do; anything narrower only when it's said.
+  if (isEvent(when) && when.kind !== "asks" && when.kind !== "trouble" && !acts({ then: steps }) && !(scope.kind === "threads" && scope.all) && ((when.kind === "replies" && !and.length) || ASKS.test(s))) when.asks = true;
   const standing = /\b(?:every time|whenever|each time|always|every reply|keep watching)\b/.test(s) || when.kind === "every";
   const draft = { scope, when, ...(and.length ? { and } : {}), then: steps, lifetime: standing ? { kind: "standing" } : { kind: "once" }, ...(acts({ then: steps }) ? { consent: { via: "tap" } } : {}) };
   const checked = checkSpec(draft, ctx);
@@ -503,7 +521,7 @@ export function specFromSheet(body: Record<string, unknown>): Record<string, unk
   const when = typeof body.when === "string" ? body.when : "replies";
   return {
     scope: { kind: "threads", ids: ids ?? [body.id], ...(body.all === true ? { all: true } : {}) },
-    when: { kind: when },
+    when: { kind: when, ...(when === "replies" && body.all !== true ? { asks: true } : {}) },
     then: [{ kind: body.then === "notify" ? "notify" : "call" }],
     lifetime: standing ? { kind: "standing" } : { kind: "once", ...(typeof body.forMs === "number" ? { forMs: body.forMs } : {}) },
   };

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { Report } from "../adapter.ts";
 import { briefedMark, headTail, isWorkingNoReply, type Briefing, type BriefingView } from "../briefing.ts";
 import { heardIn, keyWords, mentions, mentionsThread, nameKey, tellsAbout, UTTERANCE, withGroup, withoutPlace, type Heard } from "../handles.ts";
-import { agrees, agreesToReadback, answersReadback, asksForKept, conflictsWithAction, DEFERRED_OR_CONDITIONAL, forLater, heard, keepable, KEPT, namesPlace, NOT_A_YES, notAYes, otherProjectNamed, plainKeptYes, READBACK_ALL, spokenWords, trackChange, type ConfirmLevels, type KeepReplies, type ToolResult, type UserTurn } from "../proposals.ts";
+import { agrees, agreesToReadback, answersReadback, asksForKept, conflictsWithAction, DEFERRED_OR_CONDITIONAL, forLater, heard, keepable, KEPT, namesPlace, NOT_A_YES, notAYes, otherProjectNamed, plainKeptYes, READBACK_ALL, spokenWords, trackChange, type ConfirmLevels, type KeepReplies, type ProgramAsk, type ToolResult, type UserTurn } from "../proposals.ts";
 import type { KeptReply, Proposal, ProposalTarget, Seen, Store } from "../store.ts";
 import { isNewThread, parseNewThread } from "../drafts.ts";
 import { declinesDraft, draftOffer, matchingIntro, offeredIn, onlyDefersDraft, replyTo, sameDraft, type DraftText } from "../draft-consent.ts";
@@ -339,7 +339,7 @@ export type Opening =
   | { kind: "continue" }
   | { kind: "rejoin"; news?: OpeningNews }
   /** `notified`: opened by Call back on a notification (server.ts `callBackOf`), not a wait's call-back: nothing was waited for. */
-  | { kind: "callback"; replies: CallbackReply[]; notified?: true }
+  | { kind: "callback"; replies: CallbackReply[]; notified?: true; programAsk?: ProgramAsk }
   /** Opened directly about one thread (Android Auto grid tile, or a thread page's Call button). */
   | { kind: "thread"; reply: CallbackReply; purpose?: string | null }
   /**
@@ -524,6 +524,9 @@ export function openingNote(opening: Opening, changeList: string[], name: Name =
     }
     case "callback": {
       const { replies } = opening;
+      if (opening.programAsk) {
+        return fill("opening.callback.program", { caller: opening.programAsk.handle, question: data(replies[0].report.text, 500), changes });
+      }
       const names = (mid: boolean) => replies.map((r, i) => name(r.handle, mid || i < replies.length - 1)).join(" and ");
       const each = replies.length > 1 ? fill("opening.callback.each") : "";
       // A computer gone offline (stage 3.7; Fable, topic 11), or a command a thread holds (stage 4c; Fable's nit on pass
@@ -697,6 +700,7 @@ export function backendNote(opening: Opening, name: Name = (h) => h, speaks = sp
     return fill("backend-note.reading.kept", { what: fill("opening.draft.reply", { name: name(opening.kept.handle, true) }), kept: opening.kept.keptId, size: wordsOf(opening.kept.words ?? 0) });
   }
   if (opening.kind === "callback" && opening.notified && opening.replies.some((r) => r.outcome === "offline")) return `${fill("backend-note.offline")} ${fill("backend-note.spoke-first")}`;
+  if (opening.kind === "callback" && opening.programAsk) return fill("backend-note.program", { caller: opening.programAsk.handle });
   if (opening.kind === "callback" && opening.notified) return `${fill("backend-note.notified")} ${fill("backend-note.spoke-first")}`;
   if (opening.kind === "thread") return `${fill("backend-note.thread", { name: name(opening.reply.handle, true) })} ${fill("backend-note.spoke-first")}`;
   // A new call that waits for the user (Tone only) has nothing the backend must know.
@@ -1226,6 +1230,8 @@ export class VoiceSession {
   private toolsRunning = 0;
   private readonly clock: Clock;
   private endState: EndState;
+  /** A spoken yes and the backend's confirm can both report the same receipt. Only the first may end the call. */
+  private programAnswered = false;
   /**
    * The next words start a new utterance (after a hand-off to the backend, or a tool result's continuation). The live
    * transcript doesn't space those ("Let me check.Settle Agent Reel."), so their start is marked (see `UTTERANCE`).
@@ -1298,6 +1304,7 @@ export class VoiceSession {
     newThreadDefaults?: NewThreadDefaults;
     /** What happens to the call when the user asks to be called back (the phone's setting `callBackHangUp`); absent: "hang_up". */
     callBackHangUp?: CallBackHangUp;
+    programAsk?: ProgramAsk;
     /** Where moments the user flags ("debug this") are written for review. */
     flags?: Flags;
     /**
@@ -3259,6 +3266,7 @@ export class VoiceSession {
       newThreadPrompt: this.deps.newThreadPrompt,
       newThreadDefaults: this.deps.newThreadDefaults,
       callBackHangUp: this.deps.callBackHangUp,
+      programAsk: this.deps.programAsk,
       askedToEndForCallBack: () => {
         const raw = this.userSaid || this.deps.conversations.lastUserTurn(this.ids.conversationId).text;
         return raw ? asksToEndForCallBack(this.checked(raw), this.deps.wakeWord) : false;
@@ -4557,9 +4565,18 @@ export class VoiceSession {
     this.did.push({ claim, at: this.clock.now(), ...(targets?.length ? { targets } : {}) });
   }
 
-  /** A change carried out just now: each claim it makes (claims.ts `claimsOf`), and of which threads. */
+  /** The backend, a yes heard directly and a tap all report the final proposal here. */
   private didChange(p: Proposal) {
     for (const claim of claimsOf(p)) this.didNow(claim, p.targets);
+
+    // Only the confirmed answer to the program that opened this call. A readback, a failed or uncertain send,
+    // a thread's question or a CLI question that arrived during a conversation must never close it.
+    const ask = this.deps.programAsk;
+    if (!ask || this.programAnswered || p.conversationId !== this.ids.conversationId || p.state !== "executed" ||
+        p.action !== "follow_up" || p.fields.questionId !== ask.questionId || p.targets.length !== 1 || p.targets[0].itemId !== ask.itemId) return;
+    this.programAnswered = true;
+    if (this.ended || this.endState.closing || this.endState.endRequestedAt || this.holdingYes()) return;
+    this.advance({ type: "tool_requested_end", reason: { kind: "goodbye", programAnswered: true } });
   }
 
   /** What a tool that ran did, for the claim check: a change carried out, a reply kept, a thread starred, a flag. */

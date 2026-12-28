@@ -61,7 +61,7 @@ import { keepsThroughStop, savePhoneZone, TEST_RING, TEST_RING_IN_MS, type Phone
 import type { Choices, Engine } from "./engine.ts";
 import type { Boards } from "./board.ts";
 import { armable, CARD, SHEET, SIRI_NOTES_OFF, WHENS } from "./watch-card.ts";
-import { helloNews, notWrittenLine, type ReachOut } from "./reach.ts";
+import { helloNews, notWrittenLine, quotable, type ReachOut } from "./reach.ts";
 import { agentRingDevices, type AgentRingSettings, isAgentTimedReachOut, readAgentRing, resumeAgentRing, saveAgentRing, SignalRouter, validateAgentRingPatch } from "./agent-ring.ts";
 import { headOf } from "./rules.ts";
 import { AUTO_PREFIX, checkSpec, parseRule, RULE_OPTIONS, specFromSheet, type SpecContext } from "./automations.ts";
@@ -588,6 +588,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     deliver: async (entry, wantRing) => {
       const handle = entry.signal.threadId
         ? (deps.briefing.names().get(entry.itemId) ?? entry.signal.source ?? "An agent")
+        : entry.signal.verb === "ask" && !active
+        ? quotable(masked(`${entry.signal.source ? `Script ${entry.signal.source}` : "A program"} on ${entry.machine}`))
         : (entry.signal.source ?? "A script");
       let deliveredInCall = false;
       if (active) {
@@ -752,6 +754,10 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    */
   type Reply = Extract<Opening, { kind: "callback" }>["replies"][number];
   type Untold = { at: number; replies: { itemId: string; handle: string; seen: Seen; reply: Reply }[] };
+  // Keep the original question across a reconnect before the opening has been heard.
+  function programAskOf({ itemId, handle, seen }: Pick<ReachOut["news"], "itemId" | "handle" | "seen">) {
+    return itemId.startsWith("script:") && seen.question?.startsWith("s-") ? { itemId, handle, questionId: seen.question } : undefined;
+  }
   const UNTOLD_MS = 60 * 60_000;
   const untold = deps.store.untold<Untold["replies"][number]>();
   /** The store is a record for after a restart: a failed write is logged, and the news carries on in memory. */
@@ -935,7 +941,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     if (pending) await retell(conversationId, pending);
     if (fresh(pending)) {
       if (joined) deps.log(`voice: a new conversation was started; it carries on ${conversationId}, whose call-back news is still to be told`);
-      return { conversationId, open: { kind: "callback", replies: pending!.replies.map((r) => r.reply) }, news: true };
+      const programAsk = pending!.replies.length === 1 ? programAskOf(pending!.replies[0]) : undefined;
+      return { conversationId, open: { kind: "callback", replies: pending!.replies.map((r) => r.reply), programAsk }, news: true };
     }
     if (joined && recent) {
       deps.log(`voice: a new conversation was started; it rejoins ${recent}, in use in the last ${REJOIN_MS / 60_000} minutes`);
@@ -1017,13 +1024,16 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    * into its untold news in one transaction, owned by it.
    */
   async function callBackOf(conversationId: string, news: NonNullable<Awaited<ReturnType<Engine["callBack"]>>>, accepted: number) {
+    // Keep an unrelated thread or a second ask out of this exchange. Its news stays untold.
+    const programAsk = news[0]?.key.startsWith("sig:") ? programAskOf(news[0].news) : undefined;
+    if (programAsk) news = [news[0]];
     // A hold's line told once, though its own news and a watch's that ran out on it both have it (stage 4c).
     const parts = (await Promise.all(news.map((r) => newsReplies(conversationId, r)))).flat().filter((p, i, all) => !p.reply.held || all.findIndex((q) => q.reply.held === p.reply.held) === i);
     const replies = parts.map((p) => p.reply);
     deps.log(`voice: a call-back with news (${news.length}) opens ${conversationId}`);
     return {
       conversationId,
-      open: { kind: "callback", replies, notified: true } satisfies Opening,
+      open: { kind: "callback", replies, notified: true, programAsk } satisfies Opening,
       news: true,
       created: () => {
         if (stops !== accepted) return; // stopped meanwhile
@@ -1681,6 +1691,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         liveNotices: snapshot.liveNotices,
         track: trackOf(sessionId, conversationId),
         opening: open.kind,
+        programAsk: open.kind === "callback" ? open.programAsk : undefined,
         keptAsked: open.kind === "reading" ? open.kept?.keptId : open.kind === "draft" ? open.draft.newThread?.keptId : undefined,
         recordingRef: recording ? (deps.recordingRef?.(recordingId) ?? `lattice:sessions/${recordingId}.jsonl`) : undefined,
         usage: deps.meter ? (seconds) => deps.meter!.voice(sessionId, seconds, snapshot, fast) : undefined,

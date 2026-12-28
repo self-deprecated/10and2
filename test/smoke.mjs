@@ -1,7 +1,7 @@
 // The published file runs on its own: no TypeScript, no node_modules, on whichever Node runs this script.
 // `bun run check` and `npm run check:node` run it after the build; run it under Node 22 too (`nix shell nixpkgs#nodejs_22 -c node test/smoke.mjs`).
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createServer } from "node:net";
@@ -114,6 +114,39 @@ try {
       c.kill("SIGTERM");
       setTimeout(() => c.kill("SIGKILL"), 5000).unref();
     })));
+  }
+  // As 10 & 2 Connect carries it (mac/embed-connector.sh): the app trashed while it runs, what it added to the agents goes
+  // too, though the files it would compare them with went with the app (26 December: Pi's extension stayed).
+  if (!WINDOWS) {
+    const home = join(dir, "mac"), app = join(home, "10 & 2 Connect.app"), pkg = join(app, "Contents", "Resources", "node_modules", "10and2"), root = fileURLToPath(new URL("..", import.meta.url));
+    mkdirSync(pkg, { recursive: true });
+    for (const f of ["bin", "dist", "extensions", "package.json"]) cpSync(join(root, f), join(pkg, f), { recursive: true });
+    const pi = join(home, "pi"), extension = join(pi, "extensions", "10and2.ts"), claude = join(home, "claude", "settings.json");
+    const macEnv = { ...env, HOME: home, PATH: brainEnv.PATH, XDG_CONFIG_HOME: join(home, "c"), XDG_STATE_HOME: join(home, "s"), XDG_RUNTIME_DIR: home, CLAUDE_CONFIG_DIR: join(home, "claude"), PI_CODING_AGENT_DIR: pi,
+      T3_CLI: join(dir, "no-t3"), TENANDTWO_TOKEN: "t", TENANDTWO_APP_WATCH_MS: "200" };
+    mkdirSync(join(home, "c", "10and2"), { recursive: true });
+    writeFileSync(join(home, "c", "10and2", "connector.json"), JSON.stringify({ brain: "ws://127.0.0.1:9/connector", projects: "*", actions: ["follow_up"], agents: { claude: true, pi: true, t3: false } }), { mode: 0o600 });
+    const copy = join(pkg, "bin", "10and2.js"), has = (path, text) => existsSync(path) && readFileSync(path, "utf8").includes(text);
+    for (const what of ["hooks", "pi"]) { const r = spawnSync(process.execPath, [copy, what, "install"], { env: macEnv, encoding: "utf8", timeout }); assert.equal(r.status, 0, r.stdout + r.stderr); }
+    assert.ok(existsSync(extension) && has(claude, "10 & 2 Connect.app"));
+    const run = async (until) => {
+      const child = spawn(process.execPath, [copy, "run"], { env: macEnv, stdio: ["ignore", "pipe", "pipe"] });
+      let said = "";
+      for (const s of [child.stdout, child.stderr]) s.on("data", (d) => { said += d; });
+      const ended = new Promise((r) => child.on("close", r));
+      for (let i = 0; !until(said); i++) { if (i > 300) { child.kill("SIGKILL"); throw new Error(`the app's connector: timed out\n${said}`); } await new Promise((r) => setTimeout(r, 100)); }
+      return { child, ended, said: () => said };
+    };
+    const first = await run((said) => said.includes("linking to"));
+    await new Promise((r) => setTimeout(r, 1000));
+    renameSync(app, join(home, "Trash"));
+    assert.equal(await first.ended, 0, first.said());
+    assert.ok(!existsSync(extension), `Pi's extension stayed\n${first.said()}`);
+    assert.ok(!has(claude, "run10and2"), "Claude Code's hooks stayed");
+    renameSync(join(home, "Trash"), app);
+    const second = await run(() => existsSync(extension) && has(claude, "10 & 2 Connect.app"));
+    second.child.kill("SIGTERM");
+    await second.ended;
   }
   console.log(`smoke: bin/10and2.js, dist/10and2.js and the brain run on Node ${process.versions.node}`);
 } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }

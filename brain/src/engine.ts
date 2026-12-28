@@ -86,7 +86,7 @@ import { approveNoteOf } from "./faceid.ts";
 import { OFFLINE_MS, offlineAgo, offlineAt, offlineCaller, offlineFor, offlineNote, offlineOpening, offlineSince } from "./offline.ts";
 import { ACCOUNT_THREADS, accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
 import { LATER_PREFIX, laterRules, type Later } from "./later.ts";
-import { acts, AUTO_PREFIX, AUTOS_MAX, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
+import { acts, AUTO_PREFIX, AUTOS_MAX, firesOnAsks, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
 import { DEFAULT_PROFILES } from "./config.ts";
 import type { LaunchProfile } from "./adapter.ts";
 import { laterNoteOf, laterSaid, sentBatchNoteOf } from "./later-lines.ts";
@@ -3906,7 +3906,7 @@ export class Engine implements RingChannel {
       const key = keys.get(id) ?? null;
       if (key && key !== joined.heard) {
         joined.heard = key;
-        if (when === "asks" || when === "trouble") fired.push({ item, key, kind: "question" });
+        if (firesOnAsks(rule.spec.when)) fired.push({ item, key, kind: "question" });
       }
       if (item.status === "running") {
         joined.running = true;
@@ -3952,8 +3952,9 @@ export class Engine implements RingChannel {
       if (!this.autoHolds(rule, f.item.id, now)) continue;
       rule.state.n++;
       this.autoAct(rule, f.item, f.key, f.kind, now);
-      // A once-rule fires for its first fact only (a judged one goes on until a check says yes: `autoOver`); a send or
+      // A once-rule fires for its first fact only (a judged one goes on until a check says yes, `autoOver`, or it asks); a send or
       // a start handed over is the look's only one (`pending`, watched before it fires again).
+      if (rule.spec.lifetime.kind === "once" && f.kind === "question") return this.autoOver(rule.id);
       if (rule.spec.lifetime.kind === "once" || rule.state.pending) break;
     }
     this.autoFinish(rule);
@@ -4090,7 +4091,8 @@ export class Engine implements RingChannel {
       return;
     }
     if (!item) return;
-    const judged = rule.spec.and?.find((c) => c.kind === "judge" || c.kind === "needs_you");
+    // A question is news as it is: the AI check reads a reply.
+    const judged = kind === "question" ? undefined : rule.spec.and?.find((c) => c.kind === "judge" || c.kind === "needs_you");
     if (judged && !(this.limits().judgedLines && (judged.kind === "judge" ? !!this.d.judge : !!this.d.needsYou))) {
       this.d.log(`engine: automation ${rule.id}'s AI check can't run here; ${item.id}'s reply isn't judged`);
       return;

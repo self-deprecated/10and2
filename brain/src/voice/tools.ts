@@ -14,7 +14,7 @@ import { dictatedParts, isNewThread, newThreadName, newThreadTarget } from "../d
 import type { DraftText } from "../draft-consent.ts";
 import { isUsual, keptName, USUAL } from "../thread-models.ts";
 import { requestedName, splitNames, threadCommand, watchSubject } from "../thread-command.ts";
-import { agrees, changedNames, placeOptions, spokenWords, voiceTarget, type ConfirmLevels, type KeepReplies, type Proposals, type ProposeAction, type ToolResult, type UserTurn } from "../proposals.ts";
+import { agrees, changedNames, placeOptions, spokenWords, voiceTarget, type ConfirmLevels, type KeepReplies, type ProgramAsk, type Proposals, type ProposeAction, type ToolResult, type UserTurn } from "../proposals.ts";
 import { PURPOSE_MS, startOf } from "../purposes.ts";
 import type { Proposal, Store, ThreadPurpose } from "../store.ts";
 import { ago, describe as errorText, spokenWhen } from "../util.ts";
@@ -1306,6 +1306,8 @@ export async function holdAfter(deps: ToolDeps, conversationId: string, reason: 
       return;
     }
   }
+  // Finishing a standalone question never arranges a second call about unrelated starred threads.
+  if (reason.kind === "goodbye" && reason.programAnswered) return;
   const working = await starredWorking(deps);
   if (working.length && stillWanted()) deps.waits.start(conversationId, working, { label: `${working.length} starred threads`, auto: true, via: "goodbye" });
 }
@@ -1672,6 +1674,7 @@ export async function runTool(
      * proposal replaces the open one and their yes would then find the reply gone.
      */
     awaitingDraft?: () => boolean;
+    programAsk?: ProgramAsk;
     /** Silence or a simple yes, no or deferral in response to an offer about a saved draft. */
     onlyKeptChoice?: () => boolean;
     /** What a reply Driver words for a thread does (the phone's setting): ask, kept at once, or sent on a yes. */
@@ -3177,6 +3180,7 @@ export async function runTool(
         handles,
         slot,
         shownDrafts: ctx.shownDrafts,
+        programAsk: ctx.programAsk,
         message: args.message ?? null,
         until: args.until ?? null,
         project: projectArg,

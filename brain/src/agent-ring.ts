@@ -189,7 +189,9 @@ export type RingEvalInput = {
   ringsToday: number;
 };
 
-const NOT_ALLOWED_NOTE = "Didn't ring: not allowed by Ring Me Back settings. Do not retry.";
+// The same directions for every refusal, even when no pause exists. Only the phone sees which settings apply.
+const CHECK_RING = "In Settings → Calls → Ring Me Back, look for “Resume agent ringing” and check your rules and limits.";
+const NOT_ALLOWED_NOTE = `Didn't ring. ${CHECK_RING} Do not retry.`;
 
 /**
  * Evaluates whether a CLI `--call` may ring, returning only the 4 coarse, privacy-safe reasons
@@ -226,6 +228,23 @@ export function evaluateCliRing(i: RingEvalInput): { channel: "call" | "ring" | 
     return { channel: "notification", rang: false, quiet: true, downgraded: true, reason: "outside_hours", note: "Didn't ring: outside ringing hours. Sent quietly; do not retry." };
   }
   return { channel: "ring", rang: true, note: "Ringing your phone (connects when you answer)." };
+}
+
+/** Only the final delivery knows whether a notification went out or the news stayed here. */
+function deliveryNote(sig: CliSignal, actual: DeliveryOutcome, decision: ReturnType<typeof evaluateCliRing>, watchMatched: boolean): string {
+  if (actual.rang) return "Ringing your phone (connects when you answer).";
+  if (actual.channel === "call") return "Delivered in your live 10 & 2 call.";
+  if (watchMatched) return "Recorded completion for your watch; 10 & 2 will ring or notify according to your watch settings.";
+  const kept = "Kept for your next call.";
+  if (decision.reason === "not_allowed") {
+    const where = actual.channel === "kept" ? kept : "Sent as a notification.";
+    const pending = sig.verb === "ask" ? " Still waiting for an answer." : "";
+    return `Didn't ring. ${where}${pending} ${CHECK_RING} Do not retry.`;
+  }
+  if (decision.reason === "outside_hours" && actual.channel === "kept") return `Didn't ring: outside ringing hours. ${kept} Do not retry.`;
+  if (decision.downgraded) return decision.note;
+  if (actual.channel === "notification") return actual.quiet ? "Sent quietly as a notification." : "Sent as a notification.";
+  return kept;
 }
 
 export type TrackedSignal = {
@@ -452,20 +471,6 @@ export class SignalRouter {
       // Count against daily agent cap ONLY when a ring actually succeeded (and wasn't already handled by user's Option A watch).
       if (actual.rang && !watchMatched) recordAgentRing(this.deps.store, now);
 
-      const truthfulNote = actual.rang
-        ? "Ringing your phone (connects when you answer)."
-        : watchMatched && actual.channel !== "call"
-          ? "Recorded completion for your watch; 10 & 2 will ring or notify according to your watch settings."
-          : actual.channel === "call"
-            ? "Delivered in your live 10 & 2 call."
-            : evalResult.downgraded
-              ? (actual.channel === "kept" && evalResult.reason !== "no_push"
-                  ? `${evalResult.note.replace(/\. Do not retry\.$/, "")}. Kept for your next call; do not retry.`
-                  : evalResult.note)
-              : actual.channel === "notification"
-                ? (actual.quiet ? "Sent quietly as a notification." : "Sent as a notification.")
-                : "Kept for your next call.";
-
       // Only expose `quiet` when an authorized caller was held back (`outside_hours`), never leaking quiet hours to unauthorized callers.
       const ack: SignalAck = {
         id: sig.id,
@@ -475,7 +480,7 @@ export class SignalRouter {
         rang: actual.rang,
         ...(wantsCall && !actual.rang && actual.channel !== "call" ? { downgraded: true } : {}),
         ...(wantsCall && !actual.rang && evalResult.reason ? { reason: evalResult.reason } : {}),
-        note: truthfulNote,
+        note: deliveryNote(sig, actual, evalResult, watchMatched),
       };
       const ackReceipt = await link.ackSignal(ack).catch((e): Receipt => {
         this.deps.log?.(`signals: ack_signal ${sig.id} failed (${e instanceof Error ? e.message : e})`);

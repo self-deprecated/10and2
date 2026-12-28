@@ -181,4 +181,28 @@ test("the app in the Trash: its connector takes out what it added and stops; put
   await until("the hooks never came back", () => settings().includes("10 & 2 Connect.app"), second.out);
   second.child.kill("SIGTERM");
   assert.equal(await second.ended, 0);
+
+  // Quit, then trashed: nothing's running to notice, so quitting takes them out itself. Opened again, they're back.
+  const quit = start("app", "quit");
+  assert.equal(await quit.ended, 0, quit.out());
+  assert.ok(!settings().includes("run10and2"), settings());
+  const third = start("run");
+  await until("the hooks never came back after quitting", () => settings().includes("10 & 2 Connect.app"), third.out);
+  third.child.kill("SIGTERM");
+  assert.equal(await third.ended, 0);
+
+  // Installed by another 10and2 (npm's), they run that one until this app takes over; then this one.
+  writeFileSync(join(claude, "settings.json"), settings().replaceAll(app, "/opt/npm"));
+  assert.ok(!settings().includes(app));
+  const fourth = start("run");
+  await until("the hooks still run the other 10and2", () => settings().includes(app) && !settings().includes("/opt/npm"), fourth.out);
+  fourth.child.kill("SIGTERM");
+  assert.equal(await fourth.ended, 0);
+
+  // With commands that wait on, the hook that holds them outlasts quitting.
+  const policy = join(dir, "config", "10and2", "connector.json");
+  writeFileSync(policy, JSON.stringify({ ...JSON.parse(readFileSync(policy, "utf8")), guard: ["git push*"] }), { mode: 0o600 });
+  const held = start("app", "quit");
+  assert.equal(await held.ended, 0, held.out());
+  assert.ok(settings().includes("run10and2"), "still holds commands");
 });

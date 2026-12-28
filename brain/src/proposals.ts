@@ -37,6 +37,9 @@ import { backNote, leaveReplyWalk, noteActed, settleDeckProposal } from "./modes
 import { driftOf, type MemberSnap } from "./decisions.ts";
 import { askIn, readbackIn, toldIn, type CallLanguage } from "./voice/language.ts";
 
+/** The standalone question that opened this call. Only the handle goes to the models. */
+export type ProgramAsk = { handle: string; itemId: string; questionId: string };
+
 export type ProposeAction = "follow_up" | "settle" | "unsettle" | "snooze" | "archive" | "settle_subagents" | "start_work" | "stop";
 /**
  * What a tap on the phone changes in a thread (`Proposals.tap`): a reply sent with Send is a `follow_up`. Following one
@@ -53,6 +56,7 @@ export type ProposeInput = {
   handles: string[];
   /** Rundown and focus references resolved by the brain. Their IDs never make a round trip through a title. */
   slot?: (reference: string) => string | null;
+  programAsk?: ProgramAsk;
   /** Versions known to this call, including any sent, edited or discarded since the backend saw them. */
   shownDrafts?: readonly DraftText[];
   message: string | null;
@@ -1229,6 +1233,12 @@ export class Proposals {
     if (!input.deckWalkId && (input.action === "follow_up" || input.action === "start_work")) {
       input = { ...input, shownDrafts: [...input.shownDrafts ?? [], ...this.d.store.keptReplies()] };
     }
+    // A reply to the calling program is for this exact question, never a thread or a subsequent ask by that program.
+    const caller = input.action === "follow_up" && !input.itemIds?.length ? input.programAsk : undefined;
+    const program = caller && input.handles.some((h) => sayKey(h) === sayKey(caller.handle)) ? caller : undefined;
+    if (program && (input.handles.length !== 1 || input.at || input.after)) {
+      return { error: "Answer the calling program on its own, without scheduling a message." };
+    }
     // A send or a start when another thread finishes (4-J's chains): its own readback, and the yes hands it over.
     if ((input.action === "follow_up" || input.action === "start_work") && typeof input.after === "string" && input.after.trim()) {
       return this.proposeChain(conversationId, input, tapOr, current, now);
@@ -1293,6 +1303,13 @@ export class Proposals {
       const clarify = () => ({ error: `The user said "${user}". Ask which thread they mean before changing anything.` });
       for (const h of asked) {
         let found: Named;
+        if (program) {
+          const ask = this.signalRouter?.findAsk(program.questionId);
+          if (!ask || ask.itemId !== program.itemId || ask.signal.threadId) return { error: "That question is no longer open." };
+          fields.questionId = program.questionId;
+          targets.push({ itemId: program.itemId, handle: program.handle });
+          continue;
+        }
         if (byIds) {
           // A Decision Deck's threads, by the ids it verified: never matched again by a name.
           const hit = named.find((n) => n.id === h);
@@ -1378,10 +1395,15 @@ export class Proposals {
       const listed = targets.map(said).join("; ");
       let next: string | null = null;
       if (input.action === "follow_up") {
-        const message = (input.message ?? "").trim();
+        let message = (input.message ?? "").trim();
         const bad = badMessage(message);
         if (bad) return { error: bad };
         if (!one) return { error: "Follow up one thread at a time." };
+        // --confirm uses the choice index as the shell exit status. Never return free text like "No." as success.
+        if (fields.questionId?.startsWith("s-") && this.signalRouter?.findAsk(fields.questionId)?.signal.confirm) {
+          if (!/^(yes|no)[.!]?$/i.test(message)) return { error: "This program needs a clear yes or no. Ask the user which." };
+          message = /^yes/i.test(message) ? "Yes" : "No";
+        }
         const supplied = user && !needsReadback ? command?.message : undefined;
         if (copiesDraft(input.shownDrafts ?? [], targets[0], message, supplied)) return { error: DRAFT_COPY };
         const held = holding.get(targets[0].itemId);

@@ -358,6 +358,8 @@ export function step(previous: EndState, input: EndInput, now: number, correct: 
       }
       break;
     case "tool_requested_end":
+      // A one-question call normally finishes after the receipt, unless the caller asked to stay on.
+      if (input.reason.kind === "goodbye" && input.reason.programAnswered && STAY_ON.test(correct(state.userWords))) break;
       request(input.reason);
       // "Okay, thanks" can end a call, but it isn't a goodbye: the user may yet say not to.
       state.goodbyeUnasked = input.reason.kind === "goodbye" && (state.told || !endsWithGoodbye(correct(state.userWords)));
@@ -402,13 +404,16 @@ export function step(previous: EndState, input: EndInput, now: number, correct: 
       if (state.endRequestedAt) {
         // Time for the voice model's closing line to start and play out. A hand-off prompts no closing line (the phone
         // reads or records from here; `tool_answered` hangs up first), so only what it was already saying needs to finish.
-        const from = handsOff(state.endReason) ? state.lastAssistantDelta : Math.max(state.lastAssistantDelta, state.endRequestedAt);
+        // A program's receipt can precede the backend's final response. Allow time for the voice to start after it.
+        const programAnswered = state.endReason.kind === "goodbye" && state.endReason.programAnswered;
+        const from = handsOff(state.endReason) ? state.lastAssistantDelta
+          : Math.max(state.lastAssistantDelta, state.endRequestedAt, programAnswered ? state.lastActivity : 0);
         // Hanging up to wait (or with a goodbye the user didn't say) leaves a moment more after Driver says so, for the user
         // to say not to, and never while they're speaking: their words reach the brain a second or two after they start.
         const quiet = overridable(state)
           ? now - from > 3500 && now - state.lastUserDelta > 1500
           : now - from > 2500;
-        if ((!busy && quiet) || now - state.endRequestedAt > 15_000) {
+        if ((!busy && !(programAnswered && input.answering) && quiet) || now - state.endRequestedAt > 15_000) {
           result.decision = { closeNow: state.endReason };
           break;
         }
