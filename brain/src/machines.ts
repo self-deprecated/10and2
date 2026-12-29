@@ -15,7 +15,7 @@ type Later = {
 export type Machine = {
   /** Its configured machine name, which is also how it's said: "on Quartz". */
   name: string;
-  adapter: Adapter & { readonly isLoaded?: boolean; orgRefusal?(action: Action): string | null; threadsListed?(): ListedThreads | undefined; readonly version?: string } & Partial<Later>;
+  adapter: Adapter & { readonly isLoaded?: boolean; orgRefusal?(action: Action): string | null; threadsListed?(): ListedThreads | undefined; readonly version?: string; readonly updatesItself?: true } & Partial<Later>;
   /** The brain's own machine: its ids are kept as they are, and its failures are the brain's failures. */
   local?: boolean;
   /** How it's said when it isn't its name: the brain's own machine, by its host name ("Lattice"). */
@@ -23,10 +23,10 @@ export type Machine = {
 };
 
 const SEP = "|";
-/** Which threads a computer lists and the 10and2 it runs, for the phone; nothing it hasn't said yet. */
-export const listedBy = (m: Pick<Machine, "adapter">): { threads?: ListedThreads; version?: string } => {
-  const threads = m.adapter.threadsListed?.(), { version } = m.adapter;
-  return { ...(threads ? { threads } : {}), ...(version ? { version } : {}) };
+/** Which threads a computer lists, the 10and2 it runs and whether that updates itself, for the phone; nothing it hasn't said yet. */
+export const listedBy = (m: Pick<Machine, "adapter">): { threads?: ListedThreads; version?: string; updatesItself?: true } => {
+  const threads = m.adapter.threadsListed?.(), { version, updatesItself } = m.adapter;
+  return { ...(threads ? { threads } : {}), ...(version ? { version } : {}), ...(updatesItself ? { updatesItself } : {}) };
 };
 /** Whether any computer has commands that wait: one does; none does; or undefined, when none says so and one can't be known. */
 export const anyHolds = (says: (boolean | undefined)[]): boolean | undefined =>

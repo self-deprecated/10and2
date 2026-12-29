@@ -150,6 +150,8 @@ class RpcError extends Error {
 }
 const invalid = (m: string) => new RpcError(ERR.invalidParams, m);
 
+/** Whether this 10and2 is the one in 10 & 2 Connect, run by the Node in it (mac/), which keeps itself up to date. */
+export const updatesItself = (node = process.execPath) => node.includes("/10 & 2 Connect.app/Contents/Helpers/");
 /**
  * This machine's time zone as `serverInfo.timeZone`, what the brain says times in ("yesterday at 8 AM"): an IANA name
  * ("Europe/Copenhagen", "UTC"), or null when the system's isn't one (unset, "Etc/Unknown", an offset).
@@ -415,7 +417,7 @@ export class Link {
         this.unwatch = () => { unwatch(); unheld?.(); unsig?.(); if (trailing) clearTimeout(trailing); if (wake) clearTimeout(wake); };
         this.timers.push(setInterval(() => void check(), stateMs));
         const timeZone = ianaZone(hostZone());
-        return { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: true }, resources: { subscribe: true }, ...(this.opts.signals ? { experimental: { "tenandtwo/signals": true } } : {}) }, serverInfo: { name: "10and2", version: VERSION, ...(timeZone ? { timeZone } : {}) } };
+        return { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: true }, resources: { subscribe: true }, ...(this.opts.signals ? { experimental: { "tenandtwo/signals": true } } : {}) }, serverInfo: { name: "10and2", version: VERSION, ...(timeZone ? { timeZone } : {}), ...(updatesItself() ? { updatesItself: true } : {}) } };
       }
       if (awaitingCeiling) throw invalid("Waiting for your organization’s policy.");
       if (!initialized) throw new RpcError(ERR.invalidRequest, "The session isn't initialized.");

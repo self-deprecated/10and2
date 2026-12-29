@@ -55,8 +55,9 @@ const MODES: Mode[] = ["approval-required", "auto-accept-edits", "auto", "full-a
  * `schedules`: it lists `set_schedules` (stage 4a's connector on); `rules` and `held`: its view's `rules` and
  * `schedules` (null and none from a connector without them), what sends and starts for later may do there and what it
  * holds (stage 4b). `version`: the 10and2 it runs, as `serverInfo` said it; absent from a view saved before 25 December.
+ * `updatesItself`: that 10and2 is the one in 10 & 2 Connect, which keeps itself up to date (0.18.3 on).
  */
-export type Saved = { version?: string; checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; findsDocuments?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; hasSignals?: boolean; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
+export type Saved = { version?: string; updatesItself?: true; checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; findsDocuments?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; hasSignals?: boolean; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
 /** The socket, as the host carries it. `lastSeen`: when the connector was last heard from (a frame or a ping). */
 export type Wire = { send(text: string): void; close(code: number, reason: string): void; lastSeen(): number };
 
@@ -278,6 +279,7 @@ export class RemoteAdapter implements Adapter {
       // Saved with the tool list, next.
       this.state.timeZone = validZone(init?.serverInfo?.timeZone);
       this.state.version = isVersion(init?.serverInfo?.version) ? init.serverInfo.version : undefined;
+      this.state.updatesItself = init?.serverInfo?.updatesItself === true || undefined;
       this.notify("notifications/initialized", wire);
       await this.listTools(wire);
       await this.request("resources/subscribe", { uri: WORK_URI }, wire);
@@ -481,6 +483,7 @@ export class RemoteAdapter implements Adapter {
   holdsCommands(): boolean | undefined { return this.state.holds || (this.linked() ? this.state.holds : undefined); }
   /** The 10and2 this computer ran when it last linked; undefined until it links and says. */
   get version(): string | undefined { return this.state.version; }
+  get updatesItself(): true | undefined { return this.state.updatesItself; }
   /**
    * Which threads this computer lists; undefined until it has sent any. One from before 0.17.0 doesn't say what it leaves
    * out: it lists every settled thread, so that's none, however old.

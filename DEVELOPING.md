@@ -11,6 +11,6 @@ talks to; changes are made there and arrive here as one commit per version.
 - `src/win32/build.sh --check` cross-compiles the optional Windows x64 folder helper from source with the pinned Zig and Node headers and compares it byte for byte with the shipped file. Omit `--check` to rebuild it.
 - CI (`.github/workflows/ci.yml`), on every push and pull request: `npm run check:node` on Linux, macOS and Windows with Node 22 and 24, the built package on Node 22.13, and `nix run . -- version` on Linux and macOS.
 - `src/contract.ts`: the types the connector shares with the service.
-- To publish, start from a clean checkout of a release tag. Run `npm ci` and then `npm publish`. The `prepublishOnly` script runs `check:node`.
+- To publish, start from a clean checkout of a release tag. Run `npm publish`. The `prepublishOnly` script installs what the lockfile says (`npm ci`), then runs `check:node`.
 
 Source-available, not open source: see [LICENSE](LICENSE).
