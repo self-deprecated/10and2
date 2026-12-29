@@ -7,6 +7,9 @@ const spelledOut = (s: string) => s.replace(/→|->|=>/g, " to ").replaceAll("&"
   .replace(/\b([a-z])(\+\+|#)(?![\p{L}\p{N}])/giu, (_, letter, suffix) => letter + (suffix === "#" ? " sharp" : " plus plus"))
   .replace(/[*_`#[\]]/g, "");
 
+/** "10and2" is heard as "10 and 2": a number, "and" and a number, however they're written. */
+const spacedAnd = (s: string) => s.replace(/(?<![\p{L}\p{N}])(\d+)and(\d+)(?![\p{L}\p{N}])/giu, "$1 and $2");
+
 /** A title as it's said: "Driver iOS → TestFlight (Quartz)" becomes "Driver iOS to TestFlight, Quartz". */
 export function spokenTitle(title: string): string {
   return spelledOut(title)
@@ -17,7 +20,7 @@ export function spokenTitle(title: string): string {
 }
 
 /** Keep accents, writing systems and the combining marks in a word. A spelling in decomposed Unicode is the same word. */
-export const norm = (s: string) => s.normalize("NFC").toLowerCase()
+export const norm = (s: string) => spacedAnd(s.normalize("NFC")).toLowerCase()
   // speechTokens may already have split off the last period of “a.m.” as a sentence end.
   .replace(/(?<!\p{L})([ap])\.m\.?(?=\W|$)/gu, "$1m").replace(/(\d)(am|pm)\b/g, "$1 $2")
   // Zero padding belongs to the clock. In release numbers, 1.05 and 1.5 can be different releases.

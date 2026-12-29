@@ -202,6 +202,10 @@ export class DemoAdapter implements Adapter {
     return { ok: true };
   }
 
+  /** Taken, and kept nowhere: its threads are made up. */
+  attachmentRefusal(): null { return null; }
+  async putAttachment(): Promise<void> {}
+
   async markRead(itemId: string, watermark: string): Promise<Receipt> {
     const t = this.threads.get(itemId);
     if (t && (t.item.visitedAt ?? "") < watermark) t.item.visitedAt = watermark;

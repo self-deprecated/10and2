@@ -217,6 +217,16 @@ export class Machines implements Adapter {
     return r.m.adapter.execute({ ...action, itemId: r.id }, idempotencyKey);
   }
 
+  attachmentRefusal(target: string): string | null {
+    const r = this.route(target);
+    return r.m.adapter.attachmentRefusal ? r.m.adapter.attachmentRefusal(r.id) : "This computer can't take files from 10 & 2 yet.";
+  }
+
+  async putAttachment(target: string, id: string, bytes: Uint8Array): Promise<void> {
+    const r = this.route(target);
+    await r.m.adapter.putAttachment?.(r.id, id, bytes);
+  }
+
   markRead(itemId: string, watermark: string, idempotencyKey: string): Promise<Receipt | "unsupported"> {
     const r = this.route(itemId);
     return r.m.adapter.markRead?.(r.id, watermark, idempotencyKey) ?? Promise.resolve("unsupported");

@@ -50,6 +50,9 @@ const OFF_THE_CARD =
 const SAY_COMMIT = "Say commit when you're ready.";
 const NOT_A_COMMIT = `Nothing was committed: the user hasn't said to commit. A hum ("uh-huh", "mm-hmm"), an "OK", a yes or a question isn't one. Say only "${SAY_COMMIT}" and wait.`;
 
+/** After a commit's readback: what carries it out is their yes to it, through confirm (one that needs a tap has its own `line`). */
+const CONFIRM_IT = "They've said commit already: when they agree to the readback, however they put it (\"go ahead\", \"whatever, send it\"), call confirm with this proposal_id, not deck go commit again. Call cancel only when they say no or change it.";
+
 /** Models asked at once per account (one store each), across Decisions' extraction and Thread Triage's clustering. */
 const asking = new WeakMap<object, number>();
 function bounded(account: object, m: DecisionModel | undefined): DecisionModel | undefined {
@@ -917,7 +920,7 @@ async function advance(deps: ToolDeps, ctx: Ctx, id: string, start: DecisionWalk
     const p = deps.store.proposal(c.pending.proposalId);
     const expired = !!p && p.state === "proposed" && p.expiresAt <= Date.now();
     if (p && !expired && (p.state === "proposed" || p.state === "executing")) {
-      return { waiting: true, proposal_id: p.id, readback: p.readback, instruction: "The step before is still waiting on their answer to its readback: say the readback again if they haven't heard it, and pass their yes or no on (confirm or cancel). Once they've confirmed it, call deck with go commit to carry on." };
+      return { waiting: true, proposal_id: p.id, readback: p.readback, instruction: "The step before is still waiting on their answer to its readback: if what they just said agrees to it (\"go ahead\", \"whatever, send it\"), call confirm with this proposal_id now, never asking again; if they said no or changed it, call cancel; say the readback again only if they haven't heard or answered it. Once they've confirmed it, call deck with go commit to carry on." };
     }
     if (expired) deps.store.putProposal({ ...p!, state: "cancelled", result: "Its readback went unanswered." });
     const step = c.pending.step;
@@ -1006,6 +1009,8 @@ async function advance(deps: ToolDeps, ctx: Ctx, id: string, start: DecisionWalk
           spoken.length ? `First say, word for word: ${spoken.join(" ")}` : "",
           check.skipped.length ? `First say in a few words: ${skippedText(check.skipped)}.` : "",
           typeof r.instruction === "string" ? r.instruction : "Say the readback word for word and ask.",
+          // Their answer no longer needs the word commit (29 December: "Whatever, send it." was cancelled, or read back again).
+          typeof r.line === "string" ? "" : CONFIRM_IT,
           ran.kind === "handoff" ? `This sends the handoff first; ${listed((ran.absorbIds ?? []).map(handleOf))} ${ran.absorbIds?.length === 1 ? "is" : "are"} settled only once it's sent.` : "",
           more || ran.kind === "handoff" ? `Once they've confirmed it, call deck with go commit to carry on (${plural(more + (ran.kind === "handoff" ? 1 : 0), "step")} to go).` : "",
         ].filter(Boolean).join(" "),

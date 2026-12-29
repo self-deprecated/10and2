@@ -22,6 +22,8 @@ const REQUEST_MS = 25_000;
  */
 export const WRITE_MS = 90_000;
 /** The actions that wait for `WRITE_MS`. An explicit setup read has a shorter deadline of its own. */
+/** What one `put_attachment` carries, before base64 (connector/src/protocol.ts `ATTACHMENT_PART`). */
+const ATTACHMENT_PART = 512 << 10;
 const WRITES: ReadonlySet<string> = new Set(["follow_up", "start_work"]);
 /** A link the connector hasn't pinged for this long is treated as down, so a half-open one fails at once. */
 export const STALE_MS = 75_000;
@@ -30,7 +32,8 @@ const ACTIONS: ActionKind[] = ["follow_up", "settle", "snooze", "archive", "star
 /** JSON-RPC errors that mean the connector did nothing: bad arguments, no such tool, too busy. */
 const NOTHING_DONE = new Set([-32602, -32601, -32000]);
 
-export type Connection = { prefix: string; name: string; connected: boolean; threadGroups?: GroupCapability };
+export type Connection = { prefix: string; name: string; connected: boolean; threadGroups?: GroupCapability; /** It takes files with a message (0.19.0 on). */ attaches?: true };
+const base64 = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 /** Match a row as the connector routes it, including an unprefixed default work system. */
 export function connectionFor(connections: Connection[], itemId: string): Connection | undefined {
   const colon = itemId.indexOf(":");
@@ -55,9 +58,10 @@ const MODES: Mode[] = ["approval-required", "auto-accept-edits", "auto", "full-a
  * `schedules`: it lists `set_schedules` (stage 4a's connector on); `rules` and `held`: its view's `rules` and
  * `schedules` (null and none from a connector without them), what sends and starts for later may do there and what it
  * holds (stage 4b). `version`: the 10and2 it runs, as `serverInfo` said it; absent from a view saved before 25 December.
+ * `attachments`: it lists `put_attachment`, so it can be handed files for a message (0.19.0 on); which coding apps there take them, each connection says (`attaches`).
  * `updatesItself`: that 10and2 is the one in 10 & 2 Connect, which keeps itself up to date (0.18.3 on).
  */
-export type Saved = { version?: string; updatesItself?: true; checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; findsDocuments?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; hasSignals?: boolean; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
+export type Saved = { version?: string; updatesItself?: true; checksReplies?: boolean; limitedProjects?: true; org?: string[]; rev: string | null; items: WorkItem[]; places: WirePlace[]; connections: Connection[]; refusals: Refusals; ceiling: Mode; actions: ActionKind[]; names?: boolean; firstAsks?: boolean; documents?: boolean; findsDocuments?: boolean; usage?: boolean; timeZone?: string | null; models?: boolean; catalogs?: Record<string, CodingModel[]>; icons?: Record<string, string>; asks?: boolean; schedules?: boolean; rules?: LaterRules | null; held?: Held[]; holds?: boolean; attachments?: boolean; hasSignals?: boolean; reach?: ReachAccess; signals?: CliSignal[]; signalsRev?: number; older?: Older };
 /** The socket, as the host carries it. `lastSeen`: when the connector was last heard from (a frame or a ping). */
 export type Wire = { send(text: string): void; close(code: number, reason: string): void; lastSeen(): number };
 
@@ -354,6 +358,7 @@ export class RemoteAdapter implements Adapter {
     this.state.schedules = names.includes("set_schedules");
     // Commands that wait: it holds them (its list isn't empty), and lets one run or stops it with `answer_hold`.
     this.state.holds = names.includes("answer_hold");
+    this.state.attachments = names.includes("put_attachment");
     this.state.documents = names.includes("read_document");
     this.state.findsDocuments = names.includes("find_documents");
     this.state.usage = names.includes("read_usage");
@@ -731,6 +736,28 @@ export class RemoteAdapter implements Adapter {
       if (receipt.ok && receipt.itemId && !this.state.items.some((i) => i.id === receipt.itemId) && this.wire) await this.read(this.wire).catch(() => {});
       return receipt;
     } catch (e) { return this.failed(e); }
+  }
+
+  attachmentRefusal(target: string): string | null {
+    const c = this.connectionOf(target), name = spoken(this.name);
+    if (!this.linked() || !c?.connected) return `${name} isn't connected right now, so files can't be sent there.`;
+    if (!this.state.attachments) return `Update 10 & 2 on ${name} to send files there.`;
+    return c.attaches ? null : `${this.appOf(target)} can't take files from 10 & 2 yet.`;
+  }
+
+  /** A stretch at a time, going on from what the computer says it has: one sent before, or half sent, isn't sent again. */
+  async putAttachment(target: string, id: string, bytes: Uint8Array): Promise<void> {
+    const why = this.attachmentRefusal(target);
+    if (why) throw new Error(why);
+    const size = bytes.byteLength;
+    // Every answer but the last leaves less to send; a computer that keeps losing its place is given up on.
+    for (let offset = 0, turns = 2 * Math.ceil(size / ATTACHMENT_PART) + 2; offset < size; turns--) {
+      if (!turns) throw new Error(`${spoken(this.name)} couldn't keep that file. Nothing was sent.`);
+      const data = base64(bytes.subarray(offset, offset + ATTACHMENT_PART));
+      const { have } = (await this.tool("put_attachment", { id, size, offset, data }) ?? {}) as { have?: unknown };
+      if (!Number.isInteger(have) || (have as number) < 0 || (have as number) > size) throw new Error(`${spoken(this.name)} answered with something the app doesn't understand.`);
+      offset = have as number;
+    }
   }
 
   async markRead(id: string, watermark: string, key: string): Promise<Receipt | "unsupported"> {

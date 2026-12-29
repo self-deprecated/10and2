@@ -3,7 +3,7 @@
 // Lattice" (8 November: "nix, on Lattice" could mean "nix, on Lattice and nix, on Lattice", for 100 s). A name no voice
 // can tell apart is never offered: each place here is said its own way, or, failing that, only one of them is offered.
 import type { Place } from "./adapter.ts";
-import { sayKey } from "./handles.ts";
+import { isMark, sayKey, speechTokens } from "./handles.ts";
 
 /** A place's name without its machine ("nix" of "nix, on Lattice"), and the machine part. */
 const parts = (name: string) => {
@@ -96,17 +96,48 @@ export function newThreadDefaultsOf(v: unknown): NewThreadDefaults {
   return { project: text(o.project), machine: text(o.machine), app: Object.hasOwn(APPS, String(o.app)) ? (o.app as App) : null, codingModel, codingProvider: codingModel && text(o.codingProvider) };
 }
 
+/** Any of `names`, as whole words. */
+const whole = (names: string[]) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}])`, "giu");
 /** Whether `said` names one of `names`, as whole words. */
-const names = (said: string, names: string[]) => names.some((n) => new RegExp(`(?<![\\p{L}\\p{N}])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "iu").test(said));
+const names = (said: string, names: string[]) => names.length > 0 && whole(names).test(said);
+
+/** Words that rule out the name after them ("not", "never", "except", "don't", "anywhere but", "instead of"…). */
+const NEGATORS = new Set(["not", "never", "except", "without", "nor", "neither", "dont"]);
+const NEGATOR_PAIRS = new Set(["instead of", "rather than", "don t", "anywhere but", "anything but", "everywhere but", "nowhere near"]);
+/** Words between a negator and the name it rules out ("not the Quartz one", "don't put it on Quartz"). */
+const FILLERS = new Set(["on", "in", "at", "the", "my", "a", "to", "it", "put", "use", "start", "that"]);
+/** Whether the name at `i` in `words` is ruled out by the words before it. */
+export function ruledOutAt(words: string[], i: number): boolean {
+  let at = i;
+  for (let k = 0; k < 4 && FILLERS.has(words[at - 1]); k++) at--;
+  return NEGATORS.has(words[at - 1]) || NEGATOR_PAIRS.has(`${words[at - 2]} ${words[at - 1]}`);
+}
+
+/**
+ * Whether `said` names `machine` as where to start ("on Quartz", "in Quartz"), or only rules it out ("not on Quartz").
+ * Only words of the same clause rule it out: "I said not. On Quartz" names it.
+ */
+function machineIn(said: string, machine: string): "named" | "ruledOut" | null {
+  const ruledOut = [...said.matchAll(whole([`on ${machine}`, `in ${machine}`]))].map((m) => {
+    const before = speechTokens(said.slice(0, m.index));
+    const words = before.slice(before.findLastIndex(isMark) + 1);
+    return ruledOutAt(words, words.length);
+  });
+  return !ruledOut.length ? null : ruledOut.every(Boolean) ? "ruledOut" : "named";
+}
 
 /**
  * The one of `machines` that `said` names as where to start ("… on Fenestra", "… in Fenestra", "driver, on Quartz"), as
- * given in `machines`; null for none, or more than one. Not a machine's name alone ("the lattice project"). Pure.
+ * given in `machines`; null for none, or more than one. Not a machine's name alone ("the lattice project"), nor one
+ * ruled out ("not on Quartz": 29 December, it was taken as the machine named). Pure.
  */
 export function machineSaid(said: string, machines: string[]): string | null {
-  const hit = [...new Set(machines)].filter((m) => names(said, [`on ${m}`, `in ${m}`]));
+  const hit = [...new Set(machines)].filter((m) => machineIn(said, m) === "named");
   return hit.length === 1 ? hit[0] : null;
 }
+
+/** Those of `machines` that `said` rules out as where to start ("not on Quartz", "anywhere but on Quartz"). Pure. */
+export const machinesRuledOut = (said: string, machines: string[]): string[] => [...new Set(machines)].filter((m) => machineIn(said, m) === "ruledOut");
 
 /**
  * The machines a new thread could start on: those with places, as said in their names, and any other the brain knows

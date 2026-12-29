@@ -1,6 +1,6 @@
 // The connector protocol (docs/launch/contracts.md §2): an MCP server over the WebSocket the connector opens to its
 // brain. It accepts only the voice-shaped contract: a request can't smuggle backend RPCs, paths or shell text.
-import { isQuestionId, MAX_QUESTION_ID, type Action, type ActionKind, type Report } from "./contract.ts";
+import { ATTACHMENT_BYTES, ATTACHMENTS_MAX, isQuestionId, MAX_QUESTION_ID, readAttachments, type Action, type ActionKind, type Report } from "./contract.ts";
 import { cleanChecks } from "../brain/src/receipts.ts";
 
 /** The WebSocket subprotocol; the brain refuses any other with HTTP 426. */
@@ -8,7 +8,7 @@ export const SUBPROTOCOL = "10and2.mcp.1";
 /** The MCP revision whose message shapes both ends speak. */
 export const MCP_VERSION = "2025-06-18";
 /** This connector's version, as `serverInfo.version` (kept equal to package.json's). */
-export const VERSION = "0.18.3";
+export const VERSION = "0.19.0";
 export const MAX_FRAME = 8 << 20;
 /** The keep-alive frames, outside JSON-RPC, so the brain's auto-response answers them without waking. */
 export const PING = '{"type":"ping"}';
@@ -36,10 +36,18 @@ function onlyFields(value: object, fields: string[]) {
   if (Object.keys(value).some((key) => !fields.includes(key))) throw new Error("Unknown action fields aren't supported.");
 }
 
+/** The files an action names: copied only when given, so one without them hashes in the ledger as before. */
+function attached(v: any) {
+  if (v.attachments === undefined) return {};
+  const attachments = readAttachments(v.attachments);
+  if (!attachments || v.attachments.some((f: object) => Object.keys(f).some((k) => !["id", "name", "type", "size"].includes(k)))) throw new Error("Those files can't be sent.");
+  return { attachments };
+}
+
 export function actionOf(v: any): Action {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("An action is required.");
   if (v.kind === "start_work") {
-    onlyFields(v, ["kind", "placeId", "title", "message", "profile", "model"]);
+    onlyFields(v, ["kind", "placeId", "title", "message", "profile", "model", "attachments"]);
     const p = v.profile;
     // No title: the work system names the thread from its prompt (a brain before 8 November always sends one).
     if (!text(v.placeId) || (v.title !== undefined && !text(v.title)) || !text(v.message) || !p || !text(p.name) ||
@@ -49,7 +57,7 @@ export function actionOf(v: any): Action {
     // One of the place's models, by the id this connector gave it; none, the coding app's own default. Copied only when
     // given, so a start without one hashes in the ledger exactly as before.
     if (v.model !== undefined && !(typeof v.model === "string" && v.model.length <= 200 && v.model.trim() === v.model && v.model !== "")) throw new Error("That model isn't valid.");
-    return { kind: v.kind, placeId: v.placeId, ...(v.title !== undefined ? { title: v.title } : {}), message: v.message, profile: { name: p.name, workspace: p.workspace, runtimeMode: p.runtimeMode, interactionMode: p.interactionMode }, ...(v.model !== undefined ? { model: v.model } : {}) };
+    return { kind: v.kind, placeId: v.placeId, ...(v.title !== undefined ? { title: v.title } : {}), message: v.message, profile: { name: p.name, workspace: p.workspace, runtimeMode: p.runtimeMode, interactionMode: p.interactionMode }, ...(v.model !== undefined ? { model: v.model } : {}), ...attached(v) };
   }
   if (!text(v.itemId)) throw new Error("A thread is required.");
   switch (v.kind) {
@@ -58,9 +66,9 @@ export function actionOf(v: any): Action {
       return { kind: v.kind, itemId: v.itemId };
     case "follow_up":
       // `questionId`: an answer to that question only (a tap); Local refuses it once the thread no longer asks it.
-      onlyFields(v, ["kind", "itemId", "message", "questionId"]);
+      onlyFields(v, ["kind", "itemId", "message", "questionId", "attachments"]);
       if (v.questionId !== undefined && !isQuestionId(v.questionId)) break;
-      if (text(v.message)) return { kind: v.kind, itemId: v.itemId, message: v.message, ...(v.questionId !== undefined ? { questionId: v.questionId } : {}) }; break;
+      if (text(v.message)) return { kind: v.kind, itemId: v.itemId, message: v.message, ...(v.questionId !== undefined ? { questionId: v.questionId } : {}), ...attached(v) }; break;
     case "snooze":
       onlyFields(v, ["kind", "itemId", "until"]);
       if (text(v.until) && Number.isFinite(Date.parse(v.until))) return { kind: v.kind, itemId: v.itemId, until: v.until }; break;
@@ -116,9 +124,10 @@ const READ_USAGE: Tool = {
     refresh: { type: "boolean" },
   }, ["kind"]),
 };
+const files = { type: "array", minItems: 1, maxItems: ATTACHMENTS_MAX, items: obj({ id: { ...str, pattern: "^[0-9a-f]{64}$" }, name: { ...str, maxLength: 200 }, type: { ...str, maxLength: 100 }, size: { type: "integer", minimum: 1, maximum: ATTACHMENT_BYTES } }) };
 const ACTING: Record<ActionKind, Tool> = {
   // `questionId` isn't required: a brain that sees it listed sends a tapped answer with it (brain/src/connector-client.ts).
-  follow_up: { name: "follow_up", description: "Sends the user's message to a thread or session; with questionId, only as the answer to that question while it's asked.", inputSchema: obj({ itemId: str, message: str, questionId: { ...str, maxLength: MAX_QUESTION_ID } }, ["itemId", "message"]) },
+  follow_up: { name: "follow_up", description: "Sends the user's message to a thread or session; with questionId, only as the answer to that question while it's asked.", inputSchema: obj({ itemId: str, message: str, questionId: { ...str, maxLength: MAX_QUESTION_ID }, attachments: files }, ["itemId", "message"]) },
   settle: { name: "settle", description: "Marks a thread as dealt with.", inputSchema: obj({ itemId: str }) },
   snooze: { name: "snooze", description: "Hides a thread until a time.", inputSchema: obj({ itemId: str, until: str }) },
   archive: { name: "archive", description: "Archives a thread.", inputSchema: obj({ itemId: str }) },
@@ -127,7 +136,7 @@ const ACTING: Record<ActionKind, Tool> = {
   unsettle: { name: "unsettle", description: "Brings a settled thread back.", inputSchema: obj({ itemId: str }) },
   // `title` isn't required: a brain that sees so lets the work system name the thread (brain/src/connector-client.ts).
   // `model` listed is how a brain knows it may send one (docs/launch/thread-model.md).
-  start_work: { name: "start_work", description: "Starts new work in a place, with a named launch profile, on one of the place's models if given one; named by the work system from its message unless given a title.", inputSchema: obj({ placeId: str, title: str, message: str, profile, model: { ...str, maxLength: 200 } }, ["placeId", "message", "profile"]) },
+  start_work: { name: "start_work", description: "Starts new work in a place, with a named launch profile, on one of the place's models if given one; named by the work system from its message unless given a title.", inputSchema: obj({ placeId: str, title: str, message: str, profile, model: { ...str, maxLength: 200 }, attachments: files }, ["placeId", "message", "profile"]) },
 };
 
 /**
@@ -149,6 +158,15 @@ const ANSWER_HOLD: Tool = {
   name: "answer_hold",
   description: "Lets a command this computer holds for the user run (run: true), or stops it; only for that hold's questionId while it's held. Never a message to the thread.",
   inputSchema: obj({ itemId: str, questionId: str, run: { type: "boolean" } }),
+};
+
+/** The most of a file one call carries: about 700 KB as base64, well inside a frame. */
+export const ATTACHMENT_PART = 512 << 10;
+/** Listed whatever the coding apps here take: each connection says that (`attaches`), so an older 10and2 can be told from one. */
+const PUT_ATTACHMENT: Tool = {
+  name: "put_attachment",
+  description: "Keeps a file here for a message sent after it (`attachments`), a stretch at a time from `offset`, as base64; `id` is the SHA-256 of the whole. Answers how much of it is here (`have`): go on from there. Sends nothing to a thread.",
+  inputSchema: obj({ id: { ...str, pattern: "^[0-9a-f]{64}$" }, size: { type: "integer", minimum: 1, maximum: ATTACHMENT_BYTES }, offset: { type: "integer", minimum: 0 }, data: { type: "string", maxLength: 4 * Math.ceil(ATTACHMENT_PART / 3) } }),
 };
 
 const ACK_SIGNAL: Tool = {
@@ -181,8 +199,8 @@ const ANSWER_SIGNAL: Tool = {
 /**
  * The tools this machine offers: reading always, linked documents when opted in, usage when a work system here reports
  * it, acting only as its local policy allows; `set_schedules` when it holds them; `answer_hold` when it has commands
- * that wait; `ack_signal`/`answer_signal` when CLI signals are enabled locally.
+ * that wait; `ack_signal`/`answer_signal` when CLI signals are enabled locally; `put_attachment` when files are kept here.
  */
-export function tools(allowed: readonly ActionKind[], schedules = false, holds = false, documents = false, signals = false, usage = false): Tool[] {
-  return [...READING, ...(documents ? [READ_DOCUMENT, FIND_DOCUMENTS] : []), ...(usage ? [READ_USAGE] : []), ...TOOL_ACTIONS.filter((a) => allowed.includes(a)).map((a) => ACTING[a]), ...(schedules ? [SET_SCHEDULES] : []), ...(holds ? [ANSWER_HOLD] : []), ...(signals ? [ACK_SIGNAL, ANSWER_SIGNAL] : [])];
+export function tools(allowed: readonly ActionKind[], schedules = false, holds = false, documents = false, signals = false, usage = false, attachments = false): Tool[] {
+  return [...READING, ...(documents ? [READ_DOCUMENT, FIND_DOCUMENTS] : []), ...(usage ? [READ_USAGE] : []), ...(attachments ? [PUT_ATTACHMENT] : []), ...TOOL_ACTIONS.filter((a) => allowed.includes(a)).map((a) => ACTING[a]), ...(schedules ? [SET_SCHEDULES] : []), ...(holds ? [ANSWER_HOLD] : []), ...(signals ? [ACK_SIGNAL, ANSWER_SIGNAL] : [])];
 }

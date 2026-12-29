@@ -106,7 +106,7 @@ test("Copilot CLI: list, read, its question, refuse an open session, continue a 
     if (terminal) tui.stop(); else { holder?.child.kill(); holder = null; }
     // Gone from the extension's registry and its lock, not only answering again.
     const source = new CopilotSource({ dir: env.COPILOT_HOME });
-    await until("its Copilot to be gone", () => !source.live().has(id) && !source.open(source.sessions(0, new Set()), new Set()).has(id), 30_000);
+    await until("its Copilot to be gone", () => { const found = source.sessions(0, new Set()); return !source.live(found).has(id) && !source.open(found, new Set()).has(id); }, 30_000);
     await until("the session to be closed", async () => (await adapter.check({ kind: "follow_up", itemId: id, message: "x" })) === null, 30_000);
     assert.deepEqual(await follow("closed", "Closed words CPCLOSED"), { ok: true });
     await until("the model to get it", () => mock.saw("Closed words CPCLOSED"), 60_000);

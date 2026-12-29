@@ -4,9 +4,9 @@ import { randomUUID } from "node:crypto";
 import type { Report } from "../adapter.ts";
 import { briefedMark, headTail, isWorkingNoReply, type Briefing, type BriefingView } from "../briefing.ts";
 import { heardIn, keyWords, mentions, mentionsThread, nameKey, tellsAbout, UTTERANCE, withGroup, withoutPlace, type Heard } from "../handles.ts";
-import { agrees, agreesToReadback, answersReadback, asksForKept, conflictsWithAction, DEFERRED_OR_CONDITIONAL, forLater, heard, keepable, KEPT, namesPlace, NOT_A_YES, notAYes, otherProjectNamed, plainKeptYes, READBACK_ALL, spokenWords, trackChange, type ConfirmLevels, type KeepReplies, type ProgramAsk, type ToolResult, type UserTurn } from "../proposals.ts";
+import { agrees, agreesToReadback, answersReadback, answerTo, asksAgain, asksForKept, conflictsWithAction, DEFERRED_OR_CONDITIONAL, forLater, heard, keepable, KEPT, namesPlace, NOT_A_YES, notAYes, otherProjectNamed, plainKeptYes, READBACK_ALL, spokenWords, trackChange, type ConfirmLevels, type KeepReplies, type ProgramAsk, type ToolResult, type UserTurn } from "../proposals.ts";
 import type { KeptReply, Proposal, ProposalTarget, Seen, Store } from "../store.ts";
-import { isNewThread, parseNewThread } from "../drafts.ts";
+import { dictatedParts, isNewThread, parseNewThread } from "../drafts.ts";
 import { declinesDraft, draftOffer, matchingIntro, offeredIn, onlyDefersDraft, replyTo, sameDraft, type DraftText } from "../draft-consent.ts";
 import { knownMachines, machineSaid, saysNoProject, spokenPlaces, type NewThreadDefaults } from "../places.ts";
 import type { WatchedReplies } from "../updates.ts";
@@ -53,6 +53,9 @@ export { asksOnlyToStop, asksToEndForCallBack, asksToHangUp, asksToPause, endsWi
 const CUT_WORD_MS = 3000;
 
 /** What each conversation has said, across the sessions (bursts) it spans. */
+/** The user's words this soon after the voice spoke over them are the rest of what they were saying. */
+const REST_OF_ANSWER_MS = 1000;
+
 export class Conversations {
   private readonly spokenText = new Map<string, string>();
   /** The user's turns with words in them, each with how much the assistant had said when it began. */
@@ -61,7 +64,9 @@ export class Conversations {
    * The turn under way: `at` is when it began, which is when it's dated (not when it's over). `corrected`: what in it
    * Driver said that didn't happen, and the correction (`correct`).
    */
-  private readonly buffers = new Map<string, { role: "user" | "assistant"; text: string; atSpoken: number; at: number; corrected?: { said: string; note: string }[] }>();
+  private readonly buffers = new Map<string, { role: "user" | "assistant"; text: string; atSpoken: number; at: number; lead?: string; corrected?: { said: string; note: string }[] }>();
+  /** When the user's last turn was over: a word soon after goes on from it (`UserTurn.lead`). */
+  private readonly turnOver = new Map<string, number>();
   /** The user's last turn, as it came, when it stopped in or at the end of a word: the rest may be on its way (`rejoin`). */
   private readonly cut = new Map<string, { text: string; atSpoken: number; at: number; over: number }>();
   /** The language each conversation's call is in, when it isn't English. */
@@ -90,7 +95,7 @@ export class Conversations {
     // A turn that is only a sound ("[sniff") isn't an answer: the one before it stands.
     const turns = this.userTurns.get(id) ?? [];
     const current = buf?.role === "user" && spokenWords(buf.text)
-      ? { text: this.checked(id, buf), atSpoken: buf.atSpoken, turn: turns.length } : turns.at(-1);
+      ? { text: this.checked(id, buf), atSpoken: buf.atSpoken, turn: turns.length, lead: buf.lead } : turns.at(-1);
     if (!current) return { text: "", atSpoken: 0 };
     return { ...current, previousAt: turns[(current.turn ?? 0) - 1]?.atSpoken };
   }
@@ -155,7 +160,8 @@ export class Conversations {
     const buf = this.buffers.get(id);
     if (buf && buf.role !== role) this.flush(id);
     const cur = this.buffers.get(id);
-    this.buffers.set(id, { ...cur, role, text: (cur?.text ?? "") + delta, atSpoken: cur?.atSpoken ?? this.spoken(id).length, at: cur?.at ?? this.now() });
+    const lead = !cur && role === "user" && this.now() - (this.turnOver.get(id) ?? -Infinity) < REST_OF_ANSWER_MS ? this.userTurns.get(id)?.at(-1)?.text : cur?.lead;
+    this.buffers.set(id, { ...cur, lead, role, text: (cur?.text ?? "") + delta, atSpoken: cur?.atSpoken ?? this.spoken(id).length, at: cur?.at ?? this.now() });
     if (role === "assistant") this.spokenText.set(id, this.spoken(id) + delta);
   }
   /**
@@ -166,8 +172,9 @@ export class Conversations {
     const buf = this.buffers.get(id);
     if (buf?.role === "user" && spokenWords(buf.text)) {
       const turns = this.userTurns.get(id) ?? [];
-      turns.push({ text: this.checked(id, buf), atSpoken: buf.atSpoken, turn: turns.length });
+      turns.push({ text: this.checked(id, buf), atSpoken: buf.atSpoken, turn: turns.length, ...(buf.lead ? { lead: buf.lead } : {}) });
       this.userTurns.set(id, turns);
+      this.turnOver.set(id, this.now());
       if (/[\p{L}\p{M}]$/u.test(buf.text)) this.cut.set(id, { text: buf.text, atSpoken: buf.atSpoken, at: buf.at, over: this.now() });
       else this.cut.delete(id);
     }
@@ -824,6 +831,17 @@ function keptFor(deps: Pick<ToolDeps, "briefing" | "store">, now: number): strin
   }), now);
 }
 
+/** How long after a tapped send a call is still told of it: long enough to get back in and ask where it went. */
+const TAPPED_MS = 15 * 60_000;
+
+/** What the user last sent with a tap (`TAP`: the phone's Send, CarPlay's), for a call soon after to say where it went. */
+function tappedNote(store: Store, now: number): string | null {
+  const p = store.lastTapped(now - TAPPED_MS);
+  if (!p) return null;
+  const result = `${p.state === "executed" ? "It did send. " : ""}${p.result ?? `${historyLine(p)}.`}`;
+  return fill("briefing.tapped", { when: ago(store.carriedOutAt(p.id) ?? p.createdAt, now), what: historyLine(p), result: untagged(result), words: data(dictatedParts(p.fields.message ?? "").text, 200) });
+}
+
 export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, conversationId: string, now = new Date(), opening: Opening = { kind: "resume" }): SessionConfig {
   const days = opts.recallDays ?? RECALL_DAYS;
   const recalls = days > 0;
@@ -834,16 +852,17 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   // What this drive has done so far, or for the first session of a new drive, what happened since the last; both are
   // recalled, so they keep to its window.
   const names = new Map([...namedItems(deps.briefing, true), ...namedItems(deps.briefing)].map((n) => [n.id, n.handle]));
+  const zone = zoneFor(deps, deps.briefing.allItems?.() ?? []);
   const drive = recalls
-    ? driveBlock(deps.store, conversationId, now.getTime(), deps.store.recallStart(days, now.getTime()), { items: deps.briefing.allItems(), view, names })
+    ? driveBlock(deps.store, conversationId, now.getTime(), deps.store.recallStart(days, now.getTime()), { items: deps.briefing.allItems(), view, names }, zone)
     : null;
   // Where the user is in the modes that nest (modes.ts) comes first: it scopes the rest.
-  const block = [modesNote(deps.store, now.getTime()), briefingBlock(view, recent, now, told, drive, deps.engine?.awaySaid() ?? null), rundownOf(deps).note, replyWalkOf(deps, now.getTime()).note, deckOf(deps, now.getTime()).note, skillsNote(effectiveSkills(deps.store))].filter(Boolean).join("\n");
+  const block = [modesNote(deps.store, now.getTime()), briefingBlock(view, recent, now, told, drive, deps.engine?.awaySaid() ?? null), tappedNote(deps.store, now.getTime()), rundownOf(deps).note, replyWalkOf(deps, now.getTime()).note, deckOf(deps, now.getTime()).note, skillsNote(effectiveSkills(deps.store))].filter(Boolean).join("\n");
   const history = deps.store.recentTurns(conversationId, 12);
   // What was already changed (or left pending, or kept for later) in this conversation, from the ledger, not the model:
   // dated history lines, never sentences to say (7 November: "Sent the message to …", said for a reply never sent).
   const changes = deps.store.changesIn(conversationId).filter((p) => p.state !== "cancelled" || p.result === KEPT).slice(-8)
-    .map((p) => datedLine(deps.store, p));
+    .map((p) => datedLine(deps.store, p, zone));
   // Every thread the notes name, with its project.
   const groups = new Map(namedItems(deps.briefing).map((n) => [n.handle, n.group]));
   const name: Name = (h, mid) => (groups.has(h) ? withGroup(h, groups.get(h)!, mid) : h);
@@ -885,7 +904,7 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
       type: "responses",
       responses: {
         model: opts.backendModel,
-        instructions: backendInstructions(block, now, policy.note ? backendNote(opened, name, speaks) : null, deps.adapter.actions.includes("start_work") ? launchNote(spokenPlaces(deps.adapter.places?.() ?? []), deps.profiles ?? []) : null, preload(deps.briefing, now).block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, keptFor(deps, now.getTime()), words, opts.newThreadPrompt, opts.newThreadDefaults, opts.threadNames, zoneFor(deps, deps.briefing.allItems?.() ?? []), opts.callBackHangUp, todoNote(deps.store.listTodos({ now: now.getTime() })), context, opts),
+        instructions: backendInstructions(block, now, policy.note ? backendNote(opened, name, speaks) : null, deps.adapter.actions.includes("start_work") ? launchNote(spokenPlaces(deps.adapter.places?.() ?? []), deps.profiles ?? []) : null, preload(deps.briefing, now).block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, keptFor(deps, now.getTime()), words, opts.newThreadPrompt, opts.newThreadDefaults, opts.threadNames, zone, opts.callBackHangUp, todoNote(deps.store.listTodos({ now: now.getTime() })), context, opts),
         tools: TOOLS.map((t) => ({ type: "function", strict: true, ...t })),
         // Never "required": it would loop on the answering response.
         tool_choice: "auto",
@@ -1242,6 +1261,8 @@ export class VoiceSession {
   private readonly tick: Timer;
   private ended = false;
   private closeTimer: Timer | null = null;
+  /** Waiting for the rest of a yes the voice spoke over (`endUserTurn`). */
+  private restOfYes: Timer | null = null;
   private readonly conn: LiveConn;
   private readonly ids: { sessionId: string; conversationId: string };
   /**
@@ -4265,7 +4286,13 @@ export class VoiceSession {
       this.voiceSeen = 0;
       this.corrected.clear();
     }
-    if (spokenWords(said)) void this.yesHeard(said);
+    if (spokenWords(said)) {
+      if (this.restOfYes) this.clock.clear(this.restOfYes);
+      this.restOfYes = null;
+      // Said over the voice, a yes may only have begun ("Yes", then ", but not yet"): its rest gets a moment to come.
+      if (talkedOver) this.restOfYes = this.clock.setTimeout(() => void (spokenWords(this.userSaid) || this.yesHeard(this.deps.conversations.lastUserTurn(this.ids.conversationId))), REST_OF_ANSWER_MS);
+      else void this.yesHeard(this.deps.conversations.lastUserTurn(this.ids.conversationId));
+    }
     // Only a turn with words answers it: the voice's next words end an empty one, which mustn't undo the yes.
     if (this.readbackAsk && spokenWords(said)) this.readbackAsk.yesAt = agreesToWatch(this.readbackAsk.text, said) ? this.clock.now() : 0;
     if (talkedOver && isSubstantiveSpeech(said)) this.interruptedKeptTurn = this.substantiveTurns;
@@ -4449,12 +4476,13 @@ export class VoiceSession {
    * The user's first answer to a readback (their turn began after it was proposed, at `atSpoken`): a yes or a keep marks
    * it answered, for the backend's (or the brain's, `yesHeard`) confirm or keep; anything else (`notAYes`) cancels it,
    * as the backend's `cancel` would, so its Send card goes and the call carries on as a conversation; if they still want
-   * it, it's proposed and read back again. On 14 November the voice model answered a "No" over a readback with "Okay.
-   * Not doing that." and handed nothing to the backend: the card stayed. Once answered, later turns leave it be (17
-   * October: "Do it", then "Well" while the voice model stalled). A change at "tap" waits for Send on the phone.
+   * it, it's proposed and read back again. Asking only to hear it again (`asksAgain`) answers nothing. On 14 November the
+   * voice model answered a "No" over a readback with "Okay. Not doing that." and handed nothing to the backend: the card
+   * stayed. Once answered, later turns leave it be (17 October: "Do it", then "Well" while the voice model stalled). A
+   * change at "tap" waits for Send on the phone.
    */
   private answered(said: string, atSpoken: number) {
-    if (this.ended || this.endState.closing) return;
+    if (this.ended || this.endState.closing || asksAgain(said)) return;
     const waiting = this.deps.store.openProposals(this.ids.conversationId)
       .filter((p) => p.state === "proposed" && !p.fields.answered && p.fields.confirm !== "tap" && p.createdFrom < atSpoken);
     for (const p of waiting) {
@@ -4481,11 +4509,12 @@ export class VoiceSession {
    * user tapped Send. The checks are `Proposals.confirm`'s for a spoken yes (the target named before it among them, so a
    * yes to some other question isn't one to this: FAB-API-1); one it refuses is left to the backend.
    */
-  private async yesHeard(said?: string) {
+  private async yesHeard(user?: UserTurn) {
     const waiting = this.deps.store.openProposals(this.ids.conversationId).filter((p) => p.state === "proposed" && p.fields.confirm === "yes");
     if (waiting.length !== 1 || this.ended || this.endState.closing) return;
     const p = waiting[0];
-    if (said !== undefined && !agrees(said, p.action, this.yesContext(p))) return;
+    const context = this.yesContext(p);
+    if (user && !agrees(answerTo(p, user, context), p.action, context)) return;
     // Marked first, so the backend's own confirm for this yes gets the same outcome (tools.ts).
     this.deps.store.putProposal({ ...p, fields: { ...p.fields, heardYes: true, heardYesAt: Date.now() } });
     this.toolsRunning++;
@@ -4994,6 +5023,7 @@ export class VoiceSession {
     this.clock.clear(this.tick);
     if (this.liveTimer) this.clock.clear(this.liveTimer);
     if (this.closeTimer) this.clock.clear(this.closeTimer);
+    if (this.restOfYes) this.clock.clear(this.restOfYes);
     try {
       this.correctHeld();
       this.endUserTurn();

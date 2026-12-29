@@ -6,7 +6,8 @@ import { WebSocket } from "ws";
 import { readReplyPrompt, type Older, type PastReply, type Receipt } from "./contract.ts";
 import type { Ledger } from "./ledger.ts";
 import type { Local } from "./local.ts";
-import { actionOf, CLOSE, reportOut, ERR, MAX_DOC_QUERY, MAX_FRAME, MAX_REQUESTS, MAX_TTL_MS, MCP_VERSION, PING, PING_MS, PONG, SILENCE_MS, SUBPROTOCOL, text, tools, TOOL_ACTIONS, VERSION, WORK_URI } from "./protocol.ts";
+import type { Attachments } from "./attachments.ts";
+import { actionOf, ATTACHMENT_PART, CLOSE, reportOut, ERR, MAX_DOC_QUERY, MAX_FRAME, MAX_REQUESTS, MAX_TTL_MS, MCP_VERSION, PING, PING_MS, PONG, SILENCE_MS, SUBPROTOCOL, text, tools, TOOL_ACTIONS, VERSION, WORK_URI } from "./protocol.ts";
 import { answers, linkAgent } from "./net.ts";
 import { defaultPolicyPath, ORG_REFUSAL, type PolicyCeiling } from "./policy.ts";
 import { redactOutbound, redactText } from "./redact.ts";
@@ -23,6 +24,8 @@ type Options = {
   onCeiling?: (ceiling: PolicyCeiling) => void;
   adapter: Local;
   ledger: Ledger;
+  /** Files kept here for the messages that name them. Without it, none are taken. */
+  attachments?: Attachments;
   log: (s: string) => void;
   onFatal: (code: number) => void;
   /** This computer was disconnected from 10 & 2 (its credential refused, or revoked on the link), before it stops. */
@@ -422,7 +425,7 @@ export class Link {
       if (awaitingCeiling) throw invalid("Waiting for your organization’s policy.");
       if (!initialized) throw new RpcError(ERR.invalidRequest, "The session isn't initialized.");
       switch (m.method) {
-        case "tools/list": listed = capabilities(); return { tools: tools(adapter.actions, !!this.opts.schedules, adapter.holds, adapter.documentsEnabled, signalTools(), adapter.supportsUsage) };
+        case "tools/list": listed = capabilities(); return { tools: tools(adapter.actions, !!this.opts.schedules, adapter.holds, adapter.documentsEnabled, signalTools(), adapter.supportsUsage, !!this.opts.attachments) };
         case "resources/list": return { resources: [{ uri: WORK_URI, name: "work", mimeType: "application/json", description: "This machine's threads, places and work-system health." }] };
         case "resources/subscribe": case "resources/unsubscribe":
           if (p.uri !== WORK_URI) throw invalid("There's no such resource.");
@@ -657,6 +660,14 @@ export class Link {
         const r = await a.markRead(args.id, args.watermark, keyOf());
         return r === "unsupported" ? result({ unsupported: true }, "Unsupported here.") : result(r, r.ok ? "Done." : r.error, !r.ok);
       }
+      case "put_attachment": {
+        if (!this.opts.attachments) throw new RpcError(ERR.noMethod, "There's no such tool.");
+        if (!a.actions.includes("follow_up") && !a.actions.includes("start_work")) throw invalid("10 & 2 isn't allowed to send messages on this machine.");
+        if (Object.keys(args).some((k) => !["id", "size", "offset", "data"].includes(k)) || !Number.isInteger(args.offset) || args.offset < 0 || typeof args.data !== "string"
+          || args.data.length > 4 * Math.ceil(ATTACHMENT_PART / 3) || !/^[A-Za-z0-9+/]*={0,2}$/.test(args.data)) throw invalid("A file's id, size, offset and data are required.");
+        try { return result({ have: this.opts.attachments!.put(args.id, args.size, args.offset, Buffer.from(args.data, "base64")) }, ""); }
+        catch (e) { throw invalid(describe(e)); }
+      }
       // Commands that wait: the release path, for one hold only (gate.ts). Never through the Ledger: it sends nothing to
       // the thread, and a hold lives only as long as its hook's connection.
       case "answer_hold": {
@@ -717,7 +728,14 @@ export class Link {
     const receipt: Receipt = await this.opts.ledger.execute(action, key, {
       retrySafe: a.retrySafe(action),
       // Asked last thing before dispatch; a refusal here isn't kept, so the next yes can still send it.
-      refuse: async () => { const why = await a.refusal(action, deadline); return why ? { ok: false, error: why } : null; },
+      // Its files too: with the coding app before anything is recorded, so one that can't be handed over sent nothing.
+      refuse: async () => {
+        const gone = "attachments" in action && action.attachments ? this.opts.attachments?.missing(action.attachments) : undefined;
+        const why = gone ? `This computer no longer has “${gone.name}”. Nothing was sent. Send it again.` : await a.refusal(action, deadline) ?? await a.prepare(action, key)
+          // Handing them over takes time too: never sent once the brain may have stopped waiting for it.
+          ?? ("attachments" in action && action.attachments ? await a.refusal(action, deadline) : null);
+        return why ? { ok: false, error: why } : null;
+      },
       execute: () => a.dispatch(action, key),
       leftOut: () => a.sendLeftOut(action, key),
     });

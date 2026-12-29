@@ -10,8 +10,8 @@ import { ceilingRefusal, parsePolicy } from "../src/policy.ts";
 import { named, nameCommands, WORDING } from "../src/wording.ts";
 import { FakeAdapter, item } from "./fakes.ts";
 
-const EXTENSION = "10 & 2 can't tell whether that session is open in Pi. Installing 10 & 2's Pi extension on this computer fixes that.";
-const OURS = "10 & 2 can't tell whether that session is open in Pi. Running 10and2 pi install on this computer fixes that.";
+const EXTENSION = "A Pi without 10 & 2's extension is running on this computer, and it could have that session open. Close it, or install the extension and start that Pi again.";
+const OURS = "A Pi without 10 & 2's extension is running on this computer, and it could have that session open. Close it, or run 10and2 pi install on this computer and start that Pi again.";
 
 test("each message of Switchyard's that needs a command here is still worded as it's looked for", () => {
   const dist = dirname(fileURLToPath(import.meta.resolve("@self-deprecated/switchyard")));

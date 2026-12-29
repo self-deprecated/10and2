@@ -391,6 +391,11 @@ export const briefable = (i: WorkItem) => i.parentId === null && !i.settled && !
 /** How long a thread Driver started stands in for itself while the work system's list doesn't have it. */
 const PROVISIONAL_MS = 10 * 60_000;
 
+/** What a tap that settles a thread, puts it off or brings it back changes. */
+type Move = Partial<Pick<WorkItem, "settled" | "snoozedUntil">>;
+/** How long such a tap stands while its computer's list, a moment behind, doesn't say so. */
+const MOVED_MS = 10_000;
+
 export function clutterOf(items: WorkItem[]): ClutterGroup[] {
   const byId = new Map(items.map((i) => [i.id, i]));
   const root = (i: WorkItem) => {
@@ -525,15 +530,46 @@ export class Briefing {
   /** Every listing is asked for here: `newest` is right whoever asks, and in whatever order they come back. */
   private async list(): Promise<WorkItem[]> {
     const asked = ++this.lists;
-    const items = await this.deps.adapter.list();
+    const items = this.withMoves(await this.deps.adapter.list());
     if (asked > this.newest.asked) this.newest = { asked, items };
     return items;
   }
 
-  /** The threads that wait for quiet, listed now, and a peek at any that may have replied, `UNWATCHED_MS` later. */
+  private readonly moves = new Map<string, { to: Move; at: number }>();
+
+  /** A tap just settled thread `id`, put it off or brought it back: every list has it so now, whatever its computer still says. */
+  moved(id: string, to: Move) {
+    this.moves.set(id, { to, at: Date.now() });
+    this.items = this.items.map((i) => (i.id === id ? { ...i, ...to } : i));
+  }
+
+  /** A computer's list, with the taps it doesn't have yet. */
+  private withMoves(items: WorkItem[]): WorkItem[] {
+    if (!this.moves.size) return items;
+    return items.map((i) => {
+      const move = this.moves.get(i.id);
+      if (!move) return i;
+      const { to, at } = move;
+      const agrees = (to.settled ?? i.settled) === i.settled && (to.snoozedUntil === undefined || !!to.snoozedUntil === !!i.snoozedUntil);
+      if (!agrees && Date.now() - at < MOVED_MS) return { ...i, ...to };
+      this.moves.delete(i.id);
+      return i;
+    });
+  }
+
+  /**
+   * The threads that wait for quiet, listed now, and a peek at any that may have replied, `UNWATCHED_MS` later. One settled
+   * or put off leaves now: on 29 December a thread settled with the app open came back to the top of the list as "just
+   * now", its row ahead of a briefing that still had it open. One brought back at its computer waits, as a new one does:
+   * a reply it came back with can't be recorded as heard before it's briefed.
+   */
   private async glance() {
     await this.list();
     const items = new Map(this.newest.items.map((i) => [i.id, i]));
+    this.items = this.items.map((i) => {
+      const now = items.get(i.id);
+      return now && briefable(i) && !briefable(now) ? { ...i, settled: now.settled, snoozedUntil: now.snoozedUntil } : i;
+    });
     for (const [id, s] of this.sooner) s.changed &&= this.mayHaveReplied(items.get(id), s);
     if (this.peekTimer || ![...this.sooner.values()].some((s) => s.changed)) return;
     this.peekTimer = setTimeout(() => {

@@ -434,7 +434,7 @@ test("status distinguishes the active polling interval from a change waiting for
   assert.match(run("features", "poll").stdout, /every 30 seconds \(default\)/);
 });
 
-test("uninstall removes 10and2's Copilot extension too, and turns off the experimental features it turned on", (t) => {
+test("uninstall removes 10and2's Copilot extension too, and turns off the setting it turned on", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "connector-uninstall-copilot-"));
   t.after(() => removeDir(dir));
   const env = isolated(dir);
@@ -446,7 +446,7 @@ test("uninstall removes 10and2's Copilot extension too, and turns off the experi
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Removed its Copilot extension[\s\S]*Deleted its settings and files/);
   assert.equal(existsSync(extension), false);
-  assert.equal(JSON.parse(readFileSync(join(dir, "copilot", "settings.json"), "utf8")).experimental, false);
+  assert.notEqual(JSON.parse(readFileSync(join(dir, "copilot", "settings.json"), "utf8")).enabledFeatureFlags?.EXTENSIONS, true);
   assert.doesNotMatch(run("uninstall", "--yes").stdout, /Removed/, "nothing left to remove");
 });
 

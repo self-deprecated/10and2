@@ -288,9 +288,10 @@ export type Section = "tells" | "holds" | "calls" | "unread" | "same" | "pending
 /**
  * What the brain knows that changes a line's reading: Call me back, the level's call-backs, the zone, the Focus filter;
  * `judged` (stage 3.5): the level has lines judged by AI and this brain can check them (true), the level hasn't (false),
- * or this brain has nothing to check with (null: a demo world, a test), when nothing is said of them.
+ * or this brain has nothing to check with (null: a demo world, a test), when nothing is said of them; `needsYou`, the
+ * same for turns that end waiting on you (example 1's judged half), which has its own switch (`NEEDS_YOU_SHIPS`).
  */
-export type Context = { canRing: boolean; perDay: number | null; named: boolean; zone: string | null; focusEver: boolean; judged?: boolean | null };
+export type Context = { canRing: boolean; perDay: number | null; named: boolean; zone: string | null; focusEver: boolean; judged?: boolean | null; needsYou?: boolean | null };
 
 /** Each example's fixed reading (Fable, topic 5), its times shown on a 24-hour clock. */
 export function readingOf(ex: Example): string {
@@ -341,8 +342,8 @@ const TIMED = new Set<ExampleN>([6, 7, 10]);
 export function readingNow(ex: Example, c: Context): { reading: string; status: Status } {
   const tails: string[] = [];
   // Example 1's judged half (stage 3.5; Fable, topic 5): said where the level has it, and where it hasn't.
-  if (ex.n === 1 && c.judged === true) tails.push(INPUT_JUDGED);
-  if (ex.n === 1 && c.judged === false) tails.push(INPUT_NOT_CAUGHT);
+  if (ex.n === 1 && c.needsYou === true) tails.push(INPUT_JUDGED);
+  if (ex.n === 1 && c.needsYou === false) tails.push(INPUT_NOT_CAUGHT);
   let status: Status = EXAMPLE_SECTION[ex.n] === "tell" ? "Tells you" : EXAMPLE_SECTION[ex.n] === "hold" ? "Holds back" : "Can call you";
   if (CALLS.has(ex.n)) {
     if (!c.canRing) {
@@ -370,7 +371,7 @@ export function readNow(r: Checked, c: Context): { reading: string; status: Stat
   const judged = judgedOf(r);
   if (judged === "only" && c.judged === false) return { reading: PAUSED, status: "Paused", section: "paused" };
   let reading = sentenceOf(r);
-  if (judged === "also" && c.judged === false) reading = reading.replace(INPUT_JUDGED, INPUT_NOT_CAUGHT);
+  if (judged === "also" && !c.needsYou) reading = c.needsYou === false ? reading.replace(INPUT_JUDGED, INPUT_NOT_CAUGHT) : reading.replace(` ${INPUT_JUDGED}`, "");
   const tails: string[] = [];
   const section: Section = r.does === "call" ? "calls" : r.does === "hold" ? "holds" : "tells";
   let status: Status = section === "calls" ? "Can call you" : section === "holds" ? "Holds back" : "Tells you";

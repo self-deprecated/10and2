@@ -1,7 +1,7 @@
 // Shared by Thread Triage, lists and rundowns. A thread's group field carries its project and optional computer.
 import type { WorkItem } from "./adapter.ts";
 
-export const projectKey = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+export const projectKey = (s: string) => s.toLowerCase().replaceAll("&", "and").replace(/[^\p{L}\p{N}]+/gu, "");
 /** A project's or computer's name compared exactly, its punctuation kept. */
 export const exactKey = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 
@@ -16,7 +16,8 @@ export function scopeName(said: string, names: readonly string[]): { name: strin
     all.set(key, name);
   }
   // Keep meaningful symbols even when there's only one candidate. C++ and C# must never stand in for each other.
-  const spoken = (s: string) => s.replace(/[\s_\p{Pd}]+/gu, "");
+  // "&" is said "and": "10 & 2" is the project "10and2".
+  const spoken = (s: string) => s.replaceAll("&", "and").replace(/[\s_\p{Pd}]+/gu, "");
   const key = spoken(want);
   if (!key) return null;
   const loose = [...all].filter(([k]) => spoken(k) === key).map(([, name]) => name);

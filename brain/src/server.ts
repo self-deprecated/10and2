@@ -43,7 +43,7 @@ import { CallView, type CallRecord } from "./voice/callview.ts";
 import { describe, realClock, spokenHost, type Clock, type Timer } from "./util.ts";
 import { LET_RUN, NO_LONGER as HELD_NO_LONGER, toldNo } from "./held-lines.ts";
 import { watermark } from "./callback-reports.ts";
-import { isQuestionId, MAX_QUESTION_ID, replyPromptOf, sameReplyPrompt, type Receipt, type ReplyPrompt, type Report, type WorkItem } from "./adapter.ts";
+import { ATTACHMENT_BYTES, isQuestionId, MAX_QUESTION_ID, readAttachments, replyPromptOf, sameReplyPrompt, type Attachment, type Receipt, type ReplyPrompt, type Report, type WorkItem } from "./adapter.ts";
 import { currentGroup, threadGroups } from "./thread-groups.ts";
 import { offlineFor } from "./offline.ts";
 import { passOver, passReplied, testsFirst, testsOf, type PassRun } from "./receipts.ts";
@@ -233,6 +233,10 @@ type Api = {
 
 /** A spec naming a thread that isn't one of the caller's open threads (automations.ts `checkSpec`). */
 const GONE = "That thread isn't open any more.";
+const TOO_BIG = `Files can be ${ATTACHMENT_BYTES >> 20} MB at most.`;
+const BAD_FILES = "Those files can't be sent.";
+/** Files passed on to computers at once, each held whole meanwhile: well within a Durable Object's 128 MB. */
+const PUTTING_UP_MAX = 4;
 /** Room for a dictated reply (drafts.ts `DRAFT_MAX`) alongside the SDP offer. */
 const MAX_BODY = 128 * 1024;
 /** Already delivered notifications can have the full item ID, ":q:" and the original question ID. */
@@ -329,6 +333,23 @@ export function choicesOf(body: any): Choices | string {
     c.forMs = body.forMs;
   }
   return c;
+}
+
+/** A request's body, read no further than `most` bytes: null when there's more, whatever its headers say. */
+async function readBytes(req: Request, most: number): Promise<Uint8Array | null> {
+  if (Number(req.headers.get("content-length") ?? 0) > most) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = req.body?.getReader();
+  for (let next = await reader?.read(); next && !next.done; next = await reader!.read()) {
+    size += next.value.byteLength;
+    if (size > most) { await reader!.cancel().catch(() => {}); return null; }
+    chunks.push(next.value);
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) { bytes.set(c, at); at += c.byteLength; }
+  return bytes;
 }
 
 async function readJson(req: Request): Promise<any> {
@@ -527,7 +548,7 @@ const styleOf = (body: any, style: unknown, fastAllowed: boolean): ReadingStyle 
  * One world's API: the real brain's, or a demo world's. `own`: the user's own store, for what's theirs in a demo world
  * too (how long a question may wait before it's stale, `GET /api/account`).
  */
-function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pick<Store, "get"> & Partial<Pick<Store, "set">> = deps.store): Api {
+function api(cfg: Config, deps: ServerDeps, creates: { count: number; /** Files on their way through, of both worlds. */ puttingUp: number }, own: Pick<Store, "get"> & Partial<Pick<Store, "set">> = deps.store): Api {
   const updates = new WatchedReplies(deps);
   const brainRev = deps.brainRev ?? "dev";
   /** Fast mode may be used now: the account's level (`ServerDeps.fastMode`), and never in a demo world. */
@@ -1982,7 +2003,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     return "Your computer can't do that yet. Update 10 & 2 on it, then try again.";
   }
 
-  async function tapped(body: any, action: TapAction, fields: { until?: string; message?: string; keptId?: string; keptIds?: string[]; draftId?: string; questionId?: string; replyPrompt?: ReplyPrompt; questionKey?: string; afterReply?: string; guard?: Record<string, MemberSnap>; todoId?: string } = {}): Promise<Response> {
+  async function tapped(body: any, action: TapAction, fields: { until?: string; message?: string; keptId?: string; keptIds?: string[]; draftId?: string; questionId?: string; replyPrompt?: ReplyPrompt; questionKey?: string; afterReply?: string; guard?: Record<string, MemberSnap>; todoId?: string; attachments?: Attachment[] } = {}): Promise<Response> {
     // From a notification: an answer to its question, or a write after its reply (a quick reply or Reply…, Fable's 4-K).
     // A kept answer to a question (a Decision Deck's, sent from Drafts) is bound to it, but isn't from a notification.
     const noted = !!((fields.questionId && !fields.keptId && !fields.keptIds?.length) || fields.afterReply);
@@ -1994,7 +2015,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     if (noted && fields.questionId && typeof body.id === "string") deps.engine?.tapping(body.id, fields.questionId);
     const again = earlierTap(body, (p) => p.action === action && p.targets[0]?.itemId === body.id && p.fields.until === fields.until && p.fields.message === fields.message && p.fields.questionId === fields.questionId
       && p.fields.questionKey === fields.questionKey && (fields.questionKey && fields.replyPrompt === undefined || sameReplyPrompt(p.fields.replyPrompt, fields.replyPrompt))
-      && p.fields.afterReply === fields.afterReply, answer);
+      && p.fields.afterReply === fields.afterReply && sameFiles(p, fields.attachments), answer);
     if (again) return again;
     // Answering from a notification is Road Trip's and up (docs/launch/engine.md §8, §12 5): a button left on an old
     // notification after a downgrade is refused, with no level named; the app answers it on every level.
@@ -2049,6 +2070,8 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     if (action === "stop" && !says.some((x) => x === "running" || x === "waiting")) return send(409, { error: `${thread.handle} isn't running right now.` });
     const error = tapRefusal(thread.id, action);
     if (error) return send(409, { error, ...(fields.questionId ? { note: error, named: false } : {}) });
+    const cannot = fields.attachments && attachmentRefusal(thread.id);
+    if (cannot) return send(409, { error: cannot });
     // A suggested answer is an editable tap. Also bind any actual prompt so the connector can recheck it.
     if (fields.questionKey && fields.replyPrompt === undefined) fields.replyPrompt = replyPromptOf(thread.item);
     // How it was agreed to, kept with a send (the Timeline's "how each send was approved").
@@ -2062,6 +2085,11 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     const sentAt = Date.now();
     const p = await deps.proposals.tap(action, { itemId: thread.id, handle: thread.handle, group: thread.group }, { ...fields, ...how }, body.requestId);
     deps.log(`tap ${p.id} ${action} ${thread.id} → ${p.state}`);
+    // The phone reads its list again as soon as this answers.
+    if (p.state === "executed") {
+      if (action === "settle" || action === "unsettle") deps.briefing.moved(thread.id, { settled: action === "settle" });
+      else if (action === "snooze" || action === "unsnooze") deps.briefing.moved(thread.id, { snoozedUntil: fields.until ?? null });
+    }
     if (deps.analytics) trackChange(deps.analytics.track, p, tapVia(body.via, !!fields.keptId), body.dictated === true);
     // Walkie-Talkie (`loop` archetype): arm the wait BEFORE returning so fast replies aren't missed. Only on a clean send.
     let watched = false;
@@ -2135,9 +2163,9 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   /** A notification's button tapped on a level that doesn't answer from one: nothing sent, the line naming no level. */
   const notFromNote = () => send(403, { error: NOT_FROM_NOTE, code: "forbidden", note: NOT_FROM_NOTE, named: false });
 
-  /** A tap's answer: what became of it, a sentence for the phone when it didn't go through. */
+  /** A tap's answer: what became of it, a sentence for the phone when it didn't go through. `threadId`: the thread a start made. */
   const tapAnswer = (p: Proposal, more: object = {}) =>
-    p.state === "executed" ? send(200, { ok: true, state: p.state, result: p.result, ...more }) : send(p.state === "unknown" ? 502 : 409, { error: p.result ?? "Nothing was changed.", ...more });
+    p.state === "executed" ? send(200, { ok: true, state: p.state, result: p.result, ...(p.action === "start_work" && p.fields.itemId ? { threadId: p.fields.itemId } : {}), ...more }) : send(p.state === "unknown" ? 502 : 409, { error: p.result ?? "Nothing was changed.", ...more });
 
   /**
    * A tap on one of a question's options (a notification's button): the tap's answer, with `note`, the line the phone
@@ -2357,12 +2385,14 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
    */
   async function sendKept(body: any, sent?: () => void): Promise<Response> {
     if (typeof body.keptId !== "string") return send(400, { error: "keptId is required" });
+    const files = attachmentsOf(body);
+    if (files === null) return send(400, { error: BAD_FILES });
     if (body.requestId === undefined) return send(400, { error: "requestId is required" });
     const text = typeof body.text === "string" ? body.text.trim() : undefined;
     if (body.text !== undefined && !text) return send(400, { error: "Write a reply first." });
     if (text && text.length > DRAFT_MAX) return send(400, { error: "That reply is too long to send in one go." });
     const again = earlierTap(body, (p) => {
-      if (p.fields.keptId !== body.keptId || (body.questionKey !== undefined && body.questionKey !== p.fields.questionKey)
+      if (p.fields.keptId !== body.keptId || !sameFiles(p, files) || (body.questionKey !== undefined && body.questionKey !== p.fields.questionKey)
         || (text !== undefined && tappedWords(p.fields.message ?? "") !== text)) return false;
       // Send all can omit the thread, and an older phone may have lost the project it picked. A destination it
       // does give must agree with the first send, even after the kept row itself is gone.
@@ -2383,7 +2413,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       return send(404, { error: "That reply isn't kept any more: it was sent or discarded." });
     }
     if (body.questionKey !== undefined && body.questionKey !== kept.questionKey) return send(409, { error: "That draft answers a different question. Check the thread before replying." });
-    if (kept.questionId && ((text !== undefined && text !== kept.text) || body.quote)) return send(409, { error: FIXED_CHOICE });
+    if (kept.questionId && ((text !== undefined && text !== kept.text) || body.quote || files)) return send(409, { error: FIXED_CHOICE });
     if ((body.id !== undefined && body.id !== kept.threadId) || (body.placeId != null && !isNewThread(kept.threadId))) {
       return send(400, { error: "That kept reply is for another thread." });
     }
@@ -2398,7 +2428,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
       // Bound as it was kept: a deep audit starts read-only, and a deck's answer goes only to its question, its thread unmoved.
       const res = isNewThread(kept.threadId) ? await tappedStart(body, kept.threadId, message, kept.id, kept.audit)
         : await tapped({ ...body, id: kept.threadId }, "follow_up", {
-          message, keptId: kept.id, ...(kept.draftId ? { draftId: kept.draftId } : {}),
+          message, keptId: kept.id, ...(kept.draftId ? { draftId: kept.draftId } : {}), ...(files ? { attachments: files } : {}),
           replyPrompt: kept.replyPrompt, questionKey: kept.questionKey,
           ...(kept.questionId ? { questionId: kept.questionId } : {}), ...(kept.guard ? { guard: { [kept.threadId]: kept.guard } } : {}),
         });
@@ -2424,12 +2454,15 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     if (!given?.length || given.length > REPLY_PARTS_MAX) return send(400, { error: `parts must list 1 to ${REPLY_PARTS_MAX} replies` });
     if (body.requestId === undefined) return send(400, { error: "requestId is required" });
     if (typeof body.id !== "string" || isNewThread(body.id)) return send(400, { error: "parts are replies to an open thread" });
+    // Phones send a draft with files on its own.
+    if (body.attachments !== undefined) return send(400, { error: BAD_FILES });
     const parts: { text: string; quote: string | null }[] = [];
     const keptIds: string[] = [];
     const keys = new Set<string>();
     const mixed = () => send(409, { error: "Those drafts were written for different questions. Check the thread before replying." });
     for (const one of given as any[]) {
       if (one?.questionId !== undefined || one?.answerText !== undefined) return send(400, { error: "Send an answer to a question on its own." });
+      if (one?.attachments !== undefined) return send(400, { error: BAD_FILES });
       if (one?.questionKey !== undefined) {
         if (!isQuestionKey(one.questionKey)) return send(400, { error: "Invalid questionKey." });
         keys.add(one.questionKey);
@@ -2448,7 +2481,7 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     // The same words to the same thread, carrying the same kept replies: a kept reply's first line is on the message
     // that went, and gone with the reply. Other kept replies with the same words are another send (409), never dropped.
     const sameKept = (p: Proposal) => JSON.stringify([...(p.fields.keptIds ?? [])].sort()) === JSON.stringify([...keptIds].sort());
-    const again = earlierTap(body, (p) => p.action === "follow_up" && p.targets[0]?.itemId === body.id && tappedWords(p.fields.message ?? "") === tappedWords(message) && sameKept(p)
+    const again = earlierTap(body, (p) => p.action === "follow_up" && p.targets[0]?.itemId === body.id && tappedWords(p.fields.message ?? "") === tappedWords(message) && sameKept(p) && sameFiles(p, undefined)
       && (keys.size ? keys.has(p.fields.questionKey ?? "") : !p.fields.questionKey || keptIds.length > 0));
     if (again) {
       const answer = await again;
@@ -2504,6 +2537,50 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
     }
   }
 
+  /** A send's files (docs/launch/attachments.md): none given, undefined; ones that can't be used, null. */
+  const attachmentsOf = (body: any) => body.attachments === undefined ? undefined : readAttachments(body.attachments);
+  /** The same tap again carries the same files. */
+  const sameFiles = (p: Proposal, files: Attachment[] | undefined) => JSON.stringify(p.fields.attachments ?? []) === JSON.stringify(files ?? []);
+  function attachmentRefusal(target: string): string | null {
+    try { return deps.adapter.attachmentRefusal ? deps.adapter.attachmentRefusal(target) : "Your computer can't take files from 10 & 2 yet."; }
+    catch { return "That computer isn't connected any more, so files can't be sent there."; }
+  }
+
+  /** Goes on with the open thread or place `to` names (or a `new:` target's place), when a message to it can carry files now. */
+  async function attachmentTo(url: URL, go: (target: string) => Promise<Response>): Promise<Response> {
+    const to = url.searchParams.get("to") ?? "";
+    const target = isNewThread(to) ? parseNewThread(to)?.placeId : to;
+    const isPlace = (deps.adapter.places?.() ?? []).some((p) => p.id === target);
+    if (!target || (!isPlace && !namedItems(deps.briefing).some((n) => n.id === target))) return send(404, { error: "That thread or project isn't there any more." });
+    const held = !isPlace && deps.briefing.allItems().find((i) => i.id === target)?.gate;
+    const why = tapRefusal(target, isPlace ? "start_work" : "follow_up") ?? attachmentRefusal(target)
+      ?? (held ? "That thread is holding a command for you. Answer it first: files can't go with your answer." : null);
+    return why ? send(409, { error: why }) : go(target);
+  }
+
+  /**
+   * One file for a message about to be sent (`PUT /api/attachments/<id>?to=…`): its bytes go straight to the computer
+   * holding `to` (an open thread, a place, or a `new:` target with one) and are kept by its connector, never here. The
+   * message then names it. The same file again is taken again at once, so a send tried again sends it again.
+   */
+  async function putAttachment(req: Request, id: string, to: string): Promise<Response> {
+    // Each is held whole here while it goes on: a phone sends them one after another.
+    if (creates.puttingUp >= PUTTING_UP_MAX) return send(429, { error: "Other files are on their way. Nothing was sent. Try again in a moment." });
+    creates.puttingUp++;
+    try {
+      const bytes = await readBytes(req, ATTACHMENT_BYTES);
+      if (!bytes) return send(400, { error: TOO_BIG });
+      if (!bytes.byteLength || createHash("sha256").update(bytes).digest("hex") !== id) return send(400, { error: "That file didn't arrive whole. Try again." });
+      await deps.adapter.putAttachment!(to, id, bytes);
+      return send(200, { ok: true });
+    } catch (e) {
+      deps.log(`attachment for ${to}: ${describe(e)}`);
+      return send(502, { error: "Couldn't get that file to your computer. Nothing was sent. Try again." });
+    } finally {
+      creates.puttingUp--;
+    }
+  }
+
   /** Older phones lost the project picker on restart. The same unplaced prompt can recover its receipt by its
    * original id, even with no picker. An explicit project has to match, and a different prompt has a different id. */
   function sameStart(p: Proposal, id: unknown, placeId: unknown): boolean {
@@ -2520,12 +2597,16 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
   async function tappedStart(body: any, given: string, message: string, keptId?: string, audit?: { threadIds: string[]; scope: string }, todoId?: string): Promise<Response> {
     // A project picked on the phone (Drafts' picker, `placeId`): the same new thread, started there.
     const target = typeof body.placeId === "string" && body.placeId ? placedTarget(given, body.placeId) ?? given : given;
-    const again = earlierTap(body, (p) => sameStart(p, given, body.placeId) && p.fields.message === message && p.fields.keptId === keptId);
+    const files = attachmentsOf(body);
+    if (files === null) return send(400, { error: BAD_FILES });
+    const again = earlierTap(body, (p) => sameStart(p, given, body.placeId) && p.fields.message === message && p.fields.keptId === keptId && sameFiles(p, files));
     if (again) return again;
     const start = parseNewThread(target);
     const error = start?.placeId && tapRefusal(start.placeId, "start_work");
     if (error) return send(409, { error });
-    const p = await deps.proposals.tapStart(target, message, body.requestId, keptId, { ...approvedOf(body), ...(todoId ? { todoId } : {}) }, undefined, audit);
+    const cannot = files && start?.placeId && attachmentRefusal(start.placeId);
+    if (cannot) return send(409, { error: cannot });
+    const p = await deps.proposals.tapStart(target, message, body.requestId, keptId, { ...approvedOf(body), ...(todoId ? { todoId } : {}), ...(files ? { attachments: files } : {}) }, undefined, audit);
     if ("error" in p) return send(409, p);
     deps.log(`tap ${p.id} start_work ${p.fields.placeId} → ${p.state}`);
     if (deps.analytics) trackChange(deps.analytics.track, p, tapVia(body.via), body.dictated === true);
@@ -3818,7 +3899,11 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
           body.questionId !== undefined || body.afterReply !== undefined || (typeof body.id === "string" && isNewThread(body.id)))) {
           return send(400, { error: "A questionKey belongs to one reply to an open thread." });
         }
+        // Never one that's an answer's own option, nor a write from a notification: neither has files to give.
+        const files = attachmentsOf(body);
+        if (files === null || (files && (questionId !== undefined || body.afterReply !== undefined))) return send(400, { error: BAD_FILES });
         // A reply kept for later in a call (Not sent): sent as it was kept, or as edited.
+        if (body.keptId !== undefined && body.parts !== undefined) return send(400, { error: "Send a kept reply by itself, or among parts." });
         if (body.keptId !== undefined) return sendKept(body, () => deps.analytics?.track("reply_kept", { action: "sent", count: 1 }));
         // A thread's drafts, sent as one message.
         if (body.parts !== undefined) return sendParts(body);
@@ -3838,8 +3923,12 @@ function api(cfg: Config, deps: ServerDeps, creates: { count: number }, own: Pic
         // A quick reply or Reply…'s words on a reply's notification (Fable's 4-K): after that reply (its reach-out) only.
         const afterReply = typeof body.afterReply === "string" && body.afterReply.length > 0 && body.afterReply.length <= 300 ? body.afterReply : undefined;
         if (body.afterReply !== undefined && !afterReply) return send(400, { error: "afterReply must be a reply notification's reachOut, without questionId" });
-        return tapped(body, "follow_up", { message: tappedReply(text, typeof body.quote === "string" ? body.quote : null), ...(body.questionKey ? { questionKey: body.questionKey } : {}), ...(questionId ? { questionId } : {}), ...(afterReply ? { afterReply } : {}), ...(todoId ? { todoId } : {}) });
+        return tapped(body, "follow_up", { message: tappedReply(text, typeof body.quote === "string" ? body.quote : null), ...(body.questionKey ? { questionKey: body.questionKey } : {}), ...(questionId ? { questionId } : {}), ...(afterReply ? { afterReply } : {}), ...(todoId ? { todoId } : {}), ...(files ? { attachments: files } : {}) });
       }
+      // Files for a message: whether they can go to a thread or a place now, and each one's bytes before the message.
+      if (req.method === "GET" && url.pathname === "/api/attachments") return attachmentTo(url, async () => send(200, { ok: true }));
+      const attachment = req.method === "PUT" && url.pathname.match(/^\/api\/attachments\/([\w-]{1,64})$/);
+      if (attachment) return attachmentTo(url, (to) => putAttachment(req, attachment[1]!, to));
       // Replies kept for later in calls (the phone's Drafts): listed, edited before sending, discarded, or all sent.
       if (req.method === "GET" && url.pathname === "/api/kept") return sendConditional(req, 200, keptSnapshot());
       // What the account has done with the app in the last 30 days: the paywall's header (the look, 12 November).
@@ -4625,7 +4714,7 @@ export const awaited = (d: Pick<ServerDeps, "waits" | "ringer">) =>
   d.waits.all().some((w) => !w.ready || d.waits.early(w)) || (d.ringer?.due() ?? null) !== null;
 
 export function createBrain(cfg: Config, deps: ServerDeps, demo?: DemoWorlds) {
-  const creates = { count: 0 };
+  const creates = { count: 0, puttingUp: 0 };
   const real = api(cfg, deps, creates);
   let world: { api: Api; deps: Awaited<ReturnType<DemoWorlds>> } | null = null;
   let making: Promise<unknown> = Promise.resolve();

@@ -2,14 +2,14 @@
 // unix socket speaking the part of its JSON-RPC the adapter uses, with threads, turns and server requests (questions,
 // approvals) a test sets up and drives. Every request is recorded; any method can be overridden per test.
 import { createServer, type Server } from "node:http";
-import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 
-export type FakeItem = { type: string; id: string; text?: string; clientId?: string | null; content?: any[]; phase?: string | null; startedAtMs?: number;
+export type FakeItem = { type: string; id: string; text?: string; clientId?: string | null; content?: any[]; phase?: string | null; startedAtMs?: number; delivery?: string | null; questions?: { title: string; options?: string[] }[] | null;
   /** A `commandExecution`'s, or a `fileChange`'s status, as Codex gives them in the full view. */
   command?: string; exitCode?: number | null; status?: string; aggregatedOutput?: string | null; changes?: any[] };
 export type FakeTurn = { id: string; status: "completed" | "interrupted" | "failed" | "inProgress"; items: FakeItem[]; startedAt: number | null; completedAt: number | null };
@@ -22,6 +22,10 @@ export type FakeThread = {
   settings: { approvalPolicy: unknown; sandbox: unknown; approvalsReviewer: string; collaborationMode?: { mode: string } };
   /** Set: `thread/resume` fails as Codex does for a thread another process writes, or one on another provider. */
   refuse?: "writer" | "provider";
+  cliVersion?: string;
+  /** What `thread/queue/add` left for whichever Codex has it open, and whether that one takes it (else it stays). */
+  queue?: { id: string; input: any[]; clientUserMessageId: string }[];
+  takes?: boolean;
 };
 type Conn = { ws: WebSocket; nextId: number; subs: Set<string>; out: Map<number, { key: string }> };
 type Asked = { key: string; threadId: string; method: string; params: any; resolved: boolean; ids: Map<Conn, number> };
@@ -32,7 +36,11 @@ const now = () => Math.floor(Date.now() / 1000);
 export class FakeCodex {
   readonly home: string;
   readonly socketPath: string;
+  /** Where the fake's own app-server (`codex app-server`, proxy.mjs) finds it when no daemon runs. */
+  readonly ownPath: string;
   readonly threads = new Map<string, FakeThread>();
+  /** What Codex's index still says of a thread whose file, which `threads` is, has changed behind it. */
+  readonly indexed = new Map<string, FakeThread>();
   readonly calls: { method: string; params: any }[] = [];
   /** Answers clients sent to server requests: the request's method, and the result. */
   readonly answers: { method: string; result: any }[] = [];
@@ -52,6 +60,7 @@ export class FakeCodex {
   private constructor(home: string) {
     this.home = home;
     this.socketPath = join(home, "app-server-control", "app-server-control.sock");
+    this.ownPath = join(home, "own.sock");
   }
 
   // On macOS under /tmp: its $TMPDIR (/var/folders/…/T/) makes the socket's path longer than a Unix socket's can be
@@ -61,9 +70,10 @@ export class FakeCodex {
     await f.listen();
     return f;
   }
-  async listen() {
+  /** As the daemon, or, at `ownPath`, as what each `codex app-server` started then speaks for. */
+  async listen(path = this.socketPath) {
     mkdirSync(join(this.home, "app-server-control"), { recursive: true });
-    rmSync(this.socketPath, { force: true });
+    rmSync(path, { force: true });
     this.http = createServer();
     this.wss = new WebSocketServer({ server: this.http });
     this.wss.on("connection", (ws) => {
@@ -78,8 +88,8 @@ export class FakeCodex {
     if (process.platform === "win32") {
       const pipe = `\\\\.\\pipe\\fake-codex-${randomUUID()}`;
       await new Promise<void>((resolve) => this.http.listen(pipe, resolve));
-      writeFileSync(this.socketPath, pipe);
-    } else await new Promise<void>((resolve) => this.http.listen(this.socketPath, resolve));
+      writeFileSync(path, pipe);
+    } else await new Promise<void>((resolve) => this.http.listen(path, resolve));
   }
   /** Stops listening and drops every connection, as a daemon that exits. */
   async stop() {
@@ -122,6 +132,14 @@ export class FakeCodex {
     };
     if (opts.reply !== null && !opts.turns) t.turns.push(this.turnOf(opts.prompt ?? "Synthetic request.", opts.reply ?? "Synthetic answer.", at));
     this.threads.set(id, t);
+    return t;
+  }
+  /** Writes a thread's session file where its `path` then is, as Codex does: what it is on the first line, then what was said. */
+  file(t: FakeThread, first: object = {}, said = '{"type":"event_msg","payload":{"type":"user_message","message":"Synthetic request."}}') {
+    const at = new Date(t.updatedAt * 1000);
+    t.path = join(this.home, `rollout-${t.id}.jsonl`);
+    writeFileSync(t.path, `${JSON.stringify({ type: "session_meta", payload: { id: t.id, cwd: t.cwd, source: t.source, originator: t.originator, ...first } })}\n${said}\n`);
+    utimesSync(t.path, at, at);
     return t;
   }
   turnOf(prompt: string, reply: string | null, at = now(), status: FakeTurn["status"] = "completed"): FakeTurn {
@@ -175,8 +193,8 @@ export class FakeCodex {
 
   private send(c: Conn, msg: object) { if (c.ws.readyState === 1) c.ws.send(JSON.stringify(msg)); }
   private view(t: FakeThread) {
-    const { turns, settings, refuse, ...rest } = t;
-    void turns; void settings; void refuse;
+    const { turns, settings, refuse, queue, takes, ...rest } = t;
+    void turns; void settings; void refuse; void queue; void takes;
     return { ...rest, turns: [] };
   }
 
@@ -210,6 +228,8 @@ export class FakeCodex {
     switch (method) {
       case "initialize": return { userAgent: `fake-codex/0.167.0 (test; ${p.clientInfo?.name})`, codexHome: this.home, platformFamily: "unix", platformOs: "linux" };
       case "thread/list": {
+        // By id (0.180.0): from the index alone, and interactive ones only, as any list there; `limit` counts what's left.
+        if (p.includedThreadIds) return { data: p.includedThreadIds.flatMap((id: string) => { const t = this.indexed.get(id) ?? this.threads.get(id); return t && !t.ephemeral && !t.parentThreadId ? [this.view(t)] : []; }).slice(0, p.limit), nextCursor: null };
         const data = [...this.threads.values()].filter((t) => !t.ephemeral).sort((a, b) => b.updatedAt - a.updatedAt).map((t) => this.view(t));
         return { data, nextCursor: null };
       }
@@ -236,6 +256,22 @@ export class FakeCodex {
         for (const a of this.asked) if (a.threadId === t.id && !a.resolved) setImmediate(() => this.offer(c, a));
         return { thread: this.view(t), model: "mock-model", modelProvider: t.modelProvider, approvalPolicy: t.settings.approvalPolicy, sandbox: t.settings.sandbox,
           approvalsReviewer: t.settings.approvalsReviewer, collaborationMode: t.settings.collaborationMode ?? { mode: "default", settings: { model: "mock-model" } } };
+      }
+      case "thread/queue/add": {
+        const t = this.get(p.threadId), item = { id: randomUUID(), input: p.input, clientUserMessageId: p.clientUserMessageId };
+        (t.queue ??= []).push(item);
+        if (t.takes) setTimeout(() => {
+          t.queue = t.queue!.filter((q) => q !== item);
+          const turn = this.turnOf("", "Took it.");
+          Object.assign(turn.items[0]!, { content: item.input, clientId: item.clientUserMessageId });
+          t.turns.push(turn); t.updatedAt = now();
+        }, 50);
+        return { queuedSubmission: item };
+      }
+      case "thread/queue/delete": {
+        const t = this.get(p.threadId), had = t.queue?.length ?? 0;
+        t.queue = (t.queue ?? []).filter((q) => q.id !== p.queuedSubmissionId);
+        return { deleted: t.queue.length < had };
       }
       case "thread/unsubscribe": c.subs.delete(p.threadId); return { status: "unsubscribed" };
       case "turn/start": {

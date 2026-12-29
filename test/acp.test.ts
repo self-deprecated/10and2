@@ -148,13 +148,13 @@ test("a Copilot session: its workspace, the user's words only, a pending ask_use
   writeFileSync(join(dir, `inuse.${process.pid}.lock`), String(process.pid));
   const s = new CopilotSession(dir); s.read();
   assert.equal(s.id, id); assert.equal(s.cwd, "/work/app"); assert.equal(s.name, "Fix: the build");
-  assert.equal(s.question, "Which one? Options: Alpha / Beta.");
+  assert.equal(s.waiting?.text, "Which one? Options: Alpha / Beta.");
   assert.equal(s.userCount, 2, "autopilot's own continuation isn't the user's");
   assert.deepEqual(s.projection.replies.map((r) => r.text), ["Done."]);
   assert.deepEqual(s.holders(), [process.pid]);
   appendFileSync(join(dir, "events.jsonl"), lines(e("tool.execution_complete", { toolCallId: "q1" }, 8), e("abort", { reason: "user" }, 9)));
   s.read();
-  assert.equal(s.question, null);
+  assert.equal(s.waiting, null);
   assert.equal(s.projection.status, "cancelled");
   assert.deepEqual(parseWorkspace("id: x\nname: 'it''s'\nuser_named: false\n"), { id: "x", name: "it's", user_named: "false" });
   writeFileSync(join(dir, "workspace.yaml"), `id: ${id}\ncwd: /work/app\nname: Fix the build\nuser_named: false\n`);
@@ -241,6 +241,7 @@ test("processes: a Gemini CLI is told by its command, and macOS's ps and lsof ar
   assert.deepEqual(windowsArgs(String.raw`a "b c" d\"e "f\\" g\h`), ["a", "b c", 'd"e', "f\\", "g\\h"]);
   const ps = parsePs("  412 Sat Nov 21 10:00:05 2026     node /opt/homebrew/bin/gemini --resume 5feaeb47\n 9 junk\n");
   assert.equal(ps.length, 1); assert.equal(ps[0]!.pid, 412); assert.deepEqual(ps[0]!.args.slice(1), ["/opt/homebrew/bin/gemini", "--resume", "5feaeb47"]);
+  assert.deepEqual(parsePs("  412   1 Sat Nov 21 10:00:05 2026     pi\n").map((p) => [p.pid, p.ppid, p.args]), [[412, 1, ["pi"]]]);
   assert.deepEqual([...parseLsofCwd("p412\nfcwd\nn/Users/me/app\np413\nn/tmp\n")], [[412, "/Users/me/app"], [413, "/tmp"]]);
 });
 
@@ -376,29 +377,38 @@ test("Gemini through ACP: a mode the agent refuses stops the turn before anythin
   assert.ok(!h.requests().some((q) => q.method === "session/prompt"));
 });
 
-test("10 & 2's Copilot extension: installed with Copilot's experimental features on, kept up to date, removed with them off again", () => {
+test("10 & 2's Copilot extension: installed with only Copilot's extensions turned on, kept up to date, removed with them off again", () => {
   const home = mkdtempSync(join(tmpdir(), "copilot-ext-"));
   assert.equal(copilotExtensionStatus(home).state, "missing");
   writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark" }));
   assert.equal(installCopilotExtension(home).state, "installed");
-  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", experimental: true }, "the user's own settings kept");
+  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", enabledFeatureFlags: { EXTENSIONS: true } }, "the user's own settings kept, and nothing else of Copilot's turned on");
   assert.ok(readFileSync(join(home, "extensions", "10and2", "extension.mjs"), "utf8").startsWith(MARKER));
   // Turned off by hand: Copilot loads no extension, which status says.
-  writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark", experimental: false }));
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark", enabledFeatureFlags: { OTHER: true, EXTENSIONS: false } }));
   assert.equal(copilotExtensionStatus(home).state, "off");
   installCopilotExtension(home);
   writeFileSync(join(home, "extensions", "10and2", "extension.mjs"), `${MARKER}\nold`);
   assert.equal(copilotExtensionStatus(home).state, "outdated");
   assert.equal(updateCopilotExtension(home), true);
   assert.equal(copilotExtensionStatus(home).state, "installed");
-  // Removed: the experimental features off again, as 10 & 2 turned them on.
+  // Removed: extensions off again, as 10 & 2 turned them on.
   assert.equal(uninstallCopilotExtension(home).state, "missing");
-  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", experimental: false });
+  assert.deepEqual(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")), { theme: "dark", enabledFeatureFlags: { OTHER: true } });
   // On already: left on when it goes. Someone else's file there, or settings that aren't plain JSON: never touched.
   writeFileSync(join(home, "settings.json"), JSON.stringify({ experimental: true }));
   installCopilotExtension(home); uninstallCopilotExtension(home);
   assert.equal(JSON.parse(readFileSync(join(home, "settings.json"), "utf8")).experimental, true);
-  mkdirSync(join(home, "extensions", "10and2"), { recursive: true }); writeFileSync(join(home, "extensions", "10and2", "extension.mjs"), "// mine");
+  // From before, when 10 & 2 turned on all the experimental features: those go off again, and only extensions stay on.
+  const folder = join(home, "extensions", "10and2"), settings = () => JSON.parse(readFileSync(join(home, "settings.json"), "utf8"));
+  const before = () => { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "extension.mjs"), `${MARKER}\nold`); writeFileSync(join(folder, "experimental-turned-on-by-10and2"), ""); writeFileSync(join(home, "settings.json"), JSON.stringify({ theme: "dark", experimental: true })); };
+  before(); assert.equal(installCopilotExtension(home).state, "installed"); assert.deepEqual(settings(), { theme: "dark", enabledFeatureFlags: { EXTENSIONS: true } });
+  uninstallCopilotExtension(home); assert.deepEqual(settings(), { theme: "dark" });
+  before(); uninstallCopilotExtension(home); assert.deepEqual(settings(), { theme: "dark" });
+  // The user turned extensions off in Copilot itself: that stands.
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ extensions: { enabled: false } }));
+  assert.equal(installCopilotExtension(home).state, "off"); assert.deepEqual(settings().extensions, { enabled: false }); uninstallCopilotExtension(home);
+  mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "extension.mjs"), "// mine");
   assert.equal(copilotExtensionStatus(home).state, "foreign");
   assert.throws(() => installCopilotExtension(home), /another extension/);
   assert.equal(uninstallCopilotExtension(home).state, "foreign");
@@ -426,7 +436,7 @@ test("through 10 & 2's Copilot extension, an open session is sent to (steered wh
   entry({});
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up"], maxRuntimeMode: "approval-required",
     claude: false, t3: false, codex: false, opencode: false, pi: false, copilot: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD" };
-  const adapter = new AcpAdapter({ policy, source: new CopilotSource({ dir: home, command: nodeCommand(agentScript) }), db: join(home, "c.db"), stateDir: join(home, "state"), log: () => {}, readCacheMs: 0 });
+  const adapter = new AcpAdapter({ policy, source: new CopilotSource({ dir: home, command: nodeCommand(agentScript) }), db: join(home, "c.db"), stateDir: join(home, "state"), log: () => {}, readCacheMs: 0 }); // test-date-ok: this session is dated now
   t.after(async () => { await adapter.close(); server.close(); removeDir(home); });
   await adapter.start();
   assert.equal(readLive(home).get(id)?.socket, socket);
@@ -435,6 +445,11 @@ test("through 10 & 2's Copilot extension, an open session is sent to (steered wh
   assert.deepEqual({ type: got[0].type, text: got[0].text }, { type: "user", text: "Carry on" });
   entry({ status: "busy" });
   assert.equal((await adapter.list())[0]!.status, "running");
+  // An answer never goes as a message in its place, where the extension tells of no question.
+  const stale = { kind: "follow_up", itemId: id, message: "Alpha", questionId: "gone" } as const;
+  assert.match((await adapter.check(stale))!, /can't answer that question/);
+  assert.equal((await adapter.execute(stale, "none")).ok, false);
+  assert.equal(got.length, 1);
   // A question: read out, and the option the user named sent as the answer.
   entry({ status: "waiting", questions: [{ questionId: "q1", title: "Which one?", options: ["Alpha", "Beta"] }] });
   const [w] = await adapter.list();

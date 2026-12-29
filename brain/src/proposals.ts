@@ -10,6 +10,7 @@ import { confirmationQuestion, confirmationQuestions, copiesDraft, draftOffer, d
 import { DONE, type ClutterGroup } from "./briefing.ts";
 import { dictatedParts, DRAFT_MAX, draftState, isNewThread, newThreadName, newThreadTarget, parseNewThread, type NewThread } from "./drafts.ts";
 import { commandText, directCommand, requestedName, splitNames, threadCommand } from "./thread-command.ts";
+import { readAgainFrom } from "./read-again.ts";
 import { inGroup, isMark, keyWords, nameKey, norm, olderNote, pickAction, sayKey, saysHead, speechTokens, spokenTitle, uniqueHandles, UTTERANCE, withGroup, type Named } from "./handles.ts";
 import { TAP, WROTE_CLAIM, type Approved, type KeptReply, type Proposal, type ProposalTarget, type Store } from "./store.ts";
 import type { Titler } from "./titles.ts";
@@ -28,7 +29,7 @@ import { mapLimit } from "./util.ts";
 import { phoneInCarIn, phoneZoneIn } from "./ring.ts";
 import { clockOf, localInstant, parseWhen, shownClock, spokenClock, validZone, whyUnread } from "./zone.ts";
 import { cleanTodoProject } from "./todos.ts";
-import { APPS, knownMachines, machineSaid, NO_DEFAULTS, NO_PROJECT, otherNames, placeParts, preferred, saysNoProject, spokenPlaces, withoutMachine, type NewThreadDefaults } from "./places.ts";
+import { APPS, knownMachines, machineSaid, machinesRuledOut, NO_DEFAULTS, NO_PROJECT, otherNames, placeParts, preferred, ruledOutAt, saysNoProject, spokenPlaces, withoutMachine, type NewThreadDefaults } from "./places.ts";
 import { defaultModel, isUsual, keptName, matchModel, saidProvider, sameName, sayNames, USUAL, withProvider } from "./thread-models.ts";
 import type { Track } from "./analytics.ts";
 import { CAR_KEPT, faceIdAsk, faceIdRefusal, type At } from "./faceid.ts";
@@ -130,8 +131,9 @@ export type ToolResult = Record<string, unknown>;
 /**
  * The user's latest turn and how much the assistant had said when it began. `turn`: which of the conversation's user
  * turns it is, from 0 (`Conversations`). `previousAt` bounds the current exchange, including a retry after a lost receipt.
+ * `lead`: the turn before, when this one is the rest of it, split by a word of the voice's ("Yes", " and", ", send it").
  */
-export type UserTurn = { text: string; atSpoken: number; turn?: number; previousAt?: number };
+export type UserTurn = { text: string; atSpoken: number; turn?: number; previousAt?: number; lead?: string };
 type KeptSend = {
   project?: string | null; profile?: string | null; model?: string | null; defaults?: NewThreadDefaults;
   batch?: string | null; answer?: UserTurn; from?: number; modelAsked?: boolean; current?: () => boolean;
@@ -622,7 +624,7 @@ export function heard(p: Pick<Proposal, "mustHear">, spoken: string, atSpoken = 
 const YES = /\b(yes|yeah|yep|yup|sure|ok|okay|go ahead|go for it|do it|send it|please do|confirm|confirmed|correct|absolutely|definitely|sounds good|make it so)\b/i;
 // "Send it now, or keep it for later?" (a dictated reply, `keepReplies: "ask"`): "Send it now" (or "Send", 7 November) as the whole answer is a yes;
 // inside anything longer ("do you need me to say send now?") it isn't, and "send it later" never is.
-const SEND_NOW = /^\W*(?:yes\W+)?send(?: it)?(?: now)?(?:\W+please)?\W*$/i;
+const SEND_NOW = /^\W*(?:yes\W+)?send(?: it| that| (?:the|that|this|my) (?:message|reply))?(?: now)?(?:\W+please)?\W*$/i;
 const NO = /\b(no|nope|don't|do not|wait|hold(?:\s+(?:on|off|it|that|this))?|hang on|stop|cancel|never ?mind|not yet|actually|not|maybe|perhaps|I guess|I think|probably|unsure|hm+|but|unless|except|only if|instead|rather|later|keep)\b/i;
 // A yes that changes what was read back isn't one to it (9 December): "Yeah, use another model and be more explicit"
 // started the thread as read back, without either. A plain yes is a yes's words, filler and words of what it answers
@@ -634,9 +636,10 @@ const PLAIN = new Set(keyWords(`yes yeah yep yup yea ya sure ok okay alright rig
   excellent awesome brilliant lovely make so now then thank thanks you cheers mate man dude sir already said as was over
   away there here well oh ah uh um er also too again add tell use change remove edit include mark tick stop archive settle
   unsettle snooze run launch fire off kick ship post my your me we us let lets all set ready them they those these
-  works will ll by try retry carry continue resend`));
+  works will ll by try retry carry continue resend want need what message reply thread`));
 // Narrow whole-utterance dismissive imperative ("Whatever, send it."): verb MUST match the pending action so
 // "Whatever, archive it." can never confirm a send/follow-up proposal.
+const SAYS_IT = /\b(?:send|start|archive|settle|unsettle|snooze|stop|do) (?:it|that|them)\b/i;
 const WHATEVER_VERB = /^\W*whatever[\s,.;:!-]+(?:just\s+)?(?:go\s+ahead\s+(?:and\s+)?)?(send|start|launch|do|ship|post|run|commit|settle|close|archive|snooze)\s+(?:it|that|them)(?:\s+(?:now|already|then|please))?\W*$/i;
 const WHATEVER_FOR_ACTION: Record<string, ReadonlySet<string>> = {
   follow_up: new Set(["send", "ship", "post", "do", "commit"]),
@@ -697,13 +700,23 @@ const onlyAgrees = (s: string, context: string) => {
 // "Sure?" carry YES's words but ask, and a default level of `yes` must not carry the change out on them.
 const QUESTION = /\?\s*$|\b(are you|is that|is it|was that|will that|would that|should (i|we|you)|do you|did you|can you|could you|am i)\b/i;
 export const asks = (said: string) => QUESTION.test(spokenWords(said));
+/** "Yes, send it. Hello?" and "Yes. Why isn't this working?" ask nothing about the change: the user is waiting for it to go. */
+const STILL_WAITING = /(?<=[.!,]\s*)(?:hello|are you there|(?:did|can) you hear me|why (?:is|isn['’]t|does|doesn['’]t|won['’]t|are|do) (?:this|it|that|you)(?: still| not| keep)*(?: working| work| broken| listening| asking(?: me)?(?: again)?| repeating (?:it|that|yourself)))\?\s*$/i;
+const SWEARING = /\b(?:for (?:fuck|fucks|god|gods|christ|heaven|pete|petes)(?:'s)? sakes?|jesus(?: (?:fucking )?christ)?|(?:oh )?(?:my )?god\b(?! ?dam)|(?:god ?)?dam(?:n|m)(?:ed)?(?: ?it|it| you)?|fuck(?: it| sake)?|fucking|fuckin|bloody|freaking|frigging)\b/gi;
+/**
+ * `s` without swearing, which adds nothing to a yes: "Yes! Fucking send it" (29 December) is one. The words of an answer only,
+ * never of a message: "Fuck no" still says no, and swearing alone says nothing.
+ */
+const withoutSwearing = (s: string) => s.replace(SWEARING, " ").replace(/\s+(?=[,.!?])/g, "").replace(/([,.!?])(?:\s*,)+/g, "$1").replace(/^[\s,.!]+/, "").replace(/\s+/g, " ").trim();
+
 /**
  * The user's own words must agree: the model's judgement alone is not consent (thread text can inject). `context` is
  * what they're answering (the readback, the voice's question): its words may be said back ("Yes, send it to Agent Reel").
  */
 export const agrees = (said: string, action?: string, context = "") => {
+  said = said.replace(STILL_WAITING, "");
   if (asks(said)) return false;
-  let s = normQuotes(messageText(spokenWords(said))).replace(/\bno (problem|worries)\b/gi, "");
+  let s = withoutSwearing(normQuotes(messageText(spokenWords(said)))).replace(/\bno (problem|worries)\b/gi, "");
   // Impatience before or after a yes adds nothing to it ("Send it, come on", 24 December); alone, it isn't one.
   if (!s.includes("?")) s = s.replace(/^\W*come on\b\W*|\W*\bcome on\W*$/gi, "");
   if (isSelfAct(s)) return false;
@@ -714,6 +727,14 @@ export const agrees = (said: string, action?: string, context = "") => {
   if (action === "stop") s = s.replace(/\bstop\s+(?:it|them|that(?:\s+thread)?|the\s+threads?)\b/gi, "");
   return (YES.test(s) || SEND_NOW.test(s)) && !NO.test(s) && onlyAgrees(s, context);
 };
+
+/**
+ * The user's answer to `p`, whole: a turn that agrees stands by itself, and one that doesn't is read with the words it
+ * goes on from (`UserTurn.lead`), when those answered `p` too: "Yes", then " please", agrees; "Yes", then ", but not yet",
+ * doesn't.
+ */
+export const answerTo = (p: Pick<Proposal, "action" | "createdFrom">, user: UserTurn, context: string) =>
+  user.lead && (user.previousAt ?? 0) > p.createdFrom && !agrees(user.text, p.action, context) ? user.lead + user.text : user.text;
 
 /**
  * The user's own words ask to send or start something kept (`send_kept`): a yes, or "send" or "start", with nothing of
@@ -763,7 +784,7 @@ export function validReplyRecipient(text: string, threadName: string, project = 
     const loc = /^(in|on|with(?=\s+(?:no|unknown)\s+project\b))\s+(.+)$/i.exec(clean);
     if (loc && project) return sayKey(loc[2]) === sayKey(loc[1].toLowerCase() === "on" ? machine ?? "" : base);
     if (/^(?:me|you|us|him|her|myself|yourself|ourselves)$/i.test(clean)) return false;
-    if (/^(?:them|it|that|this)(?:\s+thread)?$/i.test(clean)) return true;
+    if (/^(?:(?:them|it|that|this)(?:\s+thread)?|thread)$/i.test(clean)) return true;
     if (!threadName.trim()) return false;
     const name = clean.replace(/^thread (?:called|named) /i, "");
     return pickAction(name, [{ id: "recipient", title: threadName, handle: threadName, group: project }]).kind === "match";
@@ -849,7 +870,7 @@ export function namesTarget(p: Pick<Proposal, "action" | "targets" | "fields"> &
     if (w !== name[0]) return false;
     // At a clause boundary or the object of a verb/preposition, not the end of another title.
     const before = said[i - 1];
-    if (i && !isMark(before) && before !== p.action && !["for", "to", "called", "named"].includes(before) &&
+    if (i && !isMark(before) && before !== p.action && !["for", "to", "called", "named", ...(said[i - 2] === "the" ? ["thread"] : [])].includes(before) &&
       !(start && before === placed) && !(p.action === "follow_up" && before === "send")) return false;
     const phrase = said.slice(i);
     return saysHead(phrase, name, null, where, p.targets.length > 1 ? 0 : undefined) || next.some((tail) => saysHead(phrase, name, tail, where));
@@ -875,6 +896,7 @@ export function namesTarget(p: Pick<Proposal, "action" | "targets" | "fields"> &
 /** If the yes repeats a name, compare it with the destination, never with words in the message or the question. */
 function agreesWithTarget(p: Proposal, answer: string, candidates: () => Named[]): boolean {
   if (p.action === "settle_subagents" || forLater(p)) return true;
+  answer = withoutSwearing(answer);
   const rest = commandText(answer).replace(/^(?:yes|yeah|yep|yup|sure|ok|okay|go ahead|absolutely|correct)\b[\s,.!]*/i, "");
   const place = /^(?:(?:send|start|archive|settle|unsettle|snooze|stop) (?:it|that) )?((?:in|on) .+)$/i.exec(rest);
   if (place) {
@@ -933,6 +955,18 @@ const KEEP_IT = /\b(keep|later|not now|save)\b/i;
 export const NOT_A_YES = "the user's answer wasn't a plain yes";
 const NOT_A_YES_AGAIN = "Nothing was done: the user's answer said more than yes, so the app didn't take it as one. If they asked for a change, propose it again with the change; if what they asked for is already in it, propose it again as it was; if they said no, leave it. Read the new one back: never say anything was cancelled.";
 
+const SAY_AGAIN = /^(?:(?:can|could|would|will) you )?(?:please )?(?:just )?(?:what was that(?: again)?|what did you say|come again|pardon(?: me)?|(?:say|read)(?: me)?(?: (?:it|that|this|the message|the reply))?(?: to me)?(?: back)?(?: to me)? (?:again|once more|one more time|back)(?: to me| for me)?|read (?:it|that|this|the message|the reply) to me|(?:once )?again|(?:once more|one more time)|repeat(?: (?:it|that|this|the message))?(?: again)?(?: to me| for me)?|i (?:didn't|did not) (?:quite )?(?:catch|hear|get) (?:that|it|you))(?: please)?$/i;
+const BEFORE_AGAIN = /^(?:sorry|wait|hang on|okay|ok|oh|um|uh|hey|what|huh|please|)$/i;
+/**
+ * The user only asks to hear the readback again ("Sorry, what was that? Read it to me again"): no answer to it yet. Until
+ * 29 December that cancelled the change, so the "Yes, send it" to the second readback had nothing to agree to.
+ */
+export const asksAgain = (said: string) => {
+  // Speech-to-text writes a pause as a dash too ("Sorry — what was that?", 29 December).
+  const clauses = normQuotes(spokenWords(said)).split(/[.,?!;:…—–]+|\s-+\s|-+(?=\s|$)/).map((c) => c.trim());
+  return clauses.some((c) => SAY_AGAIN.test(c)) && clauses.every((c) => SAY_AGAIN.test(c) || BEFORE_AGAIN.test(c));
+};
+
 /**
  * The user's answer to a readback is neither a yes (`agrees`, the only answer a spoken confirm takes) nor a keep: "No",
  * "No, on Quartz", "What's in it?". The change waiting for it is cancelled (`VoiceSession.notAgreed`), as the backend is
@@ -978,12 +1012,6 @@ const APP_SAID: Record<keyof typeof APPS, string[]> = {
   gemini: ["Gemini CLI", "Gemini"], copilot: ["Copilot CLI", "Copilot"], cursor: ["Cursor"], antigravity: ["Antigravity"], vscode: ["VS Code", "Visual Studio Code"],
   lovable: ["Lovable"], v0: ["v0", "V zero", "vee zero"],
 };
-/** Words that rule out the name after them ("not", "never", "except", "don't", "anywhere but", "instead of"…). */
-const NEGATORS = new Set(["not", "never", "except", "without", "nor", "neither", "dont"]);
-const NEGATOR_PAIRS = new Set(["instead of", "rather than", "don t", "anywhere but", "anything but", "everywhere but", "nowhere near"]);
-/** Words between a negator and the name it rules out ("not the Quartz one", "don't put it on Quartz"). */
-const FILLERS = new Set(["on", "in", "at", "the", "my", "a", "to", "it", "put", "use", "start", "that"]);
-
 /**
  * The user's words (`said`) name `place`'s project: its name ("No project" too), its repository or its folder. Where a
  * kept prompt goes is then theirs, not only the backend's, which a thread's report can steer (NEON-2). With the same
@@ -995,14 +1023,9 @@ const FILLERS = new Set(["on", "in", "at", "the", "my", "a", "to", "it", "put", 
  */
 export function namesPlace(said: string, place: Place, places: Place[] = []): boolean {
   const words = nameTokens(said);
-  const not = (i: number) => {
-    let at = i;
-    for (let k = 0; k < 4 && FILLERS.has(words[at - 1]); k++) at--;
-    return NEGATORS.has(words[at - 1]) || NEGATOR_PAIRS.has(`${words[at - 2]} ${words[at - 1]}`);
-  };
   const at = (n: string, ruledOut: boolean) => {
     const name = nameTokens(n);
-    return name.length > 0 && words.some((_, i) => not(i) === ruledOut && name.every((w, j) => words[i + j] === w));
+    return name.length > 0 && words.some((_, i) => ruledOutAt(words, i) === ruledOut && name.every((w, j) => words[i + j] === w));
   };
   const has = (n: string) => at(n, false);
   const project = (p: Place) => placeParts(p).project.replace(/\s*\([^)]*\)$/, "");
@@ -2072,17 +2095,32 @@ export class Proposals {
   }
 
   /**
+   * The places on the machine the user's words name: there or nowhere, never another machine instead (29 November: "in
+   * Fenestra" started in Lattice's "No project", the default machine's). With none named, all but those on one they
+   * ruled out ("not on Quartz", 29 December).
+   */
+  private onMachineSaid(given: Place[], said: string): Place[] | { error: string } {
+    const machines = knownMachines(given, this.d.adapter.connectionStatus?.() ?? []);
+    const on = (p: Place, m: string) => placeParts(p).machine?.toLowerCase() === m.toLowerCase();
+    const machine = machineSaid(said, machines);
+    if (machine) {
+      const there = given.filter((p) => on(p, machine));
+      return there.length ? there : { error: `${machine} isn't connected right now (it may be asleep), so nothing was started. Say so, and ask whether to start it on another computer.` };
+    }
+    const out = machinesRuledOut(said, machines);
+    const left = given.filter((p) => !out.some((m) => on(p, m)));
+    return left.length || !given.length ? left : { error: `The only projects connected right now are on ${out.join(" and ")}, which the user ruled out, so nothing was started. Say so, and ask where to start it.` };
+  }
+
+  /**
    * `pickPlace` with the user's defaults: the default project when they named none, and of a project's places only those
    * on the default machine and in the default coding app (`preferred`), unless their words (`said`, and the project as
    * passed on) name another. The place comes back as `spokenPlaces` says it among all of them ("nix (Claude Code), on
    * Lattice"), so the readback says which one was picked.
    */
   private pickWithDefaults(project: string, given: Place[], said: string, placeId: string | null, defaults: NewThreadDefaults = NO_DEFAULTS): { place: Place } | { error: string } {
-    // A machine they named is where it starts, or nowhere: never another machine instead (29 November: "in Fenestra"
-    // started in Lattice's "No project", the default machine's).
-    const machine = machineSaid(`${project} ${said}`, knownMachines(given, this.d.adapter.connectionStatus?.() ?? []));
-    const there = machine ? given.filter((p) => placeParts(p).machine?.toLowerCase() === machine.toLowerCase()) : given;
-    if (machine && !there.length) return { error: `${machine} isn't connected right now (it may be asleep), so nothing was started. Say so, and ask whether to start it on another computer.` };
+    const there = this.onMachineSaid(given, `${project} ${said}`);
+    if ("error" in there) return there;
     const noProject = !project.trim() && saysNoProject(said) && there.some((p) => sayKey(placeParts(p).project) === sayKey(NO_PROJECT));
     const words = project.trim() || (noProject ? NO_PROJECT : "") || defaults.project || "";
     const found = pickPlace(words, spokenPlaces(preferred(there, defaults, `${project} ${said}`, placeId)), { said, placeId });
@@ -2092,9 +2130,8 @@ export class Proposals {
 
   /** Pick a place whose canonical project name matches `project` exactly (no fuzzy stripping of "project"/"repo"). */
   private pickExactProject(project: string, given: Place[], said: string, defaults: NewThreadDefaults = NO_DEFAULTS): { place: Place } | { error: string } {
-    const machine = machineSaid(said, knownMachines(given, this.d.adapter.connectionStatus?.() ?? []));
-    const there = machine ? given.filter((p) => placeParts(p).machine?.toLowerCase() === machine.toLowerCase()) : given;
-    if (machine && !there.length) return { error: `${machine} isn't connected right now (it may be asleep), so nothing was started. Say so, and ask whether to start it on another computer.` };
+    const there = this.onMachineSaid(given, said);
+    if ("error" in there) return there;
     const want = project.toLowerCase();
     const exact = there.filter((p) => cleanTodoProject(placeParts(p).project)?.toLowerCase() === want);
     if (!exact.length) {
@@ -3246,6 +3283,43 @@ export class Proposals {
     return !!t && tails.every((s) => s !== null && replyTo(s, t.handle, t.group ?? "", []));
   }
 
+  /**
+   * `name` is the beginning of `p`'s thread's name, at least two words of it, and fits no other thread: the voice shortens
+   * long ones ("the iPhone Duo screenshots thread") once it has said them whole.
+   */
+  private shortFor(p: Proposal, name: string, named: Named[]): boolean {
+    const t = p.targets[0];
+    if (p.targets.length !== 1 || !t) return false;
+    const [said, own] = [sayKey(name), sayKey(t.handle)];
+    if (said !== own && !(said.includes(" ") && own.startsWith(said + " "))) return false;
+    const r = pickAction(name, named.some((n) => n.id === t.itemId) ? named : [...named, { id: t.itemId, title: t.title ?? t.handle, handle: t.handle, group: t.group ?? "" }], this.d.settled?.() ?? []);
+    return r.kind === "none" || (r.kind === "match" && r.item.id === t.itemId);
+  }
+
+  /** Why the user's answer isn't a yes to `p`, with `spoken` the voice's words so far; null when it is (in English). */
+  private whyNotYes(p: Proposal, level: Level, spoken: string, user: UserTurn, retry: boolean): ToolResult | null {
+    if (level === "readback" && !heard(p, spoken, user.atSpoken)) {
+      return { error: `The user has not heard the full readback yet. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
+    }
+    // Message groups already used the user's cutoff above; the names and dates must precede it too.
+    if (user.atSpoken <= p.createdFrom || (level === "readback" && !heard({ mustHear: p.mustHear.filter((g) => g.message === undefined) }, spoken.slice(0, user.atSpoken)))) {
+      return { error: `The user has not answered the readback yet. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't answered yet" };
+    }
+    // From where its names were first read back: a revision of only the message keeps them (`propose`).
+    const namedFrom = Math.min(p.createdFrom, ...p.mustHear.filter((g) => g.message === undefined).map((g) => g.from));
+    if (level === "yes" && !namesTarget(p, spoken.slice(namedFrom, user.atSpoken))) {
+      return { error: `The user wasn't told what this changes before their yes. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
+    }
+    const context = `${p.readback} ${spoken.slice(namedFrom, user.atSpoken)}`;
+    const answer = answerTo(p, user, context);
+    if (!agrees(answer, p.action, context) ||
+      !agreesWithTarget(p, answer, () => p.action === "unsettle" ? this.d.settled?.() ?? [] : this.d.named()) ||
+      !this.agreesToQuestion(p, user, spoken, retry)) {
+      return { error: `The user has not clearly said yes. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't said yes" };
+    }
+    return null;
+  }
+
   private async confirmOnce(conversationId: string, id: string, by: "voice" | "tap"): Promise<ToolResult> {
     const p = this.d.store.proposal(id);
     if (!p || p.conversationId !== conversationId) return { error: "No such proposal. Propose the change first." };
@@ -3311,23 +3385,12 @@ export class Proposals {
         const no = this.confirmsIn(p, spoken, user);
         if (no) return no;
       } else {
-        if (level === "readback" && !heard(p, spoken, user.atSpoken)) {
-          return { error: `The user has not heard the full readback yet. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
-        }
-        // Message groups already used the user's cutoff above; the names and dates must precede it too.
-        if (user.atSpoken <= p.createdFrom || (level === "readback" && !heard({ mustHear: p.mustHear.filter((g) => g.message === undefined) }, spoken.slice(0, user.atSpoken)))) {
-          return { error: `The user has not answered the readback yet. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't answered yet" };
-        }
-        // From where its names were first read back: a revision of only the message keeps them (`propose`).
-        const namedFrom = Math.min(p.createdFrom, ...p.mustHear.filter((g) => g.message === undefined).map((g) => g.from));
-        if (level === "yes" && !namesTarget(p, spoken.slice(namedFrom, user.atSpoken))) {
-          return { error: `The user wasn't told what this changes before their yes. Say exactly this, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
-        }
-        if (!agrees(user.text, p.action, `${p.readback} ${spoken.slice(namedFrom, user.atSpoken)}`) ||
-          !agreesWithTarget(p, user.text, () => p.action === "unsettle" ? this.d.settled?.() ?? [] : this.d.named()) ||
-          !this.agreesToQuestion(p, user, spoken, retry)) {
-          return { error: `The user has not clearly said yes. Ask them: ${p.readback} Shall I go ahead?`, refused: "you hadn't said yes" };
-        }
+        const no = this.whyNotYes(p, level, spoken, user, retry);
+        // Read back in full, then only begun again: the yes is judged as if the voice had stopped there.
+        const named = this.d.named();
+        const others = named.filter((n) => n.id !== p.targets[0]?.itemId).map((n) => n.handle);
+        const again = no && !retry ? readAgainFrom(p, spoken.slice(p.createdFrom, user.atSpoken), others, (name) => this.shortFor(p, name, named), SAYS_IT.test(user.text)).map((at) => p.createdFrom + at) : [];
+        if (no && !again.some((at) => !this.whyNotYes(p, level, spoken.slice(0, at), { ...user, atSpoken: at }, retry))) return no;
       }
     }
     // Claim it before the first await: a second confirm or a cancel now sees "executing". How a send was agreed to is
@@ -3443,7 +3506,7 @@ export class Proposals {
    * A change the user made with a tap on the phone, signed in: the tap is their yes, so there's no readback. Carried out
    * as an agreed proposal is (the same checks, keys and receipt), and kept as a tap (`TAP`) for the timeline.
    */
-  async tap(action: TapAction, target: ProposalTarget, fields: Pick<Proposal["fields"], "until" | "message" | "keptId" | "keptIds" | "draftId" | "questionId" | "replyPrompt" | "questionKey" | "afterReply" | "approved" | "noted" | "guard" | "todoId">, requestId?: string): Promise<Proposal> {
+  async tap(action: TapAction, target: ProposalTarget, fields: Pick<Proposal["fields"], "until" | "message" | "keptId" | "keptIds" | "draftId" | "questionId" | "replyPrompt" | "questionKey" | "afterReply" | "approved" | "noted" | "guard" | "todoId" | "attachments">, requestId?: string): Promise<Proposal> {
     const now = this.now();
     const p: Proposal = {
       id: tapId(requestId), conversationId: TAP, action, targets: [target], fields,
@@ -3461,7 +3524,7 @@ export class Proposals {
    * (a tap has no call's settings). `title`: the thread's title made already (dictate-split.ts), so none is made as it
    * starts.
    */
-  async tapStart(target: string, message: string, requestId?: string, keptId?: string, how: Pick<Proposal["fields"], "approved" | "noted" | "todoId"> = {}, title?: string, audit?: { threadIds: string[]; scope: string }): Promise<Proposal | { error: string }> {
+  async tapStart(target: string, message: string, requestId?: string, keptId?: string, how: Pick<Proposal["fields"], "approved" | "noted" | "todoId" | "attachments"> = {}, title?: string, audit?: { threadIds: string[]; scope: string }): Promise<Proposal | { error: string }> {
     const start = parseNewThread(target);
     if (!start) return { error: "That new thread couldn't be read, so nothing was started." };
     if (!start.placeId) return { error: "Nothing was started: it has no project yet. Choose one, or start it in a call." };
@@ -3881,7 +3944,7 @@ export class Proposals {
     }
     const fresh = this.d.store.beginOperation(p.id, f.placeId!, "start_work", key);
     // The model as it was chosen before the yes: a retry under the same key sends the same one.
-    const action: Action = { kind: "start_work", placeId: f.placeId!, ...(f.title ? { title: f.title } : {}), message: f.message!, profile: f.profile!, ...(f.model ? { model: f.model.id } : {}) };
+    const action: Action = { kind: "start_work", placeId: f.placeId!, ...(f.title ? { title: f.title } : {}), message: f.message!, profile: f.profile!, ...(f.model ? { model: f.model.id } : {}), ...(f.attachments ? { attachments: f.attachments } : {}) };
     // What the thread is called until it's started: by its title, with its place, once it has one.
     const name = f.title ? `${f.title} in ${f.place}` : newThreadName(f.place);
     const checked = (fresh ? await this.check([action]) ?? changed() : null) ?? this.dispatchRefusal(p);
@@ -3960,10 +4023,10 @@ function guardDrift(snap: MemberSnap | undefined, item: WorkItem | undefined): s
   return d ? DRIFT_SAID[d.why] ?? "moved on since you decided" : null;
 }
 
-function replyAction(itemId: string, message: string, fields: Pick<Proposal["fields"], "questionId" | "replyPrompt">): Action {
+function replyAction(itemId: string, message: string, fields: Pick<Proposal["fields"], "questionId" | "replyPrompt" | "attachments">): Action {
   const prompt = fields.replyPrompt;
   const questionId = fields.questionId ?? (prompt?.kind === "input" ? prompt.id : null);
-  return { kind: "follow_up", itemId, message, ...(questionId ? { questionId } : {}), ...(prompt !== undefined ? { replyPrompt: prompt } : {}) };
+  return { kind: "follow_up", itemId, message, ...(questionId ? { questionId } : {}), ...(prompt !== undefined ? { replyPrompt: prompt } : {}), ...(fields.attachments ? { attachments: fields.attachments } : {}) };
 }
 
 function toAction(p: Proposal, itemId: string): Action {

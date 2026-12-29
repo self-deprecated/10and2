@@ -4,11 +4,10 @@ import type { Local } from "./local.ts";
 
 export const WORDING: [theirs: string | RegExp, ours: string][] = [
   [/Raise (`[\w.]+`) in this computer's policy file to allow it\./, "Run `10and2 agents` on this computer or raise $1 in connector.json."],
-  ["Raise `maxRuntimeMode` to `auto-accept-edits` or higher in its policy file to allow it.", "Run `10and2 agents` on this computer and raise the permission ceiling to accept edits or higher (or update `maxRuntimeMode` in connector.json)."],
-  ["Set `maxRuntimeMode` to `full-access` in its policy file to allow it.", "Run `10and2 agents` on this computer and set the permission ceiling to full access (or set `maxRuntimeMode` to `full-access` in connector.json)."],
-  ["Installing 10 & 2's Pi extension on this computer fixes", "Running 10and2 pi install on this computer fixes"],
+  ["or install the extension and start that Pi again.", "or run 10and2 pi install on this computer and start that Pi again."],
   ["Update 10 & 2's Pi extension to stop", "Update 10 & 2's Pi extension (`10and2 pi install`) to stop"],
   ["Installing 10 & 2's Copilot extension on this computer, then", "Running 10and2 copilot install on this computer, then"],
+  ["With 10 & 2's Cursor hook, a chat opened after that takes messages.", "After running 10and2 cursor install on this computer, a chat opened there takes messages."],
   ["then install the hooks again.", "then run 10and2 hooks install."],
   ["so sessions open in OpenCode can't be reached", "so sessions open in OpenCode can't be reached (10and2 opencode install)"],
 ];

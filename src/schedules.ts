@@ -154,6 +154,8 @@ export function parseSchedule(e: unknown): { id: string; schedule?: Schedule; re
   let action: Action;
   try { action = actionOf(e.action); } catch (err) { return invalid(describe(err)); }
   if (action.kind !== "follow_up" && action.kind !== "start_work") return invalid("Only a message or new work can be set up for later.");
+  // Files are kept a day, and a schedule may be due after that.
+  if (action.attachments) return invalid("Files can't be set up for later.");
   const w = e.when;
   let when: Schedule["when"];
   if (isObject(w) && "at" in w && only(w, ["at"]) && iso(w.at)) when = { at: w.at };

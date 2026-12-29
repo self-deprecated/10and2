@@ -28,7 +28,7 @@ test("a follow-up may carry the questionId it answers; the tool lists it, not re
   assert.throws(() => actionOf({ ...tap, requestId: "x" }), /Unknown action fields/);
   const schema = tools(["follow_up"]).find((t) => t.name === "follow_up")!.inputSchema as any;
   assert.equal(schema.properties.questionId.maxLength, MAX_QUESTION_ID);
-  assert.deepEqual([Object.keys(schema.properties), schema.required], [["itemId", "message", "questionId"], ["itemId", "message"]]);
+  assert.deepEqual([Object.keys(schema.properties), schema.required], [["itemId", "message", "questionId", "attachments"], ["itemId", "message"]]);
 });
 
 test("choices are the one question's own options, word for word, when it lists two or more", () => {

@@ -6,8 +6,9 @@ import { createServer } from "node:net";
 import type { TestContext } from "node:test";
 import { PiAdapter, sessionFolder } from "../../../src/pi/adapter.ts";
 import type { Options } from "../../../src/pi/adapter.ts";
-import { MARKER } from "../../../src/pi/extension.ts";
+import type { Proc } from "../../../src/acp/processes.ts";
 import type { Policy } from "../../../src/policy.ts";
+import { over } from "../over.mjs";
 import { nodeBin, nodeCommand, removeDir, SLOW, WINDOWS } from "../platform.ts";
 
 export const fakePi = resolve(import.meta.dirname, "pi.mjs");
@@ -19,7 +20,7 @@ export async function until(test: () => boolean | Promise<boolean>, ms = 3000) {
   throw new Error("Expected condition did not arrive");
 }
 
-type Opts = { policy?: Partial<Policy>; acceptanceTimeoutMs?: number; extension?: boolean; days?: number };
+type Opts = { policy?: Partial<Policy>; acceptanceTimeoutMs?: number; days?: number };
 
 /** A private Pi agent folder with sessions, a registry, a fake `pi`, and an adapter over them. */
 export function harness(t: TestContext, opts: Opts = {}) {
@@ -29,15 +30,15 @@ export function harness(t: TestContext, opts: Opts = {}) {
   // socket's 104 bytes; a user's, under ~/.pi, fits.
   const root = realpathSync(mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "pi-test-"))), agent = join(root, "agent"), cwd = join(root, "project");
   mkdirSync(join(cwd, ".git"), { recursive: true }); mkdirSync(join(agent, "sessions"), { recursive: true }); mkdirSync(join(agent, "10and2"), { recursive: true });
-  // The extension is there unless a test says otherwise: without it Driver won't continue a closed session.
-  if (opts.extension !== false) { mkdirSync(join(agent, "extensions")); writeFileSync(join(agent, "extensions", "10and2.ts"), `${MARKER}\n`); }
+  // The Pis running, as a test says: never this computer's own.
+  const running: { procs: Proc[]; failed: boolean } = { procs: [], failed: false };
   const old = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = agent;
   const logs: string[] = [], clock = { now: Date.now() };
   const policy: Policy = { brain: "wss://brain.invalid/connector", projects: [cwd], actions: ["follow_up", "settle", "snooze", "archive", "start_work"], maxRuntimeMode: "full-access", claude: false, t3: false, codex: false, opencode: false, pi: true, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   // Starting both the runner and fake Pi can take seconds on Windows. Use PiAdapter's
   // normal acceptance window unless the test is exercising a specific timeout.
   const options = { agentDir: agent, policy, db: join(root, "pi.db"), stateDir: join(root, "state"), piCommand: nodeCommand(fakePi), nodeBin, entryScript: runner, readCacheMs: 0,
-    now: () => clock.now, log: (s: string) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs, days: opts.days };
+    now: () => clock.now, log: (s: string) => logs.push(s), acceptanceTimeoutMs: opts.acceptanceTimeoutMs, days: opts.days, processes: () => running };
   const adapter = new PiAdapter(options);
   const all = [adapter];
   const servers: { close(): void }[] = [];
@@ -95,15 +96,15 @@ export function harness(t: TestContext, opts: Opts = {}) {
   // Acceptance precedes the detached runner's exit. On Windows the runner holds its
   // working folder open until it exits, even after Pi writes the last message.
   const finished = (id: string) => until(async () =>
-    (await adapter.list()).some((row) => row.id === id && row.status === "completed"));
+    (await adapter.list()).some((row) => row.id === id && row.status === "completed") && !(adapter as any).store.run(id));
   const calls = (): any[] => { try { return readFileSync(join(agent, "calls.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l)); } catch { return []; } };
   t.after(async () => {
     for (const a of all) await a.close();
     for (const s of servers) s.close();
-    for (const c of calls()) { try { process.kill(c.pid, "SIGTERM"); } catch { /* gone */ } }
+    over(agent);
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = old;
-    await pause(40); removeDir(root);
+    await pause(60); removeDir(root);
   });
-  return { root, agent, cwd, adapter, policy, options, clock, logs, session, completed, live, socketFor, calls, finished,
+  return { root, agent, cwd, running, adapter, policy, options, clock, logs, session, completed, live, socketFor, calls, finished,
     reopen: (more: Partial<Options> = {}) => { const a = new PiAdapter({ ...options, ...more }); all.push(a); return a; } };
 }

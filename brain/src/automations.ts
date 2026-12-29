@@ -455,12 +455,14 @@ export function parseRule(said: string, ctx: ParseContext): Parsed {
   if (!when) {
     const ready = /\b(?:is|it'?s|gets) (ready (?:for (?:me|us) )?to (?:test|try|review)|ready for (?:review|testing|me))\b/.exec(s);
     const judgeWords = /\bwhen (?:it|[\w .'-]+?) (?:says|thinks|reports|claims) (.+?)(?:,|$)/.exec(s);
+    // The app's own two checks, in its words however they're said (reader.ts `PRESETS`).
     if (ready) {
       when = { kind: "replies" };
-      and.push({ kind: "judge", prompt: `is ${ready[1]}` });
+      and.push({ kind: "judge", prompt: /review/.test(ready[1]) ? `is ${ready[1]}` : "is ready for me to test" });
     } else if (judgeWords) {
       when = { kind: "replies" };
-      and.push({ kind: "judge", prompt: `says ${judgeWords[1].trim()}` });
+      const says = judgeWords[1].trim();
+      and.push({ kind: "judge", prompt: /^(?:that )?(?:it'?s|it is|the work is|the work'?s) (?:all )?(?:done|finished|complete)$/.test(says) ? "says the work is complete" : `says ${says}` });
     } else if (/\bneeds (?:me|my input|you|my attention)\b/.test(s)) {
       when = { kind: "replies" };
       and.push({ kind: "needs_you" });

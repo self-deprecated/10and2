@@ -118,12 +118,12 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
   const t3Cli = env.T3_CLI ?? "t3";
   const cursorDir = cursorConfigDir(env);
   const cursorChats = join(cursorDir, "chats");
-  const cursorIdePresent = hasCursorDir(env);
+  const cursorIdePresent = hasCursorDir(env), grokHost = grokHostDir(env), grok = existsSync(grokHost);
   const userHome = env.HOME || env.USERPROFILE || home, antigravity = join(antigravityDir(userHome), "conversations");
   const gemini = geminiDir(env), copilot = copilotDir(env);
   const commands: [Agent, string][] = [["claude", "claude"], ["codex", "codex"], ["pi", "pi"], ["opencode", "opencode"], ["t3", t3Cli], ["gemini", "gemini"], ["copilot", "copilot"], ["cursor", "cursor-agent"], ["antigravity", "agy"]];
   const [claude, codex, pi, opencode, t3, geminiV, copilotV, cursor, agy] = await Promise.all(commands.map(([agent, bin]) => only && !only(agent) ? null : onPath(bin, env, answerMs, leave)));
-  const cursorMissingCli = (!only || only("cursor")) && cursor === null && cursorIdePresent;
+  const cursorMissingCli = (!only || only("cursor")) && cursor === null && cursorIdePresent && !grok;
   const found: Found[] = [
     { agent: "claude", name: NAMES.claude, installed: claude !== null || existsSync(join(claudeDir, "projects")), version: claude || null,
       sessions: recentFiles(join(claudeDir, "projects"), /\.jsonl$/, 1), open: liveRegistries(join(claudeDir, "sessions")) },
@@ -131,9 +131,10 @@ export async function detect(env: NodeJS.ProcessEnv = process.env, answerMs = pr
       sessions: (() => { try { return countSessions(codexHome, 14); } catch { return null; } })(), open: null },
     { agent: "pi", name: NAMES.pi, installed: pi !== null || existsSync(join(piDir, "sessions")), version: pi || null,
       sessions: recentFiles(join(piDir, "sessions"), /\.jsonl$/, 1), open: liveRegistries(join(piDir, "10and2")) },
-    // Cursor's CLI agent: each chat is `chats/<folder hash>/<id>/` with a meta.json Cursor rewrites as it changes.
-    { agent: "cursor", name: NAMES.cursor, installed: cursor !== null || existsSync(cursorChats), version: cursor || null,
-      sessions: recentFiles(cursorChats, /^meta\.json$/, 2), open: (() => { try { return openChats(cursorChats).size; } catch { return null; } })(),
+    // Cursor's CLI agent: each chat is `chats/<folder hash>/<id>/` with a meta.json Cursor rewrites as it changes. Grok Build,
+    // which it became, keeps one in each session's folder.
+    { agent: "cursor", name: NAMES.cursor, installed: cursor !== null || existsSync(cursorChats) || grok, version: cursor || null,
+      sessions: recentFiles(cursorChats, /^meta\.json$/, 2) + recentFiles(join(grokHost, "sessions"), /^meta\.json$/, 1), open: (() => { try { return openChats(cursorChats).size; } catch { return null; } })(),
       ...(cursorMissingCli ? { hint: "cursor-agent CLI not on PATH" } : {}) },
     { agent: "opencode", name: NAMES.opencode, installed: opencode !== null || existsSync(opencodeData), version: opencode || null, sessions: oc?.sessions ?? null, open: oc?.open ?? null },
     // Gemini CLI keeps no record of what's open: its running processes are counted instead.
@@ -163,12 +164,15 @@ function hasCursorDir(env: NodeJS.ProcessEnv = process.env): boolean {
   return [cursorConfigDir(env), cursorDataDir(env), join(home, ".cursor")].some((d) => existsSync(d));
 }
 
+/** Where Grok Build, which Cursor became, keeps its sessions once it has run here. */
+const grokHostDir = (env: NodeJS.ProcessEnv) => join(env.GROK_HOME?.trim() || join(env.HOME || env.USERPROFILE || homedir(), ".grok"), "agent-host");
+
 /**
  * Actionable warning when Cursor IDE (`~/.cursor`) is present or Cursor is enabled in settings, while the
  * `cursor-agent` CLI isn't on PATH. Null when `cursor-agent` is available or Cursor isn't relevant on this machine.
  */
 export function cursorCliWarning(env: NodeJS.ProcessEnv = process.env, enabled = false): string | null {
-  if (which("cursor-agent", env)) return null;
+  if (which("cursor-agent", env) || existsSync(grokHostDir(env))) return null;
   if (!enabled && !hasCursorDir(env)) return null;
   return "Cursor was detected on this computer, but the `cursor-agent` CLI isn't on PATH. 10 & 2 starts new work in Cursor through its CLI agent. Install it from https://cursor.com/cli, sign in with `cursor-agent login`, and verify with `cursor-agent --version`.";
 }

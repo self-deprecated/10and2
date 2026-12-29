@@ -11,6 +11,7 @@ import { hookLauncher } from "./command.ts";
 import { Ledger, ledgerHeld } from "./ledger.ts";
 import { Link } from "./link.ts";
 import { createAdapters } from "@self-deprecated/switchyard";
+import { Attachments } from "./attachments.ts";
 import { Expired, linkUrl, originOf, pair } from "./pair.ts";
 import { checkReply } from "./setup-check.ts";
 import { managed, requireOrigin } from "./managed.ts";
@@ -37,6 +38,8 @@ import { login as builderLogin, revoke as builderRevoke, TokenStore } from "./bu
 import { installPiExtension, piAgentDir, piExtensionStatus, uninstallPiExtension } from "./pi/extension.ts";
 import { runPiTurn } from "./pi/turn.ts";
 import { runAcpTurn } from "./acp/turn.ts";
+import { runCodexTurn } from "./codex/turn.ts";
+import { runGrokTurn } from "./cursor/turn.ts";
 import { copilotDir } from "./copilot/source.ts";
 import { copilotExtensionStatus, installCopilotExtension, uninstallCopilotExtension, updateCopilotExtension } from "./copilot/extension.ts";
 import { cursorDataDir } from "./cursor/paths.ts";
@@ -169,6 +172,8 @@ const TAKES: Record<string, { words: number; flags: string[] }> = {
   v0: { words: 1, flags: ["yes"] },
   "pi-turn": { words: 0, flags: [] },
   "acp-turn": { words: 0, flags: [] },
+  "codex-turn": { words: 0, flags: [] },
+  "grok-turn": { words: 0, flags: [] },
   "login-service": { words: 1, flags: ["managed-config", "service-name"] },
   brain: { words: 3, flags: ["port", "code", "name", "yes", "no-autostart", ...CHOOSING] },
   token: { words: 0, flags: [] },
@@ -198,9 +203,9 @@ const events = flags.has("events");
 if (events) console.log = console.error;
 const emit = (event: string, more: object = {}) => { if (events) process.stdout.write(JSON.stringify({ event, ...more }) + "\n"); };
 
-// Claude Code's hooks, Pi's turns and local agent CLI commands talk only to this computer, and start often.
+// Claude Code's hooks, Pi's, Codex's and Grok Build's turns and local agent CLI commands talk only to this computer, and start often.
 const SIGNAL_COMMANDS = new Set(["ask", "tell", "done", "wait", "cancel", "mcp", "instructions"]);
-if (!["hook", "pi-turn", ...SIGNAL_COMMANDS].includes(command ?? "")) useSystemNetwork();
+if (!["hook", "pi-turn", "codex-turn", "grok-turn", ...SIGNAL_COMMANDS].includes(command ?? "")) useSystemNetwork();
 
 try {
   if (command === "login-service" && sub === "connector" && flags.has("managed-config")) {
@@ -250,6 +255,8 @@ try {
     case "lovable": case "v0": await builderCommand(command as BuilderAgent); break;
     case "pi-turn": process.exitCode = await runPiTurn(); break; // the connector runs this; it must stay silent
     case "acp-turn": process.exitCode = await runAcpTurn(); break; // the connector runs this; it must stay silent
+    case "codex-turn": process.exitCode = await runCodexTurn(); break; // the connector runs this; it must stay silent
+    case "grok-turn": process.exitCode = await runGrokTurn(); break; // the connector runs this; it must stay silent
     // Windows runs this at login (service.ts runEntry); it must stay silent.
     case "login-service": {
       const job = [connectorJob(), BRAIN].find((j) => j.name === sub);
@@ -816,16 +823,16 @@ async function offerHelpers(choice: Choice) {
 }
 
 /**
- * Copilot's extension, asked for on its own: Copilot loads extensions only with its experimental features on, which it
- * turns on for everything Copilot does, so it's never added without a yes here (not with --yes, nor off a terminal).
+ * Copilot's extension, asked for on its own: Copilot loads extensions only with that setting of its on, which lets it
+ * load any others too, so it's never added without a yes here (not with --yes, nor off a terminal).
  */
 async function offerCopilotExtension(wanted: boolean) {
   let state;
   try { state = copilotExtensionStatus(copilotDir()).state; } catch { return; }
   if (!wanted || state === "installed" || state === "foreign") return;
   const later = `${cmd("10and2 copilot install")} adds it later.`;
-  if (flags.has("yes") || !process.stdin.isTTY) { note(dim(`10 & 2 reaches open Copilot CLI sessions with its Copilot extension, which needs Copilot's experimental features on: ${later}`)); return; }
-  if (!await confirm("Let 10 & 2 send to Copilot CLI sessions you have open, and answer their questions? It adds 10and2's Copilot extension and turns on Copilot's experimental features, which extensions need", true)) {
+  if (flags.has("yes") || !process.stdin.isTTY) { note(dim(`10 & 2 reaches open Copilot CLI sessions with its Copilot extension, which needs extensions turned on in Copilot: ${later}`)); return; }
+  if (!await confirm("Let 10 & 2 send to Copilot CLI sessions you have open, and answer their questions? It adds 10and2's Copilot extension and turns on extensions in Copilot", true)) {
     note(dim(`Not added. ${later}`)); return;
   }
   try { installCopilotExtension(copilotDir()); ok(`Copilot extension added ${dim(`· restart any open Copilot · ${cmd("10and2 copilot uninstall")} removes it`)}`); }
@@ -1075,7 +1082,10 @@ async function runConnector() {
     if (!tokens) { log(`${agent}: not signed in; \`10and2 ${agent} login\` signs in`); continue; }
     builders.push(new BuilderAdapter({ policy, builder: builderFor(agent, tokens, VERSION, store), db: join(stateDirectory(), `${agent}.db`), log }));
   }
+  const attachments = new Attachments(deviceOf(token, parseCredential(token)?.deviceId));
+  setInterval(() => attachments.sweep(), 3_600_000).unref();
   const { adapter, t3, claude, start } = createAdapters({
+    attachment: (id) => attachments.read(id),
     directory: stateDirectory(), policy, ledger, log: (s) => log(named(s)), entryScript: process.argv[1],
     label: "10and2-connector", client: { name: "10and2", title: "10 & 2", version: VERSION },
     hooks: { configDir: claudeDir(), path: process.platform === "win32" ? undefined : hookSocket()?.path },
@@ -1144,6 +1154,7 @@ async function runConnector() {
   };
   if (!managed()) await startSignals();
   link = new Link({
+    attachments,
     requireCeiling: !!managed(),
     onCeiling: ({ guard }) => {
       // Local has already intersected the server's restrictions with this installation's
@@ -1161,6 +1172,7 @@ async function runConnector() {
     },
     url: policy.brain, token, adapter, ledger, log, schedules, ...(useSignals ? { signals } : {}),
     onRevoked: () => {
+      try { attachments.forget(); } catch (e) { log(`attachments: ${describe(e)}`); }
       try { schedules.revoke(); } catch (e) { log(`schedules: ${describe(e)}`); }
       try { signals.revoke(); } catch (e) { log(`signals: ${describe(e)}`); }
     },
@@ -1451,6 +1463,8 @@ async function revoke(uninstalling = false) {
     if (existsSync(sigDb)) rmSync(sigDb, { force: true });
     rmSync(join(stateDirectory(), "cli.pipe"), { force: true });
   } catch { /* held by a running connector */ }
+  // Files sent over that connection, waiting for their messages.
+  rmSync(join(stateDirectory(), "attachments"), { recursive: true, force: true });
   await creds.delete(origin);
   rmSync(statusFile(), { force: true });
   if (cred) ok(`Forgot its key, and it no longer starts at login${uninstalling ? "" : ` ${dim(`· your settings stay in ${defaultPolicyPath()}; ${cmd("10and2 uninstall")} removes everything`)}`}`);
@@ -1701,16 +1715,16 @@ async function builderCommand(agent: BuilderAgent) {
   if (raw && !parsePolicy(JSON.stringify(raw))[agent]) note(dim(`It's off in this computer's settings: ${cmd("10and2 agents")} turns it on.`));
 }
 
-/** `10and2 copilot …`: 10and2's extension in Copilot's own extensions folder, with Copilot's experimental features on. */
+/** `10and2 copilot …`: 10and2's extension in Copilot's own extensions folder, with extensions turned on in Copilot. */
 function copilotCommand() {
   const dir = copilotDir();
   const s = sub === "install" ? installCopilotExtension(dir) : sub === "uninstall" ? uninstallCopilotExtension(dir) : sub === "status" ? copilotExtensionStatus(dir) : null;
   if (!s) throw new Error(`${cmd("10and2 copilot")} takes install, uninstall or status.`);
   say({
-    installed: `10and2's Copilot extension is installed (${s.path}), and Copilot's experimental features are on. A Copilot started from now on, in a folder you trust in it, can be reached; one already open needs restarting.`,
+    installed: `10and2's Copilot extension is installed (${s.path}), and extensions are turned on in Copilot. A Copilot started from now on, in a folder you trust in it, can be reached; one already open needs restarting.`,
     outdated: `An older copy of 10and2's Copilot extension is installed (${s.path}). ${cmd("10and2 copilot install")} updates it.`,
-    off: `10and2's Copilot extension is installed (${s.path}), but Copilot's experimental features are off, so Copilot doesn't load it. ${cmd("10and2 copilot install")} turns them on.`,
-    missing: `10and2's Copilot extension isn't installed${sub === "uninstall" ? " anymore" : ""}. ${cmd("10and2 copilot install")} adds it, and turns on Copilot's experimental features, which extensions need.`,
+    off: `10and2's Copilot extension is installed (${s.path}), but extensions are turned off in Copilot, so it doesn't load it. ${cmd("10and2 copilot install")} turns them on.`,
+    missing: `10and2's Copilot extension isn't installed${sub === "uninstall" ? " anymore" : ""}. ${cmd("10and2 copilot install")} adds it, and turns on extensions in Copilot.`,
     foreign: `${s.path} is another extension, not 10and2's, so it's left as it is.`,
   }[s.state]);
 }

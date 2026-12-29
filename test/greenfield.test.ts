@@ -397,6 +397,12 @@ test("Cursor missing-CLI warnings fire in setup, agents, status, and CursorAdapt
   assert.equal(cursorFound.installed, false);
   assert.match(describeFound(cursorFound), /cursor-agent CLI not on PATH/);
 
+  // Grok Build, which Cursor became, is Cursor here, and needs no cursor-agent.
+  const grok = { ...envNoCli, GROK_HOME: join(dir, "grok") }, session = join(dir, "grok", "agent-host", "sessions", "s1");
+  mkdirSync(session, { recursive: true }); writeFileSync(join(session, "meta.json"), "{}");
+  const { installed, sessions, hint } = (await detect(grok)).find((f) => f.agent === "cursor")!;
+  assert.deepEqual([installed, sessions, hint, cursorCliWarning(grok)], [true, 1, undefined, null]);
+
   // 1. `10and2 setup` with ONLY Cursor IDE (no CLI, no other agents): prints Cursor CLI warning before failing.
   const setupNone = spawnSync(NODE, [main, "setup", "--yes", "--no-autostart"], { env: envNoCli, encoding: "utf8", timeout });
   assert.notEqual(setupNone.status, 0);
@@ -496,8 +502,6 @@ test("Local and adapters return actionable maxRuntimeMode ceiling refusal errors
   assert.ok(whyCursor);
   assert.match(whyCursor, /10and2 agents/);
   assert.match(whyCursor, /maxRuntimeMode/);
-  const whyCursorNoAsk = await local.check({ kind: "start_work", placeId: cursorPlace.id, message: "Go", profile: { ...buildWorktree, runtimeMode: "approval-required" } });
-  assert.ok(whyCursorNoAsk);
-  assert.match(whyCursorNoAsk, /10and2 agents/);
-  assert.match(whyCursorNoAsk, /maxRuntimeMode/);
+  // With the least access it runs, and what needs approval is refused there.
+  assert.equal(await local.check({ kind: "start_work", placeId: cursorPlace.id, message: "Go", profile: { ...buildWorktree, runtimeMode: "approval-required" } }), null);
 });

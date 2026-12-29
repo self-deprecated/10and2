@@ -7,7 +7,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { nodeSql, type SqlDb } from "./sql.ts";
 import type { LaterCard } from "./later-lines.ts";
-import { readReplyPrompt, type FirstAsk, type ItemStatus, type LaunchProfile, type ReplyPrompt, type ReplyRef } from "./adapter.ts";
+import { readReplyPrompt, type Attachment, type FirstAsk, type ItemStatus, type LaunchProfile, type ReplyPrompt, type ReplyRef } from "./adapter.ts";
 import { askText, cleanPurpose } from "./purposes.ts";
 import type { Segment } from "./reading.ts";
 import type { Wait } from "./waits.ts";
@@ -114,6 +114,8 @@ export type Proposal = {
     deckWalkId?: string;
     /** A deep audit thread's start (triage.ts `deepAuditPrompt`): the threads it's given, kept once it starts (`Store.noteAudit`). */
     audit?: { threadIds: string[]; scope: string };
+    /** The files that go with a tapped send: names and sizes, never their bytes (docs/launch/attachments.md). */
+    attachments?: Attachment[];
     /** A To do item being handed to a thread (`propose.todo` / `POST /api/reply { todoId }`): auto-ticked once sent. */
     todoId?: string;
     /**
@@ -624,6 +626,11 @@ export class Store {
   /** Messages sent and threads started (carried out, wholly or partly) proposed since `since`, newest first. */
   sendsSince(since: number): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals WHERE action IN ('follow_up', 'start_work') AND state IN ('executed', 'partial') AND created_at >= ? ORDER BY created_at DESC").all(since) as any[]).map(rowToProposal);
+  }
+  /** The last message or new thread the user sent with a tap since `since`, whatever became of it; null for none. */
+  lastTapped(since: number): Proposal | null {
+    const row = this.db.prepare("SELECT * FROM proposals WHERE conversation_id = ? AND action IN ('follow_up', 'start_work') AND state NOT IN ('proposed', 'cancelled') AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(TAP, since);
+    return row ? rowToProposal(row as any) : null;
   }
   recentProposals(limit: number): Proposal[] {
     return (this.db.prepare("SELECT * FROM proposals ORDER BY created_at DESC LIMIT ?").all(limit) as any[]).map(rowToProposal);

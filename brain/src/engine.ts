@@ -84,9 +84,9 @@ import {
 import { anything, countsOf, happenedOf, toldOrder, type Opening } from "./brief-lines.ts";
 import { approveNoteOf } from "./faceid.ts";
 import { OFFLINE_MS, offlineAgo, offlineAt, offlineCaller, offlineFor, offlineNote, offlineOpening, offlineSince } from "./offline.ts";
-import { ACCOUNT_THREADS, accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
+import { ACCOUNT_THREADS, accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, NO_AI_CHECKS, NOT_THAT_CHECK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
 import { LATER_PREFIX, laterRules, type Later } from "./later.ts";
-import { acts, AUTO_PREFIX, AUTOS_MAX, firesOnAsks, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
+import { acts, AUTO_PREFIX, AUTOS_MAX, firesOnAsks, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoCond, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
 import { DEFAULT_PROFILES } from "./config.ts";
 import type { LaunchProfile } from "./adapter.ts";
 import { laterNoteOf, laterSaid, sentBatchNoteOf } from "./later-lines.ts";
@@ -183,10 +183,12 @@ export type EngineDeps = {
    * words; without it they're kept and shown "Does nothing yet". `needsYou`: a thread's turn judged by its card
    * (the briefing's classifier for that thread, `Briefing.needsYou`): yes, no, or null for unchecked. `judge`: a clause
    * of your own on a reply (op `rules_judge`). Without either, a line's judged half isn't run, and nothing is said of it.
+   * `judges`: the only clauses the judge may be asked about (reader.ts `rulesAI`); without it, any.
    */
   reader?: RulesReader;
   needsYou?: (itemId: string) => Promise<{ yes: boolean; reason: string | null } | null>;
   judge?: Judge;
+  judges?: (clause: string) => boolean;
   log: (m: string) => void;
   track?: Track;
   clock?: Clock;
@@ -1936,10 +1938,11 @@ export class Engine implements RingChannel {
             if (!r) continue;
           }
           // A judged duty keeps its own minute (the final reviews of 3.5: a call-back due at its grace sent it to its check
-          // at 6 s). Another duty telling it now tells its news anyway: no check. Else it waits for its minute.
+          // at 6 s). Another duty telling it now tells its news anyway: no check. Else it waits for its minute. A check that
+          // may call you is made all the same, and the other duty waits with it: one call, or its notification a minute on.
           const later = r.duties.filter((d) => isJudged(d) && d.from > now);
           if (later.length) {
-            if (!r.duties.some((d) => !isJudged(d) && d.from <= now && d.urgency !== "batched")) {
+            if ((!inCall && later.some((d) => d.calls)) || !r.duties.some((d) => !isJudged(d) && d.from <= now && d.urgency !== "batched")) {
               this.deferred.set(r.key, Math.min(...later.map((d) => d.from)));
               continue;
             }
@@ -3692,6 +3695,21 @@ export class Engine implements RingChannel {
     return c && c.kind === "judge" ? c.prompt : undefined;
   }
 
+  /** Whether this brain can make an AI check: a clause's only where its judge may be asked it (`judges`). */
+  private canCheck(c: AutoCond): boolean {
+    return c.kind === "judge" ? !!this.d.judge && (this.d.judges?.(c.prompt) ?? true) : !!this.d.needsYou;
+  }
+
+  /**
+   * Why an automation's AI check can't run here, for its refusal and its row's note: its level has none, or nobody here
+   * checks that. Null when it can, when it has none, and where no AI check is made at all (a demo world, 10 & 2 Business).
+   */
+  private noCheck(spec: UnifiedRuleSpec): string | null {
+    const c = spec.and?.find((x) => x.kind === "judge" || x.kind === "needs_you");
+    if (!c || !(this.d.judge || this.d.needsYou)) return null;
+    return !this.limits().judgedLines ? NO_AI_CHECKS : this.canCheck(c) ? null : NOT_THAT_CHECK;
+  }
+
   /**
    * An automation made (`POST /api/rules` with a spec, already checked: automations.ts `checkSpec`): kept, its threads
    * joined at once as they are now (a reply they have isn't news; the next is), so an idle thread is armed for its next
@@ -3719,12 +3737,14 @@ export class Engine implements RingChannel {
 
   /**
    * Why an automation can't be kept as `spec` says, made or changed, in its line (null: it can): nothing it does could
-   * reach the phone, a call on nothing running, a time's call or notification with no thread, a repeating time with no
-   * zone from the phone.
+   * reach the phone, an AI check that can't run here, a call on nothing running, a time's call or notification with no
+   * thread, a repeating time with no zone from the phone.
    */
   private autoRefusal(spec: UnifiedRuleSpec, now: number): string | null {
     const reaches = spec.then.some((t) => t.kind === "call" || t.kind === "notify");
     if (reaches && this.reach(now) === "kept") return this.keptLine();
+    const unchecked = this.noCheck(spec);
+    if (unchecked) return unchecked;
     if (spec.when.kind === "running_zero" && spec.then[0].kind === "call") return "Nothing running can send a notification, a message or a new thread, not a call.";
     if ((spec.when.kind === "at" || spec.when.kind === "every") && (spec.then[0].kind === "call" || spec.then[0].kind === "notify") && spec.scope.kind !== "threads") return "A time can call or notify you about a thread: choose one.";
     if (spec.when.kind === "every" && !this.phoneZone()) return "Open 10 & 2 on your phone once so it knows your time zone.";
@@ -4093,7 +4113,7 @@ export class Engine implements RingChannel {
     if (!item) return;
     // A question is news as it is: the AI check reads a reply.
     const judged = kind === "question" ? undefined : rule.spec.and?.find((c) => c.kind === "judge" || c.kind === "needs_you");
-    if (judged && !(this.limits().judgedLines && (judged.kind === "judge" ? !!this.d.judge : !!this.d.needsYou))) {
+    if (judged && !(this.limits().judgedLines && this.canCheck(judged))) {
       this.d.log(`engine: automation ${rule.id}'s AI check can't run here; ${item.id}'s reply isn't judged`);
       return;
     }
@@ -4228,7 +4248,7 @@ export class Engine implements RingChannel {
     const life = spec.lifetime;
     const until = life.kind === "once" && life.forMs !== undefined ? rule.made.at + life.forMs : 0;
     const p = rule.state.pending;
-    const note = p?.tail ? `Waiting for ${p.tail.handle} to reply` : p ? "Handing it to your computer" : undefined;
+    const note = p?.tail ? `Waiting for ${p.tail.handle} to reply` : p ? "Handing it to your computer" : this.noCheck(spec);
     return {
       id: rule.id, said: autoSentence(spec, names), ...(note ? { note } : {}), leftMs: until ? Math.max(0, until - now) : 0, until, ...(until ? {} : { timed: true as const }),
       ring: calls && !!this.d.ringer?.canRing(), wouldRing: calls, canChange: true, threadIds: threadIdsOf(spec),
@@ -5154,7 +5174,7 @@ export class Engine implements RingChannel {
     const limits = this.limits();
     return {
       canRing: !!this.d.ringer?.canRing(), perDay: limits.ring === true ? null : limits.ring.perDay, named: limits.named, zone: this.phoneZone(), focusEver: this.focus().ever,
-      judged: this.d.needsYou || this.d.judge ? limits.judgedLines : null,
+      judged: this.d.needsYou || this.d.judge ? limits.judgedLines : null, needsYou: this.d.needsYou ? limits.judgedLines : null,
     };
   }
 
@@ -5524,7 +5544,7 @@ export class Engine implements RingChannel {
             if (cur) Object.assign(view, { status: NEEDS_OK, reading: `${notYetOf(rule)}${this.sameNameTail(rule)}`, section: "allow", allow: { ask: allowAsk(cur.rule), reading: cur.reading, night: !!cur.rule.night } });
             else Object.assign(view, { status: CANT_CALL, reading: cantCallOf(rule), section: quietSection(rule) });
           } else {
-            const judged = judgedOf(rule) !== null;
+            const judged = judgedOf(rule) === "only" || (judgedOf(rule) === "also" && !!c.needsYou);
             const lastDay = now - row.at >= 86_400_000 && now_.section !== "holds" ? this.lastDay(row.id, now) : null;
             // A call you allowed: Stop calls; by day only (Only by day on a line that says the night, or a spoken yes), its
             // day reading and "By day".
@@ -5552,7 +5572,7 @@ export class Engine implements RingChannel {
       const counts = section !== "holds" || ex.n === 9;
       const lastDay = counts && row && now - row.at >= 86_400_000 ? this.lastDay(row.id, now) : null;
       const detail = status === "Tells you" || status === "Can call you" ? countDetail(lastDay) : status === "Holds back" ? holdDetail(ex) : null;
-      const checks = ex.n === 1 && row && c.judged ? { checks: this.checksOf(row.id, now) } : {};
+      const checks = ex.n === 1 && row && c.needsYou ? { checks: this.checksOf(row.id, now) } : {};
       lines.push({ at: l.at, kind: "rule", text: l.text, n, example: ex.n, status, ...(detail ? { detail } : {}), reading, section, ...(ex.n === 9 ? { also: "calls" as const } : {}), ...(counts ? { lastDay } : {}), ...checks });
     }
     // Example 2 second, with the busiest project's name, when the account has one (Fable, topic 4).
@@ -5954,7 +5974,7 @@ export class Engine implements RingChannel {
   /** Whether a line's judged half runs now: the level has judged lines, and this brain can check them. */
   private judging(rule: LineRule): boolean {
     if (!this.limits().judgedLines) return false;
-    return rule.example === 13 ? !!this.d.judge : !!this.d.needsYou;
+    return this.canCheck(rule.example === 13 ? { kind: "judge", prompt: rule.params.judge ?? "" } : { kind: "needs_you" });
   }
 
   private joinLine(rule: LineRule, keys: Map<string, string | null>, now: number): Fire[] {
@@ -6188,7 +6208,10 @@ export class Engine implements RingChannel {
         }
         const clauses = pending(r).filter((d) => d.judged === "judge");
         if (clauses.length) {
-          const rep = this.d.adapter.report ? await this.d.adapter.report(r.news.itemId).catch(() => null) : null;
+          const read = this.d.adapter.report ? await this.d.adapter.report(r.news.itemId).catch(() => null) : null;
+          // An earlier turn's reply (its computer hasn't sent this one yet) is no answer about this turn: unchecked.
+          const wrote = read?.reply ? Date.parse(read.reply.at) : NaN;
+          const rep = Number.isFinite(wrote) && runAt > 0 && wrote + RUN_ENDS_MS < runAt ? null : read;
           for (const d of clauses) {
             const clause = this.lineRules().find((x) => x.id === d.rule)?.params.judge ?? this.autoJudge(d.rule);
             const asked = !!clause && !!rep && !!this.d.judge && start();
@@ -6415,10 +6438,11 @@ export class Engine implements RingChannel {
   /**
    * A reach-out a line calls for now (example 12's failure: a due duty that calls), if it may ring. The gate is here, at
    * ring time: a call in your own words rings only while you allow its reading now, through the night only if you
-   * allowed that too (engine.md §11, 3.5, "Allowing a call").
+   * allowed that too (engine.md §11, 3.5, "Allowing a call"); one that waits on an AI check, only on its yes, never on
+   * another rule's.
    */
   private lineCalls(r: ReachOut, now: number): boolean {
-    const calls = r.duties.filter((d) => d.calls && d.via === "rule" && d.from <= now && !d.red).map((d) => ({ d, ok: this.consentFor(d.rule) })).filter((c) => c.ok.call);
+    const calls = r.duties.filter((d) => d.calls && d.via === "rule" && d.from <= now && !d.red && (!d.judged || d.judged === "yes")).map((d) => ({ d, ok: this.consentFor(d.rule) })).filter((c) => c.ok.call);
     // Each line's call on its own (Fable, the ninth reviews: one that may not ring silenced another that may): through
     // the night line only for a line that says so (example 12's "even at night"; stage 3.5's `night`), and one allowed by
     // day only never from 23:00 to 07:00 (the eighth reviews), nor one allowed by voice (the tenth).

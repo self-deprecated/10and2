@@ -359,12 +359,37 @@ export type LaunchProfile = {
   interactionMode: "default" | "plan";
 };
 
+/** The most files one message carries, and the most bytes in each (docs/launch/attachments.md). */
+export const ATTACHMENTS_MAX = 5;
+export const ATTACHMENT_BYTES = 10 << 20;
+/**
+ * A file that goes with a message. `id`: the SHA-256 of its bytes, in lower-case hex. The computer has the bytes
+ * already (`Adapter.putAttachment`), by that id; the brain keeps none. `type`: its MIME type; `size`, in bytes.
+ */
+export type Attachment = { id: string; name: string; type: string; size: number };
+type Attached = { attachments?: Attachment[] };
+export const isAttachmentId = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+
+/** A message's files as a phone or the brain gave them, only their own fields: null when any can't be used. */
+export function readAttachments(value: unknown): Attachment[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > ATTACHMENTS_MAX) return null;
+  const files = value.map((v): Attachment | null => {
+    if (!v || typeof v !== "object") return null;
+    const { id, name, type, size } = v as Partial<Attachment>;
+    // A name is only ever shown and given to the agent; still, none that reads as a folder's.
+    if (!isAttachmentId(id) || typeof name !== "string" || !name.trim() || name.length > 200 || /[\p{Cc}/\\]/u.test(name)) return null;
+    if (typeof type !== "string" || type.length > 100 || !/^[\w.+-]+\/[\w.+-]+$/.test(type)) return null;
+    return Number.isInteger(size) && size! >= 1 && size! <= ATTACHMENT_BYTES ? { id, name: name.trim(), type: type.toLowerCase(), size: size! } : null;
+  });
+  return files.every((f) => f !== null) && new Set(files.map((f) => f.id)).size === files.length ? files : null;
+}
+
 export type Action =
   /**
    * `questionId`: an answer to that question only (a tap or a reply to a known input prompt). The computer sends it only while the
    * thread asks that question by the work system's latest view, so an answer to one question never answers the next.
    */
-  | { kind: "follow_up"; itemId: string; message: string; questionId?: string; /** Checked again on the computer after permissions. */ replyPrompt?: ReplyPrompt }
+  | { kind: "follow_up"; itemId: string; message: string; questionId?: string; /** Checked again on the computer after permissions. */ replyPrompt?: ReplyPrompt } & Attached
   | { kind: "settle"; itemId: string }
   | { kind: "snooze"; itemId: string; until: string }
   /** Undoing a snooze or a settle: only from a tap on the phone, never by voice. */
@@ -378,7 +403,7 @@ export type Action =
    * `generateTitle`; Claude Code by itself). `model`: one of the place's `models` by its `id`, only to a connector whose
    * start_work schema lists it; none: the coding app's own default, as before.
    */
-  | { kind: "start_work"; placeId: string; title?: string; message: string; profile: LaunchProfile; model?: string };
+  | { kind: "start_work"; placeId: string; title?: string; message: string; profile: LaunchProfile; model?: string } & Attached;
 
 export type ActionKind = Action["kind"];
 
@@ -594,6 +619,10 @@ export interface Adapter {
    * Performs one action. The same key must never perform it twice, so a retry after a dropped
    * connection is safe.
    */
+  /** Why a message to `target` (an item, or a place new work starts in) can't carry files now, as a sentence, or null. */
+  attachmentRefusal?(target: string): string | null;
+  /** Hands the computer holding `target` a file's bytes, for a message sent after it. Throws, in words, when it can't. */
+  putAttachment?(target: string, id: string, bytes: Uint8Array): Promise<void>;
   /** Why this action cannot be done right now, in words for the voice model, or null. */
   check?(action: Action): Promise<string | null>;
   execute(action: Action, idempotencyKey: string): Promise<Receipt>;

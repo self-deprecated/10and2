@@ -20,7 +20,7 @@ import { modelDecisionExtractor } from "./decisions-extract.ts";
 import { modelTriageCluster } from "./triage.ts";
 import { modelTitler } from "./titles.ts";
 import { modelPurposer } from "./purposes.ts";
-import { modelJudge, modelReader, rulesAI } from "./reader.ts";
+import { modelJudge, modelReader, PRESETS_SHIP, rulesAI } from "./reader.ts";
 import { startServer, type DemoWorlds, type ServerDeps } from "./server.ts";
 import { wake, wire } from "./world.ts";
 import { Ringer } from "./ring.ts";
@@ -134,10 +134,11 @@ if (cfg.demo === "only") {
   // one timer, at `engine.due()`, keeps the rules' time: the waits' too, which no longer poll.
   const ringer = new Ringer({ waits, store, log, track: analytics.track, names: () => privacyOf(store).names });
   // Stage 3.5: "needs my input"'s judged half by the thread's card, only once Jordan says (reader.ts `NEEDS_YOU_SHIPS`);
-  // your own words read, and their clauses judged, only while the reader's eval says so (`READER_SHIPS`).
+  // your own words read, and their clauses judged, only while the reader's eval says so (`READER_SHIPS`); the app's two
+  // conditions judged on their own switch (`PRESETS_SHIP`).
   const engine = new Engine({
     adapter, store, waits, ringer, later, name: (i) => briefing.names().get(i.id) ?? i.title, read: questionReader(briefing, adapter), log, track: analytics.track,
-    ...rulesAI({ needsYou: (id) => briefing.needsYou(id), reader: () => modelReader(spending("rules_reader"), cfg.classifyModel), judge: () => modelJudge(spending("rules_judge"), cfg.classifyModel) }),
+    ...rulesAI({ needsYou: (id) => briefing.needsYou(id), reader: () => modelReader(spending("rules_reader"), cfg.classifyModel), judge: () => modelJudge(spending("rules_judge"), cfg.classifyModel), presets: PRESETS_SHIP }),
   });
   // A machine's report wakes the briefing, the waits and the engine, as the cloud's does (docs/launch/engine.md §7).
   wake(adapter, briefing, waits, engine);

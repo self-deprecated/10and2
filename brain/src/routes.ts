@@ -320,6 +320,12 @@ export const ROUTES: Route[] = [
       body("todoId", "todo", { with: { id: "<own:thread>", text: "Ship it tonight.", requestId: "<fresh>" } })],
     idempotent: { key: "requestId" },
   },
+  // Files for a message (docs/launch/attachments.md): whether they can go there, and each one's bytes.
+  { method: "GET", path: "/api/attachments", access: "signed_in", by: "brain", where: "both", query: "to=t-12", ids: [query("to", "thread")] },
+  {
+    method: "PUT", path: "/api/attachments/:sha256", access: "signed_in", by: "brain", where: "both", query: "to=t-12", body: {}, ids: [query("to", "thread")],
+    idempotent: { key: "the bytes' own hash", tested: ["connector/test/attachments.test.ts", "over the link: a file larger than a stretch arrives whole, and the message that names it goes with it"] },
+  },
 
   // User tasks & notes ("To do").
   { method: "GET", path: "/api/todos", access: "signed_in", by: "brain", where: "both", ids: [query("conversationId", "conversation")] },
@@ -468,8 +474,11 @@ export const ROUTES: Route[] = [
   },
 ];
 
-/** A route's path with each `:name` filled in with a value every route's pattern takes. */
-export const samplePath = (r: Route) => r.path.replace(/:n\b/g, "0").replace(/:\w+/g, "0123456789abcdef01234567");
+/**
+ * A route's path with each `:name` filled in with a value every route's pattern takes; a file's name, the hash of the
+ * sample body it's sent with (`{}`).
+ */
+export const samplePath = (r: Route) => r.path.replace(/:sha256\b/g, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a").replace(/:n\b/g, "0").replace(/:\w+/g, "0123456789abcdef01234567");
 
 /** Placeholders written either way (`:id`, `<id>`) are the same for comparing. */
 export const pathKey = (path: string) => path.replace(/(:\w+|<\w+>)/g, ":");

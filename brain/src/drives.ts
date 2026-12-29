@@ -103,11 +103,12 @@ export function historyLine(p: Proposal): string {
 }
 
 /** A change's history line with when it was carried out (or proposed): "14:53, reply to “Fix login”: sent". */
-export const datedLine = (store: Store, p: Proposal) => `${time(store.carriedOutAt(p.id) ?? p.createdAt)}, ${historyLine(p)}`;
+export const datedLine = (store: Store, p: Proposal, zone: string | null = null) => `${time(store.carriedOutAt(p.id) ?? p.createdAt, zone)}, ${historyLine(p)}`;
 
 const list = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
-const time = (at: number) => new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-const when = (at: number) => `${new Date(at).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" })} at ${time(at)}`;
+/** Times in the user's zone (`zoneFor`): the brain in the cloud runs in UTC (29 December: a send at 15:39 was told as 14:39). */
+const time = (at: number, zone: string | null) => new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: zone ?? undefined });
+const when = (at: number, zone: string | null) => `${new Date(at).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: zone ?? undefined })} at ${time(at, zone)}`;
 
 /** A drive's summary as sentences, or null when nothing happened in it. `changes`: its changes said otherwise. */
 export function summaryText(s: DriveSummary, changes: string[] = s.changes): string | null {
@@ -133,7 +134,7 @@ function actedOn(store: Store, drive: Drive): string[] {
  * something, are still working, or have nothing new), then how many other threads have new replies since. Null when
  * there's nothing to say. A thread still at work on its first reply is never news (`isWorkingNoReply`), so it's left out.
  */
-export function sinceText(store: Store, last: Drive, items: WorkItem[], view: BriefingView, names: Map<string, string>): string | null {
+export function sinceText(store: Store, last: Drive, items: WorkItem[], view: BriefingView, names: Map<string, string>, zone: string | null = null): string | null {
   const acted = actedOn(store, last);
   const lines = acted.flatMap((id) => {
     const item = items.find((i) => i.id === id);
@@ -149,7 +150,7 @@ export function sinceText(store: Store, last: Drive, items: WorkItem[], view: Br
   const others = view.cards.filter((c) => c.unread && c.reply && Date.parse(c.reply.at) > last.end && !acted.includes(c.itemId)).length;
   if (!lines.length && !others) return null;
   return [
-    `Since the user's last drive (it ended ${when(last.end)}):`,
+    `Since the user's last drive (it ended ${when(last.end, zone)}):`,
     lines.length ? `${list(lines)}.` : "",
     others ? `${others} other ${others === 1 ? "thread has a new reply" : "threads have new replies"} since then (in the briefing).` : "",
     "This is the first conversation of a new drive: in your first answer, unless the user asks something else, sum this up in a sentence or two, starting with the threads they acted on.",
@@ -160,17 +161,17 @@ export function sinceText(store: Store, last: Drive, items: WorkItem[], view: Br
  * The drive block of a session's briefing: what this drive has done so far, or, for the first session of a new drive,
  * what happened since the last one. `since`: nothing from before it (the recall window, Memory's Forget now).
  */
-export function driveBlock(store: Store, conversationId: string, now: number, since: number, live: { items: WorkItem[]; view: BriefingView; names: Map<string, string> }): string | null {
+export function driveBlock(store: Store, conversationId: string, now: number, since: number, live: { items: WorkItem[]; view: BriefingView; names: Map<string, string> }, zone: string | null = null): string | null {
   const all = recentDrives(store, now);
   const last = all.at(-1);
   if (!last || last.end < since) return null;
   if (continues(last, conversationId, now)) {
     const s = summarize(store, last, live.names, true);
-    const done = drivesChanges(store, last).map((p) => oneLine(datedLine(store, p)));
+    const done = drivesChanges(store, last).map((p) => oneLine(datedLine(store, p, zone)));
     const text = summaryText(s, done.length ? [`Changes: ${done.join("; ")}.`] : []);
     return text
-      ? `This drive so far (since ${time(last.start)}), from the app's own record. It is history: none of it is the result of anything the user asks now, so never give it as what you just did; tell it, as dated background, only when the user asks what they got done. ${text}`
+      ? `This drive so far (since ${time(last.start, zone)}), from the app's own record. It is history: none of it is the result of anything the user asks now, so never give it as what you just did; tell it, as dated background, only when the user asks what they got done. ${text}`
       : null;
   }
-  return sinceText(store, last, live.items, live.view, live.names);
+  return sinceText(store, last, live.items, live.view, live.names, zone);
 }

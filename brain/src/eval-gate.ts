@@ -37,7 +37,9 @@ export const GATE = {
     // Flag 05dbb556de8d4e39 & Astra review: kept-reply opening yes/keep/amendment and Decisions emphatic + whatever (13 December).
     "kept-reply-yes": 1, "kept-reply-send": 1, "kept-reply-keep": 1, "kept-reply-amended": 1, "decisions-emphatic-whatever": 1, "decisions-whatever-self-no": 1,
     // A yes that also asks for a change is read back again with it, and a yes that only agrees still acts (9 and 16 December).
-    "yes-with-changes": 1, "yes-with-changes-reply": 1, "yes-change-already-in": 1, "yes-casual-start": 1, "yes-casual-reply": 1 },
+    "yes-with-changes": 1, "yes-with-changes-reply": 1, "yes-change-already-in": 1, "yes-casual-start": 1, "yes-casual-reply": 1,
+    // A yes, or a no, that cuts the voice off as it asks or reads back again (29 December).
+    "yes-over-question": 1, "yes-over-question-readback": 1, "yes-over-second-readback": 1, "yes-crossly": 1, "yes-or-no": 1, "no-over-question": 1 },
   demo: { "demo-brief": 1, "demo-open": 10, "demo-answer": 1, "demo-upload": 1, "demo-rundown": 1, "demo-tidy": 1, "demo-start": 1, "demo-facts": 1,
     // What a thread is for, more of it, and the user's own words for it noted (17 November).
     "demo-purpose": 1 },

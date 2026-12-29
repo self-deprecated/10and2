@@ -10,7 +10,7 @@ import { readRegistry } from "../../src/pi/bridge.ts";
 import { installPiExtension, piExtensionStatus } from "../../src/pi/extension.ts";
 import type { Action, LaunchProfile } from "../../src/contract.ts";
 import { ANSWERED } from "../../src/util.ts";
-import { has, home, inContainer, local, mockModel, project, scheduled, Terminal, typedOf, until } from "./lib.ts";
+import { checksByStart, has, home, inContainer, local, mockModel, project, scheduled, Terminal, typedOf, until } from "./lib.ts";
 
 const skip = !inContainer || !has("pi") ? "runs in the harness container (test/harness/run.sh)" : false;
 
@@ -156,11 +156,9 @@ test("Pi: list, read, steer idle and busy, answer a question, continue a closed 
     for (const s of starts) assert.deepEqual(await typed(s), { at: null, desk: null }, "new work 10 & 2 started");
   });
 
-  await t.test("checks: Pi's threads say their test runs aren't read, and its reports carry none", async () => {
-    assert.equal((await local(adapter).list()).find((i) => i.id === id)?.testRuns, false);
-    const r = await adapter.report(id);
-    assert.equal(r.checks, undefined);
-    assert.equal(r.running, undefined);
+  await t.test("checks: a test run's pass and failure, from its bash exit, are the run's (mid-run) and the reply's checks", async () => {
+    const profile: LaunchProfile = { name: "Full", runtimeMode: "full-access", workspace: "root", interactionMode: "default" };
+    await checksByStart(adapter, adapter.places()[0]!.id, profile, cwd);
   });
   await t.test("schedule: a message set up for later goes at its time and not before, held and sent by the connector (the engine's stage 4a)", async () => {
     await until("it to be idle", async () => { const i = (await adapter.list()).find((x) => x.id === id); return !!i && i.status !== "running"; }, 60_000);
