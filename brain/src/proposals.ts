@@ -509,6 +509,61 @@ function inOrder(wanted: string[], said: string[]): number {
   return counts[said.length];
 }
 
+/** The voice has gone on from a message to asking about it, or closed its quotes. */
+const ASKED_AFTER = /\b(?:shall|should|can) i\b|\b(?:send|start) (?:it|that|this)\b|\bwant me to\b|\blike me to\b|\bready to (?:send|start)\b|\bsay yes\b|\byes or no\b|[.!?]["”]?\s+(?:shall|should|send|start|do|want|okay)\W*$/gi;
+/** `s` as words said in order, without what's never read out as written: links, paths and commit ids. */
+const saidWords = (s: string) => speechTokens(messageText(s.replace(/\b\w+:\/\/\S+|(?:^|\s)[~.]?\/\S+|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi, " ")
+  .replace(/\uE000/g, " "))).filter((w) => !isMark(w));
+
+/**
+ * Whether `said`, a reading of `message`, leaves part of it out: three words together with nothing said in their place,
+ * two at its end, or a "not". Words said differently are still said, and one word dropped in the middle changes nothing.
+ */
+function leavesOut(message: string, said: string): boolean {
+  const [want, got] = [saidWords(message), saidWords(said)];
+  // Longest common subsequence, kept whole: the gaps between its matches are what was left out, or said another way.
+  const n = got.length + 1;
+  const best = new Uint16Array((want.length + 1) * n);
+  for (let i = want.length - 1; i >= 0; i--) for (let j = got.length - 1; j >= 0; j--) {
+    best[i * n + j] = want[i] === got[j] ? best[(i + 1) * n + j + 1] + 1 : Math.max(best[(i + 1) * n + j], best[i * n + j + 1]);
+  }
+  let left = 0;
+  let instead = 0;
+  for (let i = 0, j = 0; i < want.length;) {
+    if (j < got.length && want[i] === got[j]) {
+      left = instead = 0;
+      i++; j++;
+    } else if (j < got.length && best[i * n + j + 1] >= best[(i + 1) * n + j]) {
+      instead++; j++;
+    } else {
+      left++; i++;
+      if (left - instead >= (i === want.length ? 2 : 3)) return true;
+    }
+  }
+  const wantedNo = negations(message);
+  return inOrder(wantedNo, negations(said)) < wantedNo.length;
+}
+
+/**
+ * The voice read `p`'s message to its end and left some of it out. On 29 December, in 5 of about 60 live calls, the backend
+ * proposed "…before the rollout, then rerun the rollout", which nobody had asked for, and read back "…before the rollout":
+ * the yes sent words the user never heard. A readback the user cut off is theirs to have cut off: their yes stands.
+ */
+export function unheardWords(p: Pick<Proposal, "readback" | "createdFrom" | "fields">, spoken: string): boolean {
+  const { message } = p.fields;
+  if (typeof message !== "string" || !p.readback.includes(`this message: "${message}"`)) return false;
+  const parts = spoken.slice(p.createdFrom).split(/\bthis\s+message\b\s*:?/i);
+  // Each reading up to where the message ends: its closing quote (the first can follow "this message." or "… colon"), or the first question that isn't one of its own.
+  const own = [...message.matchAll(ASKED_AFTER)].length;
+  const readings = (parts.length > 1 ? parts.slice(1) : parts).map((said) => {
+    const asked = [...said.matchAll(ASKED_AFTER)][own]?.index ?? Infinity;
+    const quote = /["“”]/.test(message) ? -1 : said.replace(/^(?:[\s:;.,–—-]|colon\b)*["“”]/i, (q) => " ".repeat(q.length)).search(/["”](?=[.!?,]*(?:\s*$|\s*\p{Lu}))/u);
+    const end = Math.min(asked, quote < 0 ? Infinity : quote);
+    return { said: said.slice(0, end), finished: end < Infinity };
+  });
+  return readings.at(-1)!.finished && readings.every((r) => leavesOut(message, r.said));
+}
+
 /** A short question about the proposed action can omit its name. */
 function confirmsIt(q: ConfirmationQuestion, verb: string) {
   return q.general || (q.action.startsWith(verb + " ") &&
@@ -3391,6 +3446,9 @@ export class Proposals {
         const others = named.filter((n) => n.id !== p.targets[0]?.itemId).map((n) => n.handle);
         const again = no && !retry ? readAgainFrom(p, spoken.slice(p.createdFrom, user.atSpoken), others, (name) => this.shortFor(p, name, named), SAYS_IT.test(user.text)).map((at) => p.createdFrom + at) : [];
         if (no && !again.some((at) => !this.whyNotYes(p, level, spoken.slice(0, at), { ...user, atSpoken: at }, retry))) return no;
+        if (!retry && unheardWords(p, spoken.slice(0, user.atSpoken))) {
+          return { error: `The readback left out some of the message, so the user hasn't heard all of what would be sent. Say exactly this, every word of the message, then ask again: ${p.readback}`, refused: "it hadn't been read back yet" };
+        }
       }
     }
     // Claim it before the first await: a second confirm or a cancel now sees "executing". How a send was agreed to is

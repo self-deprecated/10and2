@@ -231,7 +231,7 @@ export const TOOLS = [
       properties: {
         action: { enum: ["follow_up", "settle", "unsettle", "snooze", "archive", "stop", "settle_subagents", "start_work"] },
         handles: { type: "array", items: { type: "string" } },
-        message: { type: ["string", "null"] },
+        message: { type: ["string", "null"], description: "follow_up and start_work: only what the user asked to say, in their words or a faithful shorter wording. Never add a step, condition, request, approval or detail they didn't say, even one the thread's reply offers or asks about. Otherwise null" },
         until: { type: ["string", "null"], description: "snooze: YYYY-MM-DD or YYYY-MM-DDTHH:MM, local time; otherwise null" },
         project: { type: ["string", "null"], description: `start_work: the project, in the user's words, with its machine if they said one; ${NO_PROJECT_ARG}` },
         profile: { type: ["string", "null"], description: "start_work: a launch profile's name, or null for the default" },
@@ -1618,8 +1618,10 @@ export async function runTool(
     readingVoice?: string;
     /** Whether the user has said anything in this session: the tools in `BEFORE_THE_USER` are refused until they have. */
     userSpoke?: () => boolean;
-    /** Every group lookup guards changes, even when the backend checked the inventory on its own. */
+    /** A group lookup guards the changes after it, once the user asked about a group (`groupAsked`). */
     groupLookup?: "current" | "previous";
+    /** False when neither this turn nor the last asked about a group, nor looked up one that exists. */
+    groupAsked?: boolean;
     /** The user's group question, a filter on group membership, or a follow-up to one. */
     groupScope?: "current" | "previous";
     /** Names and disambiguation labels offered for a follow-up. Membership always comes from a new lookup. */
@@ -1769,7 +1771,10 @@ export async function runTool(
     const said = ctx.lastSaid?.() ?? "";
     const explicit = args.thread_group != null || args.ungrouped === true;
     const groupQuestion = ctx.groupScope === "current" || asksForGroup(said, () => deps.briefing.allItems(), ctx.groupScope === "previous");
-    if (explicit || groupQuestion || (changesThreads && (ctx.groupLookup || ctx.groupScope))) {
+    // The backend can look groups up unasked ("Tell the Fast-Lane thread to…", 29 December). That alone doesn't refuse a
+    // message, which is still read back; every other change is kept from a thread the user never named.
+    const unasked = name === "propose" && args.action === "follow_up" && !explicit && ctx.groupAsked === false && !asksForGroup(said, () => deps.briefing.allItems());
+    if (!unasked && (explicit || groupQuestion || (changesThreads && (ctx.groupLookup || ctx.groupScope)))) {
       if (unscopedList) return { error: "For one thread's group, call details. To list a group's threads, pass thread_group or ungrouped to list. Never use a project in its place." };
       if (broadRead) return { error: "This can't be limited to a thread group. Say so and offer a quick group overview with list. Don't start an unfiltered one." };
       // “Reply to Login and tell them …” names its target in a fresh request. “Follow both” doesn't.

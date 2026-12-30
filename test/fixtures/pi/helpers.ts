@@ -16,8 +16,12 @@ export const runner = resolve(import.meta.dirname, "turn.ts");
 export const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export async function until(test: () => boolean | Promise<boolean>, ms = 3000) {
   const end = Date.now() + ms * SLOW;
-  while (Date.now() < end) { if (await test()) return; await pause(15); }
-  throw new Error("Expected condition did not arrive");
+  for (;;) {
+    const last = Date.now() >= end; // One look after the deadline: a sync to a busy disk can hold this process up past it.
+    if (await test()) return;
+    if (last) throw new Error("Expected condition did not arrive");
+    await pause(15);
+  }
 }
 
 type Opts = { policy?: Partial<Policy>; acceptanceTimeoutMs?: number; days?: number };

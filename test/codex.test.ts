@@ -1109,8 +1109,7 @@ test("with no daemon, an app-server of our own lists and reads, and a closed ses
   assert.deepEqual(fake.answers, [{ method: "item/commandExecution/requestApproval", result: { decision: "decline" } }]);
   // Its process ends once it's idle, letting go of the session.
   assert.equal(fake.connections, 2);
-  // Not on Windows: where it can't list its processes in time, as when it's busy, Switchyard 0.5.0 takes the run for ended.
-  if (process.platform !== "win32") assert.ok((adapter as any).ownRun(id));
+  assert.ok((adapter as any).ownRun(id));
   fake.finish(id, "Went on.");
   await until(() => fake.connections === 1, 8000 * SLOW);
   await until(() => (adapter as any).ownRun(id) === null, 8000 * SLOW);

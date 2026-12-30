@@ -33,7 +33,7 @@ import type { About, CallState, CallView } from "./callview.ts";
 import { asksAbout, asksRecap, CLAIM_OF, claimsIn, claimsOf, inLine, isRecap, type Claim } from "./claims.ts";
 import { correctArgs, vocabularyOf } from "../vocabulary.ts";
 import { contextOf } from "../user-context.ts";
-import { groupRequest, type GroupSelection } from "../thread-groups.ts";
+import { groupRequest, matchGroups, threadGroups, type GroupSelection } from "../thread-groups.ts";
 import { mentionsProject } from "../project-scope.ts";
 import { tokensOf, type RecordSpend } from "../spend.ts";
 import { spokenNames } from "../offline.ts";
@@ -1511,6 +1511,8 @@ export class VoiceSession {
   private groupLookupTurn = -2;
   /** A group question or a group filter. Merely fetching the inventory doesn't make a project question about groups. */
   private groupScopeTurn = -2;
+  /** The last turn in which the user asked about a group, or the backend read one that exists: not a lookup of its own. */
+  private groupAskedTurn = -2;
   private groupChoices = new Set<string>();
   private groupSelection: (GroupSelection & { turn: number }) | null = null;
   /** A hand-off can arrive before any words, or be left over from an earlier turn. Neither answers a draft question. */
@@ -3047,6 +3049,7 @@ export class VoiceSession {
         const query = args as { thread_group?: unknown; ungrouped?: unknown } | null;
         const groupFilter = call.name === "list" && (query?.thread_group != null || query?.ungrouped === true);
         if (groupFilter || call.name === "list_groups") this.groupLookupTurn = this.substantiveTurns;
+        if ((groupFilter || call.name === "list_groups") && this.asksAboutGroup(query)) this.groupAskedTurn = this.substantiveTurns;
         // Even a missing group mustn't fall back to the whole account, or to a project of the same name.
         if (groupFilter && !mentionsProject(this.deps.conversations.lastUserTurn(this.ids.conversationId).text)) this.groupScopeTurn = this.substantiveTurns;
         return { callId, call, args };
@@ -3219,6 +3222,7 @@ export class VoiceSession {
         : this.groupLookupTurn === this.substantiveTurns - 1 ? "previous" : undefined,
       groupScope: this.groupScopeTurn === this.substantiveTurns ? "current"
         : this.groupScopeTurn === this.substantiveTurns - 1 ? "previous" : undefined,
+      groupAsked: this.groupAskedTurn >= this.substantiveTurns - 1,
       groupChoices: (groups) => {
         if (this.substantiveTurns !== turn || this.groupScopeTurn !== turn) return;
         for (const g of groups) {
@@ -4217,6 +4221,13 @@ export class VoiceSession {
     return !!words && !BACKCHANNEL.test(words);
   }
 
+  /** A group lookup the user's words asked for, or one of a group that exists (its threads are listed, so could be copied). */
+  private asksAboutGroup(query: { thread_group?: unknown; ungrouped?: unknown } | null): boolean {
+    const items = this.deps.briefing.allItems();
+    if (groupRequest(this.deps.conversations.lastUserTurn(this.ids.conversationId).text, () => items, this.groupAskedTurn === this.substantiveTurns - 1, this.groupChoices)) return true;
+    return query?.ungrouped === true || (typeof query?.thread_group === "string" && matchGroups(threadGroups(items, new Map()), query.thread_group).length > 0);
+  }
+
   /**
    * The user's turn is over: "debug this" flags the moment for review, with what they said, and the voice model is told
    * quietly, since it may say "Flagged." only then (on 2 November it said so for a turn the brain hadn't flagged). A turn
@@ -4233,7 +4244,7 @@ export class VoiceSession {
       const request = followingGroup && ACKNOWLEDGED.test(spokenWords(said)) ? "same"
         : groupRequest(said, () => this.deps.briefing.allItems(), followingGroup, this.groupChoices);
       if (request !== "same") this.groupSelection = null;
-      if (request) this.groupScopeTurn = this.substantiveTurns;
+      if (request) this.groupScopeTurn = this.groupAskedTurn = this.substantiveTurns;
       else this.groupChoices.clear();
     }
     // Only a turn with words in it changes what the user last asked; "debug this" alone (no goodbye) never ends the call.

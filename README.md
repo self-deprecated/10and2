@@ -132,7 +132,7 @@ What you tell it reaches a Copilot session open in a terminal as if you'd typed 
 
 ## Cursor
 
-Cursor became **Grok Build** in November 2026, and 10 & 2 works with both, as Cursor (connector 0.19.0 or later for Grok Build).
+Cursor became **Grok Build** in November 2026, and 10 & 2 works with both, as Cursor (connector 0.19.1 or later for Grok Build).
 
 **Grok Build** needs nothing installed. 10 & 2 reads your sessions, sends to them while they're open, answers their questions, stops them, continues closed ones and starts new work. What you tell it to do can use only what this computer allows: by default, reading and asking.
 
