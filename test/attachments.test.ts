@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtempSync, readdirSync, rmSync, statSync, utimesSync } from "node:fs";
+import { mkdtempSync, readdirSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -19,11 +19,13 @@ import { parsePolicy } from "../src/policy.ts";
 import { actionOf, tools } from "../src/protocol.ts";
 import { parseSchedule } from "../src/schedules.ts";
 import { FakeAdapter, item } from "./fakes.ts";
+import { removeDir } from "./fixtures/platform.ts";
 
 const idOf = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const temp = (t: { after(f: () => void): void }) => { const dir = mkdtempSync(join(tmpdir(), "attachments-")); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+const folder = () => mkdtempSync(join(tmpdir(), "attachments-"));
 const fresh = (t: { after(f: () => void): void }) => {
-  const root = join(temp(t), "attachments"), kept = new Attachments("device", root);
+  const dir = folder(); t.after(() => removeDir(dir));
+  const root = join(dir, "attachments"), kept = new Attachments("device", root);
   return { root, kept, dir: join(root, createHash("sha256").update("device").digest("hex").slice(0, 32)) };
 };
 
@@ -110,7 +112,7 @@ test("an action names files only as they're allowed, and one without any is as i
 });
 
 async function linked(t: { after(f: () => Promise<void> | void): void }, opts: { actions?: string[]; attaches?: boolean; store?: boolean } = {}) {
-  const dir = temp(t), token = "device", takes = opts.attaches !== false;
+  const dir = folder(), token = "device", takes = opts.attaches !== false;
   const fake = new FakeAdapter([item("a")]) as FakeAdapter & { attaches?: boolean; prepare?: (a: Action, key: string) => Promise<string | null> };
   fake.attaches = takes;
   const remote = new RemoteAdapter("quartz", { timeoutMs: 2000 });
@@ -125,7 +127,8 @@ async function linked(t: { after(f: () => Promise<void> | void): void }, opts: {
   t.after(async () => {
     link.close(); endpoint.close(); await remote.close();
     await new Promise<void>((r) => server.close(() => r()));
-    await ledger.close();
+    // Its database closed first: Windows won't delete one that's open.
+    await ledger.close(); removeDir(dir);
   });
   await remote.list();
   const machines = new Machines([{ name: "quartz", adapter: remote }], () => {});

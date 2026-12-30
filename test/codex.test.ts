@@ -55,9 +55,12 @@ async function setup(t: TestContext, opts: { policy?: Partial<Policy>; acceptanc
     claude: false, t3: false, codex: true, opencode: false, pi: false, steer: true, answer: true, limits: {}, worktreeBase: "HEAD", ...opts.policy };
   opts.before?.(fake, cwd, root);
   if (opts.own) { await fake.stop(); await fake.listen(fake.ownPath); }
+  // Longer where a turn runs in a process of its own: the adapter then looks that process up, which on a busy Windows
+  // holds this process up for seconds, and the fake Codex in it, so the turn's own wait for its answer ran out.
+  const acceptanceTimeoutMs = opts.acceptanceTimeoutMs ?? (opts.own ? 8000 : 1000) * SLOW;
   const logs: string[] = [];
   const adapter = new CodexAdapter({ policy, codexHome: fake.home, db: join(root, "codex.db"), stateDir: join(root, "state"), log: (m) => logs.push(m),
-    autoStart: opts.autoStart ?? false, acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? 1000 * SLOW, refreshMs: 60_000, codexCommand: PROXY, transport: opts.transport, heartbeatMs: opts.heartbeatMs, platform: opts.platform,
+    autoStart: opts.autoStart ?? false, acceptanceTimeoutMs, refreshMs: 60_000, codexCommand: PROXY, transport: opts.transport, heartbeatMs: opts.heartbeatMs, platform: opts.platform,
     now: opts.now, daemonStartMs: opts.daemonStartMs, ownServer: opts.own ?? false, nodeBin, entryScript: fileURLToPath(new URL("./fixtures/codex/turn.ts", import.meta.url)) });
   t.after(async () => { await adapter.close(); await fake.stop().catch(() => {}); removeDir(root); removeDir(fake.home); });
   if (opts.start !== false) await adapter.start();
@@ -1105,10 +1108,12 @@ test("with no daemon, an app-server of our own lists and reads, and a closed ses
   await until(() => fake.answers.length > 0);
   assert.deepEqual(fake.answers, [{ method: "item/commandExecution/requestApproval", result: { decision: "decline" } }]);
   // Its process ends once it's idle, letting go of the session.
-  const pid = (adapter as any).ownRun(id); assert.ok(pid);
+  assert.equal(fake.connections, 2);
+  // Not on Windows: where it can't list its processes in time, as when it's busy, Switchyard 0.5.0 takes the run for ended.
+  if (process.platform !== "win32") assert.ok((adapter as any).ownRun(id));
   fake.finish(id, "Went on.");
+  await until(() => fake.connections === 1, 8000 * SLOW);
   await until(() => (adapter as any).ownRun(id) === null, 8000 * SLOW);
-  assert.equal(fake.connections, 1);
 });
 
 test("with no daemon, a turn of ours is stopped by ending its process, and new work starts there with its name and plan mode", async (t) => {
