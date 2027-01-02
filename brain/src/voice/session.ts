@@ -31,6 +31,7 @@ import { median, type Calls } from "../calls.ts";
 import type { Track } from "../analytics.ts";
 import type { About, CallState, CallView } from "./callview.ts";
 import { asksAbout, asksRecap, CLAIM_OF, claimsIn, claimsOf, inLine, isRecap, type Claim } from "./claims.ts";
+import { SPEECH_EAGERNESS } from "../models.ts";
 import { correctArgs, vocabularyOf } from "../vocabulary.ts";
 import { contextOf } from "../user-context.ts";
 import { groupRequest, matchGroups, threadGroups, type GroupSelection } from "../thread-groups.ts";
@@ -45,7 +46,7 @@ import { moreNews, quotable } from "../reach.ts";
 import type { Choices, DraftCard, StatusFact, Watching } from "../engine.ts";
 import { headOf } from "../rules.ts";
 import { CARD } from "../watch-card.ts";
-import { agreesToWatch, heardWatchQuestion, sameRequest, sameWatches, stopTogether, type WatchRequest } from "./watch-consent.ts";
+import { agreesToWatch, heardWatchQuestion, sameRequest, sameWatches, stopTogether, type WatchedThread, type WatchRequest } from "./watch-consent.ts";
 
 export { asksOnlyToStop, asksToEndForCallBack, asksToHangUp, asksToPause, endsWithGoodbye, onlyGreets } from "./endPolicy.ts";
 
@@ -898,6 +899,7 @@ export function buildSessionConfig(opts: SessionOptions, deps: ToolDeps, convers
   const context = opts.userContext ?? contextOf(deps.store).text;
   return {
     model: opts.liveModel,
+    ...(SPEECH_EAGERNESS[opts.liveModel] ? { speech_eagerness: SPEECH_EAGERNESS[opts.liveModel] } : {}),
     instructions: frontendInstructions(block, opts.prompts, opts.keepReplies, opts.confirm ?? READBACK_ALL, opts.wakeWord, words, opts.threadNames, opts.callBackHangUp, context, opts),
     audio: opts.transport === "ws" ? { format: { type: "audio/pcm", rate: 24000 }, output: { voice: opts.voice } } : { output: { voice: opts.voice } },
     delegation: {
@@ -3317,7 +3319,7 @@ export class VoiceSession {
           const { text, atSpoken } = this.deps.conversations.lastUserTurn(conversationId);
           if (!agreesToReadback(text, q.text) && !agreesToWatch(q.text, text) && !declinesDraft(text) && !stopTogether(text)) return;
           const from = this.readbacks.get(q.text);
-          if (turn === q.turn + 1 || (from !== undefined && !this.language && heardWatchQuestion(q.text, this.deps.conversations.spoken(conversationId).slice(from, atSpoken)))) {
+          if (turn === q.turn + 1 || (from !== undefined && !this.language && heardWatchQuestion(q.text, this.deps.conversations.spoken(conversationId).slice(from, atSpoken), this.watched(q.request)))) {
             return q.request.action;
           }
         },
@@ -3402,7 +3404,12 @@ export class VoiceSession {
     // Half the words can still be the wrong thread. Check the complete offer up to the
     // answer, before any acknowledgement that might split "Yes" and "please".
     if (this.language) return this.saidLine(text, from, keyWords(text, true).length, spoken.slice(0, turns[last].atSpoken)) ? "yes" : null;
-    return heardWatchQuestion(text, spoken.slice(from, turns[last].atSpoken)) ? "yes" : null;
+    return heardWatchQuestion(text, spoken.slice(from, turns[last].atSpoken), this.watched(this.watchQuestion.request)) ? "yes" : null;
+  }
+
+  /** The threads a watch's question is about, as the voice may name them. */
+  private watched(request: WatchRequest): WatchedThread[] {
+    return namedItems(this.deps.briefing).filter((n) => request.ids.includes(n.id)).map((n) => ({ handle: n.handle, project: n.group }));
   }
 
   /**

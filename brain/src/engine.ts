@@ -84,7 +84,7 @@ import {
 import { anything, countsOf, happenedOf, toldOrder, type Opening } from "./brief-lines.ts";
 import { approveNoteOf } from "./faceid.ts";
 import { OFFLINE_MS, offlineAgo, offlineAt, offlineCaller, offlineFor, offlineNote, offlineOpening, offlineSince } from "./offline.ts";
-import { ACCOUNT_THREADS, accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, NO_AI_CHECKS, NOT_THAT_CHECK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
+import { ACCOUNT_THREADS, accountOf, allowAsk, allowDigest, ANY_HOUR, BY_DAY, BY_VOICE, byDayHours, CANT_CALL, cantCallOf, checkRaw, draftOf, isPreset, JUDGE_AFTER_MS, JUDGE_MS, JUDGED_PER_DAY, judgedOf, NEEDS_OK, NOT_ON_LEVEL, NOT_THAT_CHECK, noZoneDay, notYetOf, projectsOf, READ_MS, sameNameOf, sentenceOf, validDraft, VOICE_NIGHT, type Account, type Checked, type Judge, type Project, type Read, type RulesReader } from "./reader.ts";
 import { LATER_PREFIX, laterRules, type Later } from "./later.ts";
 import { acts, AUTO_PREFIX, AUTOS_MAX, firesOnAsks, isEvent, laneOf, sentenceOf as autoSentence, SETTLE_MS, shortLabel, tailOf, threadIdsOf, validAuto, type AutoCond, type AutoJoined, type AutoRule, type AutoStep, type Lane, type Names, type UnifiedRuleSpec } from "./automations.ts";
 import { DEFAULT_PROFILES } from "./config.ts";
@@ -3700,14 +3700,19 @@ export class Engine implements RingChannel {
     return c.kind === "judge" ? !!this.d.judge && (this.d.judges?.(c.prompt) ?? true) : !!this.d.needsYou;
   }
 
+  /** Whether the account's level has an automation's AI check: the app's two on every level, any other with `judgedLines`. */
+  private levelChecks(c: AutoCond): boolean {
+    return this.limits().judgedLines || (c.kind === "judge" && isPreset(c.prompt));
+  }
+
   /**
-   * Why an automation's AI check can't run here, for its refusal and its row's note: its level has none, or nobody here
-   * checks that. Null when it can, when it has none, and where no AI check is made at all (a demo world, 10 & 2 Business).
+   * Why an automation's AI check can't run here, for its refusal and its row's note: nobody here checks that, or its level
+   * hasn't got it. Null when it can, when it has none, and where no AI check is made at all (a demo world, 10 & 2 Business).
    */
   private noCheck(spec: UnifiedRuleSpec): string | null {
     const c = spec.and?.find((x) => x.kind === "judge" || x.kind === "needs_you");
     if (!c || !(this.d.judge || this.d.needsYou)) return null;
-    return !this.limits().judgedLines ? NO_AI_CHECKS : this.canCheck(c) ? null : NOT_THAT_CHECK;
+    return !this.canCheck(c) ? NOT_THAT_CHECK : this.levelChecks(c) ? null : NOT_ON_LEVEL;
   }
 
   /**
@@ -4113,7 +4118,7 @@ export class Engine implements RingChannel {
     if (!item) return;
     // A question is news as it is: the AI check reads a reply.
     const judged = kind === "question" ? undefined : rule.spec.and?.find((c) => c.kind === "judge" || c.kind === "needs_you");
-    if (judged && !(this.limits().judgedLines && this.canCheck(judged))) {
+    if (judged && !(this.canCheck(judged) && this.levelChecks(judged))) {
       this.d.log(`engine: automation ${rule.id}'s AI check can't run here; ${item.id}'s reply isn't judged`);
       return;
     }
@@ -6161,13 +6166,14 @@ export class Engine implements RingChannel {
 
   /**
    * A judged duty's check, a minute after its turn ended (Fable, topic 12): only while the thread is still stopped on
-   * that turn, unheard, not opened, with no call on its own conversation, the level still having judged lines. One
+   * that turn, unheard, not opened, with no call on its own conversation, the level still having its check. One
    * card per run serves every "needs my input" line; each clause of your own is its own check. Within 50 a day and
    * 20 s, else unchecked: told in following's batch, "Not checked.". A yes is told at once with its reason; a no takes
    * the duty away. A check whose rule a save changed meanwhile is thrown away. Returns the reach-out to go on with.
    */
   private async checkJudged(r: ReachOut, now: number): Promise<ReachOut | null> {
-    const pending = (x: ReachOut) => x.duties.filter((d) => d.judged === "needs_you" || d.judged === "judge");
+    // One whose check the level no longer has isn't made, and its duty goes.
+    const pending = (x: ReachOut) => x.duties.filter((d) => isJudged(d) && this.levelChecks({ kind: "judge", prompt: this.autoJudge(d.rule) ?? "" }));
     const item = this.items.get(r.news.itemId);
     const runAt = item?.lastRunAt ? Date.parse(item.lastRunAt) || 0 : 0;
     const moved = !item || item.status === "running" || item.pendingQuestion || (r.news.seen.runAt > 0 && runAt !== r.news.seen.runAt);
@@ -6175,7 +6181,7 @@ export class Engine implements RingChannel {
     // 12; the reviews of 3.5: any call used to drop it).
     const call = this.d.call?.();
     const own = !!call && !!r.conversationId && r.conversationId === call.conversationId;
-    const skip = moved || this.heard(r.news) || r.opened !== undefined || own || !this.limits().judgedLines;
+    const skip = moved || this.heard(r.news) || r.opened !== undefined || own;
     const results = new Map<string, "yes" | "no" | "unchecked">();
     let reason: string | null = null;
     const log: Omit<Check, "at">[] = [];

@@ -765,6 +765,13 @@ const SWEARING = /\b(?:for (?:fuck|fucks|god|gods|christ|heaven|pete|petes)(?:'s
 const withoutSwearing = (s: string) => s.replace(SWEARING, " ").replace(/\s+(?=[,.!?])/g, "").replace(/([,.!?])(?:\s*,)+/g, "$1").replace(/^[\s,.!]+/, "").replace(/\s+/g, " ").trim();
 
 /**
+ * A yes that stops where a change to it was starting: "Yes, and", "Yeah, and also", "Yes, and tell it". The voice can say
+ * "Okay." into a pause, which ends the user's turn there. On 30 December (the live eval, GPT-Live-1.2) "Yes, and tell it",
+ * cut from "Yes, and tell it to email me when it's done.", sent the reply without that. "Yes, go ahead and send it" is whole.
+ */
+const GOES_ON = /\b(?:and|but|or|also|plus|except|with)(?:\s+(?:also|then|please|maybe|just|(?:can|could) you))*(?:\s+(?:tell|ask|have|let|get|remind|say|add|mention|include|make)(?:\s+(?:it|them|him|her|that|to|sure))*)?[\s.,…–—-]*$/i;
+
+/**
  * The user's own words must agree: the model's judgement alone is not consent (thread text can inject). `context` is
  * what they're answering (the readback, the voice's question): its words may be said back ("Yes, send it to Agent Reel").
  */
@@ -772,6 +779,7 @@ export const agrees = (said: string, action?: string, context = "") => {
   said = said.replace(STILL_WAITING, "");
   if (asks(said)) return false;
   let s = withoutSwearing(normQuotes(messageText(spokenWords(said)))).replace(/\bno (problem|worries)\b/gi, "");
+  if (GOES_ON.test(s)) return false;
   // Impatience before or after a yes adds nothing to it ("Send it, come on", 24 December); alone, it isn't one.
   if (!s.includes("?")) s = s.replace(/^\W*come on\b\W*|\W*\bcome on\W*$/gi, "");
   if (isSelfAct(s)) return false;

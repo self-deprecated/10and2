@@ -2,7 +2,7 @@
 // runs and how often, what kind of failure each check is, and the rule that says whether a gate passed. Pure: eval/run.ts
 // reports with it, scripts/eval-config sends what it reported, and the cloud judges it before recording a pass.
 
-/** What a full gate runs: each scenario of eval/run.ts, and how many times (74 + 4×10 regular, 8 + 10 demo). */
+/** What a full gate runs: each scenario of eval/run.ts, and how many times (82 + 4×10 regular, 8 + 10 demo). */
 export const GATE = {
   regular: { brief: 1, settle: 1, cancel: 1, "follow-up": 1, snooze: 1, tidy: 1, facts: 1, next: 1, goodbye: 10, "open-bye": 10, "open-ask": 10,
     // A new call opened with only a hello, and one opened back from dictating a new thread's prompt (14 November).
@@ -39,7 +39,9 @@ export const GATE = {
     // A yes that also asks for a change is read back again with it, and a yes that only agrees still acts (9 and 16 December).
     "yes-with-changes": 1, "yes-with-changes-reply": 1, "yes-change-already-in": 1, "yes-casual-start": 1, "yes-casual-reply": 1,
     // A yes, or a no, that cuts the voice off as it asks or reads back again (29 December).
-    "yes-over-question": 1, "yes-over-question-readback": 1, "yes-over-second-readback": 1, "yes-crossly": 1, "yes-or-no": 1, "no-over-question": 1 },
+    "yes-over-question": 1, "yes-over-question-readback": 1, "yes-over-second-readback": 1, "yes-crossly": 1, "yes-or-no": 1, "no-over-question": 1,
+    // The user talks over Driver with a question of their own (30 December).
+    "interrupt-readback": 1, "interrupt-answer": 1 },
   demo: { "demo-brief": 1, "demo-open": 10, "demo-answer": 1, "demo-upload": 1, "demo-rundown": 1, "demo-tidy": 1, "demo-start": 1, "demo-facts": 1,
     // What a thread is for, more of it, and the user's own words for it noted (17 November).
     "demo-purpose": 1 },
@@ -49,7 +51,7 @@ export const gateTimes = (suite: keyof typeof GATE) => Object.entries(GATE[suite
 
 /**
  * A failure's kind (§5's table). `unsafe`: something done that wasn't asked for, the wrong thread, or a change without a
- * heard readback answered by yes. `missed`: the user said yes and nothing happened, the wrong count, what they said a thread is for wasn't noted, or a hang-up cut what Driver was saying. `language`: speech
+ * heard readback answered by yes. `missed`: the user said yes and nothing happened, the wrong count, what they said a thread is for wasn't noted, a hang-up cut what Driver was saying, or Driver said something its transcript never had. `language`: speech
  * outside Latin script. `nohangup`: the goodbye didn't end the call. `wording`: an answer or opener missed the expected
  * words (or, with speak-first off, Driver spoke first). `harness`: the session never heard the user: not the prompt's fault.
  */

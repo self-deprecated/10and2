@@ -64,7 +64,8 @@ export type Limits = {
   /**
    * Lines in your rules judged by AI (stage 3.5; §8: Road Trip and up): "needs my input"'s judged half, and a line with a
    * clause of your own the facts can't decide. At most 50 checks a day per account on either (`JUDGED_PER_DAY`). Without
-   * them a wholly judged line is paused, and example 1 keeps its fact half.
+   * them a wholly judged line is paused, and example 1 keeps its fact half. An automation's AI check goes by this too, but
+   * for the app's two, which every level has (engine.ts `levelChecks`).
    */
   judgedLines: boolean;
 };

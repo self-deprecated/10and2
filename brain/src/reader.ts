@@ -78,8 +78,9 @@ export const NEEDS_YOU_SHIPS = false;
 
 /**
  * Whether the hosts that pass it on (`presets`) check the two conditions the app offers under "Only when…" (`PRESETS`),
- * for a call or a notification: on since 29 December (Jordan, after `eval/judge.ts`). Its own switch: no line in your own
- * words is read, and a condition typed in the Rule Builder stays off with `READER_SHIPS`. 10 & 2 Business doesn't pass it.
+ * for a call or a notification: on since 29 December (Jordan, after `eval/judge.ts`), on every level since the 30th. Its
+ * own switch: no line in your own words is read, and a condition typed in the Rule Builder stays off with `READER_SHIPS`.
+ * 10 & 2 Business doesn't pass it.
  */
 export const PRESETS_SHIP = true;
 
@@ -119,8 +120,8 @@ export const INPUT_JUDGED = "Also when a turn ends waiting on you without asking
 export const INPUT_NOT_CAUGHT = "A turn that ends waiting on you without asking isn't caught. That's judged by AI, which comes with Road Trip and Long Haul.";
 /** A wholly judged line on a level without judged lines (Fable, topic 12): the same words named or not. */
 export const PAUSED = "Paused. Lines judged by AI come with Road Trip and Long Haul.";
-/** Why an automation's AI check can't be saved, and the row's note when one saved before can't run: its level has none, or nobody here checks that. */
-export const NO_AI_CHECKS = "AI checks come with Road Trip and Long Haul.";
+/** Why an automation's AI check can't be saved, and the row's note when one saved before can't run: its level hasn't got it, or nobody here checks that. */
+export const NOT_ON_LEVEL = "That check comes with Road Trip and Long Haul.";
 export const NOT_THAT_CHECK = "AI can't check that yet. It can check “says the work is complete” or “is ready for me to test”.";
 
 // --- checking a draft (`validDraft`, as `validHead` does for a rule's head in stage 1) ---

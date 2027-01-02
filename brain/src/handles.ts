@@ -102,6 +102,8 @@ const COMMA = ",";
  */
 export const UTTERANCE = "\uE000";
 const START = ">";
+/** "Meh+Z" is said, and by some voice models written, "Meh plus Z" (30 December: its readback wasn't heard, so a yes to it did nothing). */
+const PLUS = /(?<=[\p{L}\p{N}])\s?\+\s?(?=[\p{L}\p{N}])/gu;
 /**
  * What was said, word for word, with every number as digits, and clause marks where punctuation ends a word: a sentence
  * or clause end (. ? ! : ;), a dash between words, or a comma. Punctuation inside a word ("v1.2", "1,000", "ASP.NET",
@@ -113,7 +115,7 @@ const START = ">";
 export function speechTokens(s: string): string[] {
   const out: string[] = [];
   // Utterances the voice model starts afresh are also separated where the transcript is recorded (VoiceSession).
-  for (const part of spelledOut(s).split(/([.?!:;]+(?=\s|$|["'”’)])|[.?!]+(?=[A-Z][a-z])|[。！？；：]+|[，、]|,(?=\s|$)|[–—]+|(?<=[\p{L}\p{N}])-+(?=\s|$)|(?<=\s)-+(?=\s)|\uE000)/u)) {
+  for (const part of spelledOut(s.replace(PLUS, " plus ")).split(/([.?!:;]+(?=\s|$|["'”’)])|[.?!]+(?=[A-Z][a-z])|[。！？；：]+|[，、]|,(?=\s|$)|[–—]+|(?<=[\p{L}\p{N}])-+(?=\s|$)|(?<=\s)-+(?=\s)|\uE000)/u)) {
     if (!part) continue;
     if (part === UTTERANCE) out.push(START);
     else if (/^(?:[.?!:;。！？；：]+|[-–—]+)$/.test(part)) out.push(BREAK);

@@ -25,7 +25,7 @@ export const TOKEN_PRICES: Record<string, ModelPrice> = {
 };
 
 /** The voice model: dollars per minute, billed per second (at least 15 s a session, which its own count includes). */
-export const VOICE_PRICES: Record<string, number> = { "gpt-live-1.1": 0.05, "gpt-live-1": 0.05 };
+export const VOICE_PRICES: Record<string, number> = { "gpt-live-1.2": 0.05, "gpt-live-1.1": 0.05, "gpt-live-1": 0.05 };
 
 /**
  * Speech: dollars per minute of audio made. The provider prices it by tokens ($0.60 per million text tokens in, $12 per

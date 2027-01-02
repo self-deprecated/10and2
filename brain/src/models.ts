@@ -2,8 +2,15 @@
 // the default (config.ts reads them, the environment may override the default). Pure, so Ops checks against the same
 // list. Offering another model is a change here, in git, after it has run the eval. Model ids, so the user-text lint
 // allows this file (scripts/lint-user-text.mjs ALLOWED).
-// gpt-live-1.1 since 19 November (docs/launch/gpt-live-1-1.md); gpt-live-1 stays offered so Ops can go back to it.
-export const LIVE_MODELS = ["gpt-live-1.1", "gpt-live-1"] as const;
+// gpt-live-1.1 since 19 November (docs/launch/gpt-live-1-1.md). gpt-live-1.2 is offered to try, not the default yet
+// (docs/launch/gpt-live-1-2.md); gpt-live-1 until OpenAI shuts it down on 1 June 2027.
+export const LIVE_MODELS = ["gpt-live-1.1", "gpt-live-1.2", "gpt-live-1"] as const;
+/**
+ * How readily a voice model starts speaking in a pause (`speech_eagerness`), where OpenAI's own setting won't do. At its
+ * "medium", GPT-Live-1.2 said "Okay." into the user's sentence, which split "Yes, and tell it to email me" into a yes and
+ * the rest (30 December). Only for a model known to take it.
+ */
+export const SPEECH_EAGERNESS: Readonly<Record<string, "low" | "medium" | "high">> = { "gpt-live-1.2": "low" };
 export const BACKEND_MODELS = ["gpt-6-luna"] as const;
 
 /**

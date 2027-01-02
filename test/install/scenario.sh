@@ -68,16 +68,22 @@ fi
 case $scenario in
 upgrade)
   say "from $old (npm's last release) to $new (this checkout)"
+  # npm's 0.19.0 tarball shipped 0.18.3's executable (docs/launch/connector-release.md).
+  # Exercise that actual upgrade and check both the package and the running program.
+  old_program=$old
+  if [[ $old == 0.19.0 ]]; then old_program=0.18.3; fi
   run "npm install -g 10and2"
   check "npm installs $old" is "$code" 0
+  run 'node -p "require(process.argv[1]).version" "$(npm root -g)/10and2/package.json"'
+  check "the installed package is $old" is "$out" "$old"
   run "10and2 version"
-  check "10and2 version says $old" is "$out" "$old"
+  check "10and2 version says $old_program" is "$out" "$old_program"
   run "10and2 setup"
   check "setup ends well" is "$code" 0
   check "setup says it's approved" has "Approved"
   check "setup says it starts at login" has "Starts at login"
   check "setup says it's connected" has "Connected"
-  check "it's linked, as $old" linked "$old"
+  check "it's linked, as $old_program" linked "$old_program"
   check "the service is running" is "$(service is-active)" active
   before=$(credential)
   check "the credential is in a file only the user can read" is "$(stat -c %a "$CONFIG/credentials.json")" 600

@@ -34,9 +34,28 @@ export function sameWatches(waits: Waits, request: WatchRequest): () => boolean 
 const normalized = (s: string) => sayKey(s).replace(/\b(?:okay|o k)\b/g, "ok").replace(/\bcallback\b/g, "call back")
   .replace(/\bi (?:will|ll)\b/g, "i ll");
 
-export function heardWatchQuestion(question: string, beforeAnswer: string): boolean {
-  const expected = normalized(question.replace(/^You've had today's call-back(?: on Commute)?\. /, ""));
-  let spoken = " " + normalized(beforeAnswer);
+const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * `s` with each of these threads by its name alone. The voice is told to name a thread "the thread called Docs, in shop",
+ * and GPT-Live-1.2 does so in the app's own readback too, so the user's yes to it set nothing up (30 December). Only the
+ * thread's own project is taken off: "Docs, in blog" is still another thread.
+ */
+function byName(s: string, threads: readonly WatchedThread[]): string {
+  for (const t of [...threads].sort((a, b) => b.handle.length - a.handle.length)) {
+    const projects = t.project ? [...new Set([t.project, t.project.split(/, on /i)[0]!])].map(normalized).filter(Boolean).sort((a, b) => b.length - a.length) : [];
+    const where = t.project ? projects.map((p) => `in ${literal(p)}`).join("|") : "with no project";
+    s = s.replace(new RegExp(`(?<= )(?:the thread called )?(${literal(normalized(t.handle))})(?: (?:${where}))?(?= |$)`, "g"), "$1");
+  }
+  return s;
+}
+
+/** A thread the question is about: its name in it, and its project (null: none). */
+export type WatchedThread = { handle: string; project: string | null };
+
+export function heardWatchQuestion(question: string, beforeAnswer: string, threads: readonly WatchedThread[] = []): boolean {
+  const expected = byName(" " + normalized(question.replace(/^You've had today's call-back(?: on Commute)?\. /, "")), threads).trim();
+  let spoken = byName(" " + normalized(beforeAnswer), threads);
   // The caller can ask why a notification is offered and agree after the fixed explanation.
   if (question.startsWith("You've had today's call-back")) {
     for (const explanation of [NO_LIMIT, whyNoCall(true), whyNoCall(false)]) {
